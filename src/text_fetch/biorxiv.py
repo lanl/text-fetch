@@ -229,7 +229,7 @@ class BiorxivClient:
             endpoint += f"?category={category.replace(' ', '_')}"
 
         data = self._request(endpoint)
-        return self._parse_response(data)
+        return self._parse_response(data, cursor)
 
     def get_by_date_range(
         self,
@@ -254,7 +254,7 @@ class BiorxivClient:
             endpoint += f"?category={category.replace(' ', '_')}"
 
         data = self._request(endpoint)
-        return self._parse_response(data)
+        return self._parse_response(data, cursor)
 
     def get_by_doi(self, doi: str) -> BiorxivArticle | None:
         """Fetch single article by DOI.
@@ -291,7 +291,7 @@ class BiorxivClient:
         return articles
 
     def _parse_response(
-        self, data: dict[str, Any] | None
+        self, data: dict[str, Any] | None, cursor: int = 0
     ) -> tuple[list[BiorxivArticle], int | None]:
         """Parse API response into articles.
 
@@ -315,12 +315,16 @@ class BiorxivClient:
         # Extract next cursor from messages
         next_cursor = None
         messages = data.get("messages", [])
-        if messages:
+        if messages and collection:
             msg = messages[0]
-            total = msg.get("total", 0)
-            current_cursor = int(msg.get("cursor", 0))
-            if current_cursor < total:
-                next_cursor = current_cursor
+            current_cursor = int(msg.get("cursor", cursor))
+            if current_cursor != cursor:
+                raise ValueError(
+                    f"Requested cursor {cursor}, received {current_cursor}"
+                )
+            count = int(msg.get("count", len(collection)))
+            if count > 0 and cursor + count < int(msg.get("total", 0)):
+                next_cursor = cursor + count
 
         return articles, next_cursor
 
@@ -396,7 +400,7 @@ class BiorxivClient:
                 if max_results and count >= max_results:
                     return
 
-            if next_cursor is None or not articles:
+            if next_cursor is None:
                 break
             cursor = next_cursor
 

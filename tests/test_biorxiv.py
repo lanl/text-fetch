@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -18,7 +19,8 @@ from text_fetch.biorxiv import (
 )
 
 if TYPE_CHECKING:
-    pass
+    from requests_mock import Mocker
+    from text_fetch.biorxiv import Server
 
 
 class TestBiorxivArticle:
@@ -97,7 +99,7 @@ class TestBiorxivClient:
         client = BiorxivClient(server="medrxiv")
         assert client.server == "medrxiv"
 
-    def test_get_by_date_range_success(self, requests_mock: pytest.fixture) -> None:
+    def test_get_by_date_range_success(self, requests_mock: Mocker) -> None:
         """get_by_date_range returns articles."""
         response = {
             "collection": [
@@ -115,7 +117,7 @@ class TestBiorxivClient:
                     "server": "biorxiv",
                 }
             ],
-            "messages": [{"status": "ok", "count": 1, "cursor": "1", "total": 1}],
+            "messages": [{"status": "ok", "count": "1", "cursor": "0", "total": "1"}],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
@@ -131,7 +133,7 @@ class TestBiorxivClient:
         assert articles[0].authors == ["Smith, J.", "Doe, J."]
         assert articles[0].jatsxml_url == "https://example.com/jats.xml"
 
-    def test_get_by_doi_success(self, requests_mock: pytest.fixture) -> None:
+    def test_get_by_doi_success(self, requests_mock: Mocker) -> None:
         """get_by_doi returns single article."""
         response = {
             "collection": [
@@ -158,7 +160,7 @@ class TestBiorxivClient:
         assert article is not None
         assert article.doi == "10.1101/2024.01.15.123456"
 
-    def test_get_by_doi_not_found(self, requests_mock: pytest.fixture) -> None:
+    def test_get_by_doi_not_found(self, requests_mock: Mocker) -> None:
         """get_by_doi returns None for not found."""
         response = {"collection": [], "messages": [{"status": "ok", "count": 0}]}
         requests_mock.get(
@@ -171,7 +173,7 @@ class TestBiorxivClient:
 
         assert article is None
 
-    def test_api_error_returns_empty(self, requests_mock: pytest.fixture) -> None:
+    def test_api_error_returns_empty(self, requests_mock: Mocker) -> None:
         """API error returns empty list."""
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
@@ -183,9 +185,7 @@ class TestBiorxivClient:
 
         assert articles == []
 
-    def test_parse_response_with_pagination(
-        self, requests_mock: pytest.fixture
-    ) -> None:
+    def test_parse_response_with_pagination(self, requests_mock: Mocker) -> None:
         """Pagination cursor is correctly extracted."""
         response = {
             "collection": [
@@ -199,20 +199,24 @@ class TestBiorxivClient:
                     "version": "1",
                 }
             ],
-            "messages": [{"status": "ok", "count": 100, "cursor": "100", "total": 250}],
+            "messages": [
+                {"status": "ok", "count": "1", "cursor": "100", "total": "250"}
+            ],
         }
         requests_mock.get(
-            "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
+            "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/100",
             json=response,
         )
 
         client = BiorxivClient()
-        articles, next_cursor = client.get_by_date_range("2024-01-01", "2024-01-31")
+        articles, next_cursor = client.get_by_date_range(
+            "2024-01-01", "2024-01-31", cursor=100
+        )
 
         assert len(articles) == 1
-        assert next_cursor == 100
+        assert next_cursor == 101
 
-    def test_parse_response_no_more_pages(self, requests_mock: pytest.fixture) -> None:
+    def test_parse_response_no_more_pages(self, requests_mock: Mocker) -> None:
         """No next cursor when all results returned."""
         response = {
             "collection": [
@@ -226,7 +230,7 @@ class TestBiorxivClient:
                     "version": "1",
                 }
             ],
-            "messages": [{"status": "ok", "count": 1, "cursor": "1", "total": 1}],
+            "messages": [{"status": "ok", "count": "1", "cursor": "0", "total": "1"}],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
@@ -238,11 +242,11 @@ class TestBiorxivClient:
 
         assert next_cursor is None
 
-    def test_category_filter_in_request(self, requests_mock: pytest.fixture) -> None:
+    def test_category_filter_in_request(self, requests_mock: Mocker) -> None:
         """Category filter is included in request URL."""
         response = {
             "collection": [],
-            "messages": [{"status": "ok", "count": 0, "cursor": "0", "total": 0}],
+            "messages": [{"status": "ok", "count": "0", "cursor": "0", "total": "0"}],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0"
@@ -255,7 +259,7 @@ class TestBiorxivClient:
 
         assert requests_mock.called
 
-    def test_published_doi_parsed(self, requests_mock: pytest.fixture) -> None:
+    def test_published_doi_parsed(self, requests_mock: Mocker) -> None:
         """Published DOI is parsed when not NA."""
         response = {
             "collection": [
@@ -287,7 +291,7 @@ class TestBiorxivClient:
 class TestBiorxivClientDownloads:
     """Tests for BiorxivClient download methods."""
 
-    def test_download_jats_success(self, requests_mock: pytest.fixture) -> None:
+    def test_download_jats_success(self, requests_mock: Mocker) -> None:
         """Downloads JATS XML successfully."""
         jats_content = "<article><front>Test</front></article>"
         requests_mock.get(
@@ -328,7 +332,7 @@ class TestBiorxivClientDownloads:
 
         assert result is None
 
-    def test_download_jats_failure(self, requests_mock: pytest.fixture) -> None:
+    def test_download_jats_failure(self, requests_mock: Mocker) -> None:
         """Returns None on download failure."""
         requests_mock.get(
             "https://www.biorxiv.org/content/test.xml",
@@ -350,7 +354,7 @@ class TestBiorxivClientDownloads:
 
         assert result is None
 
-    def test_download_pdf_success(self, requests_mock: pytest.fixture) -> None:
+    def test_download_pdf_success(self, requests_mock: Mocker) -> None:
         """Downloads PDF successfully."""
         pdf_content = b"%PDF-1.4 test content"
         article = BiorxivArticle(
@@ -372,7 +376,7 @@ class TestBiorxivClientDownloads:
         assert result is not None
         assert result.startswith(b"%PDF")
 
-    def test_download_pdf_failure(self, requests_mock: pytest.fixture) -> None:
+    def test_download_pdf_failure(self, requests_mock: Mocker) -> None:
         """Returns None on PDF download failure."""
         article = BiorxivArticle(
             doi="10.1101/test",
@@ -396,9 +400,59 @@ class TestBiorxivClientDownloads:
 class TestBiorxivClientIteration:
     """Tests for BiorxivClient iteration methods."""
 
-    def test_iter_by_date_range_single_page(
-        self, requests_mock: pytest.fixture
+    @pytest.mark.parametrize("server", ["biorxiv", "medrxiv"])
+    def test_date_range_pages_through_250_distinct_dois(
+        self, server: Server, requests_mock: Mocker
     ) -> None:
+        base = f"https://api.biorxiv.org/details/{server}/2024-01-01/2024-01-31"
+        dois = [f"10.1101/2024.01.15.{i:06d}" for i in range(250)]
+        for cursor in (0, 100, 200):
+            page = dois[cursor : cursor + 100]
+            requests_mock.get(
+                f"{base}/{cursor}",
+                json={
+                    "collection": [{"doi": doi} for doi in page],
+                    "messages": [
+                        {"cursor": str(cursor), "count": str(len(page)), "total": "250"}
+                    ],
+                },
+            )
+
+        client = BiorxivClient(server)
+        with patch.object(client.limiter, "wait"):
+            articles = client.iter_by_date_range(
+                "2024-01-01", "2024-01-31", max_results=0
+            )
+            assert [article.doi for article in islice(articles, 251)] == dois
+        assert [r.url for r in requests_mock.request_history] == [
+            f"{base}/{cursor}" for cursor in (0, 100, 200)
+        ]
+
+    def test_date_range_counts_unparseable_rows_when_count_is_absent(
+        self, requests_mock: Mocker
+    ) -> None:
+        base = "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31"
+        requests_mock.get(
+            f"{base}/0",
+            json={
+                "collection": [{}],
+                "messages": [{"cursor": 0, "total": "2"}],
+            },
+        )
+        requests_mock.get(
+            f"{base}/1",
+            json={
+                "collection": [{"doi": "10.1101/match"}],
+                "messages": [{"cursor": 1, "total": "2"}],
+            },
+        )
+
+        client = BiorxivClient()
+        with patch.object(client.limiter, "wait"):
+            articles = list(client.iter_by_date_range("2024-01-01", "2024-01-31"))
+        assert [article.doi for article in articles] == ["10.1101/match"]
+
+    def test_iter_by_date_range_single_page(self, requests_mock: Mocker) -> None:
         """Iterates through single page of results."""
         response = {
             "collection": [
@@ -412,7 +466,7 @@ class TestBiorxivClientIteration:
                     "version": "1",
                 }
             ],
-            "messages": [{"status": "ok", "count": 1, "cursor": "1", "total": 1}],
+            "messages": [{"status": "ok", "count": "1", "cursor": "0", "total": "1"}],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
@@ -424,9 +478,7 @@ class TestBiorxivClientIteration:
 
         assert len(articles) == 1
 
-    def test_iter_by_date_range_max_results(
-        self, requests_mock: pytest.fixture
-    ) -> None:
+    def test_iter_by_date_range_max_results(self, requests_mock: Mocker) -> None:
         """Stops after max_results."""
         response = {
             "collection": [
@@ -441,7 +493,9 @@ class TestBiorxivClientIteration:
                 }
                 for i in range(10)
             ],
-            "messages": [{"status": "ok", "count": 10, "cursor": "10", "total": 100}],
+            "messages": [
+                {"status": "ok", "count": "10", "cursor": "0", "total": "100"}
+            ],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/2024-01-01/2024-01-31/0",
@@ -455,7 +509,7 @@ class TestBiorxivClientIteration:
 
         assert len(articles) == 5
 
-    def test_search_with_days(self, requests_mock: pytest.fixture) -> None:
+    def test_search_with_days(self, requests_mock: Mocker) -> None:
         """Search using days parameter."""
         response = {
             "collection": [
@@ -469,7 +523,7 @@ class TestBiorxivClientIteration:
                     "version": "1",
                 }
             ],
-            "messages": [{"status": "ok", "count": 1, "cursor": "1", "total": 1}],
+            "messages": [{"status": "ok", "count": "1", "cursor": "0", "total": "1"}],
         }
         requests_mock.get(
             "https://api.biorxiv.org/details/biorxiv/d30/0",
@@ -492,7 +546,7 @@ class TestBiorxivClientIteration:
         assert articles == []
         mock_iter.assert_called_once()
 
-    def test_get_by_dois_multiple(self, requests_mock: pytest.fixture) -> None:
+    def test_get_by_dois_multiple(self, requests_mock: Mocker) -> None:
         """Fetches multiple articles by DOI."""
         for i in range(3):
             response = {
