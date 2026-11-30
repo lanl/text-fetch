@@ -264,10 +264,7 @@ class ArxivClient:
                     )
                     break
 
-        # PDF URL
-        pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=arxiv_id.split("v")[0])
-
-        return ArxivArticle(
+        article = ArxivArticle(
             arxiv_id=arxiv_id,
             title=title,
             authors=authors,
@@ -276,8 +273,9 @@ class ArxivClient:
             published=published,
             updated=updated,
             doi=doi,
-            pdf_url=pdf_url,
         )
+        article.pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=article.id_for_url)
+        return article
 
     def download_pdf(self, article: ArxivArticle) -> bytes | None:
         """Download PDF for an article.
