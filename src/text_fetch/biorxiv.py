@@ -27,6 +27,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
 )
 from .common import RateLimiter
+from .europepmc import EuropePMCClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -256,11 +257,14 @@ class BiorxivClient:
         data = self._request(endpoint)
         return self._parse_response(data, cursor)
 
-    def get_by_doi(self, doi: str) -> BiorxivArticle | None:
+    def get_by_doi(
+        self, doi: str, *, raise_on_error: bool = False
+    ) -> BiorxivArticle | None:
         """Fetch single article by DOI.
 
         Args:
             doi: Article DOI (e.g., "10.1101/2024.01.15.123456").
+            raise_on_error: Distinguish a failed lookup from a missing DOI.
 
         Returns:
             BiorxivArticle or None if not found.
@@ -268,6 +272,15 @@ class BiorxivClient:
         endpoint = f"/details/{self.server}/{doi}/na"
         data = self._request(endpoint)
 
+        if raise_on_error:
+            messages = (data or {}).get("messages") or [{}]
+            status = messages[0].get("status")
+            if status == "no posts found":
+                return None
+            if not data or status != "ok" or "collection" not in data:
+                raise requests.RequestException(
+                    f"Could not retrieve {self.server} metadata for DOI {doi}"
+                )
         if not data:
             return None
 
@@ -404,6 +417,44 @@ class BiorxivClient:
                 break
             cursor = next_cursor
 
+    def search_europepmc(
+        self,
+        query: str,
+        start_date: str | None,
+        end_date: str | None,
+        category: str | None,
+        max_results: int,
+    ) -> list[BiorxivArticle]:
+        """Discover matching preprints and resolve their DOIs on this server."""
+        query = f'SRC:PPR AND PUBLISHER:"{self.server}" AND ({query})'
+        if start_date or end_date:
+            query += f" AND FIRST_PDATE:[{start_date or '*'} TO {end_date or '*'}]"
+
+        wanted_category = category.replace("_", " ").casefold() if category else None
+        articles = []
+        seen: set[str] = set()
+        for hit in EuropePMCClient().iter_search(
+            query, result_type="lite", raise_on_error=True
+        ):
+            if not hit.doi:
+                continue
+            doi = self.normalize_doi(hit.doi).casefold()
+            if doi in seen:
+                continue
+            seen.add(doi)
+            article = self.get_by_doi(doi, raise_on_error=True)
+            if article is None:
+                continue
+            if (
+                wanted_category
+                and article.category.replace("_", " ").casefold() != wanted_category
+            ):
+                continue
+            articles.append(article)
+            if max_results and len(articles) >= max_results:
+                break
+        return articles
+
     def search(
         self,
         start_date: str | None = None,
@@ -519,6 +570,7 @@ def _fetch_preprints(
     progress_callback: Callable[[str, int, int], None] | None = None,
     resume: bool = False,
     update: bool = False,
+    search_query: str | None = None,
 ) -> dict[str, Any]:
     """Internal function to fetch preprints from bioRxiv or medRxiv.
 
@@ -544,6 +596,7 @@ def _fetch_preprints(
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
         update: Only fetch papers since last fetch (requires workspace).
+        search_query: Europe PMC author/keyword clauses for preprint discovery.
 
     Returns:
         Statistics dict.
@@ -566,8 +619,7 @@ def _fetch_preprints(
     if update and workspace:
         last_fetch = workspace.get_last_fetch_date(server)
         if last_fetch:
-            # Use last fetch date as start date
-            effective_start_date = last_fetch
+            effective_start_date = max(start_date or last_fetch, last_fetch)
             effective_days = None  # Use date range instead of days
             if verbose:
                 logger.info("Update mode: fetching papers since %s", last_fetch)
@@ -581,6 +633,7 @@ def _fetch_preprints(
     stats: dict[str, Any] = {
         "source": server,
         "articles_found": 0,
+        "fetched": 0,
         "jats_direct": 0,
         "pdf_converted": 0,
         "valid": 0,
@@ -598,6 +651,22 @@ def _fetch_preprints(
     # Get articles
     if dois:
         articles = client.get_by_dois([client.normalize_doi(d) for d in dois])
+    elif search_query:
+        search_start = effective_start_date
+        search_end = end_date
+        if effective_days:
+            today = datetime.now().date()
+            search_start = (today - timedelta(days=effective_days)).isoformat()
+            search_end = today.isoformat()
+        try:
+            articles = client.search_europepmc(
+                search_query, search_start, search_end, category, max_results
+            )
+        except requests.RequestException as exc:
+            stats["errors"] = 1
+            stats["search_error"] = f"{server} search failed: {exc}"
+            logger.error(stats["search_error"])
+            return stats
     else:
         # Use effective dates for update mode
         search_start = effective_start_date
@@ -637,6 +706,9 @@ def _fetch_preprints(
         "dois": dois,
         "max_results": max_results,
     }
+
+    if search_query:
+        fetch_config["search_query"] = search_query
 
     # Load or create checkpoint
     checkpoint: FetchCheckpoint | None = None
@@ -770,6 +842,7 @@ def _fetch_preprints(
 
     # Clear checkpoint on successful completion (all attempted)
     fetched = stats["jats_direct"] + stats["pdf_converted"]
+    stats["fetched"] = stats["valid"] + stats["incomplete"]
     attempted = fetched + stats["errors"] + stats["duplicates_skipped"]
     if attempted >= len(articles) - stats["resumed_from"]:
         clear_checkpoint(output_path)
@@ -807,6 +880,7 @@ def fetch_biorxiv(
     progress_callback: Callable[[str, int, int], None] | None = None,
     resume: bool = False,
     update: bool = False,
+    search_query: str | None = None,
 ) -> dict[str, Any]:
     """Fetch bioRxiv articles and save as JATS.
 
@@ -831,6 +905,7 @@ def fetch_biorxiv(
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
         update: Only fetch papers since last fetch (requires workspace).
+        search_query: Europe PMC author/keyword clauses for preprint discovery.
 
     Returns:
         Statistics dict.
@@ -851,6 +926,7 @@ def fetch_biorxiv(
         progress_callback=progress_callback,
         resume=resume,
         update=update,
+        search_query=search_query,
     )
 
 
@@ -869,6 +945,7 @@ def fetch_medrxiv(
     progress_callback: Callable[[str, int, int], None] | None = None,
     resume: bool = False,
     update: bool = False,
+    search_query: str | None = None,
 ) -> dict[str, Any]:
     """Fetch medRxiv articles and save as JATS.
 
@@ -890,4 +967,5 @@ def fetch_medrxiv(
         progress_callback=progress_callback,
         resume=resume,
         update=update,
+        search_query=search_query,
     )

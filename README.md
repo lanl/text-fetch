@@ -464,6 +464,19 @@ uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpu
 - `open_access_only` - Only fetch open access articles (default: true)
 - `deduplicate_by_doi` - Remove duplicates across sources (default: true)
 
+For `biorxiv` and `medrxiv`, a config with an author or keywords searches
+Europe PMC's preprint index for that server. Keywords match the title or
+abstract. Any term can match within a keyword group, and each supplied group
+must match. A date range restricts the first publication date. Text-fetch
+resolves each matching DOI on the selected preprint server, checks the
+configured subject category, and downloads the article's JATS. The result
+limit counts distinct matching DOIs. Newly posted preprints can take time to
+appear in Europe PMC.
+
+Date- and category-only searches use the preprint server's listing API
+directly. Each server accepts one listing category, taken from the first
+entry in its `categories` option.
+
 **Output structure:**
 ```
 output/
@@ -619,7 +632,7 @@ cat > input/preprints.json << 'EOF'
   "sources": ["biorxiv", "medrxiv", "arxiv"],
   "source_options": {
     "arxiv": {"categories": ["q-bio.MN", "q-bio.QM"]},
-    "biorxiv": {"categories": ["systems_biology", "bioinformatics"]}
+    "biorxiv": {"categories": ["systems_biology"]}
   },
   "max_results_per_source": 50
 }

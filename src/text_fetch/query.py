@@ -447,6 +447,28 @@ class SearchConfig:
             categories=self.arxiv_categories if self.arxiv_categories else None,
         )
 
+    def _europepmc_terms(
+        self, keyword_field: str = "", extra_keywords: list[str] | None = None
+    ) -> list[str]:
+        """Combine quoted author and keyword clauses, with OR within each group."""
+
+        def quote(value: str) -> str:
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{escaped}"'
+
+        parts = [f"AUTH:{quote(self.author)}"] if self.author else []
+        for group in (
+            self.keywords,
+            self.virus_keywords,
+            self.disease_keywords,
+            self.vaccine_keywords,
+            extra_keywords,
+        ):
+            if group:
+                terms = [f"{keyword_field}{quote(kw)}" for kw in group]
+                parts.append(terms[0] if len(terms) == 1 else f"({' OR '.join(terms)})")
+        return parts
+
     def to_europepmc_query(self) -> str:
         """Convert config to Europe PMC Lucene query syntax.
 
@@ -464,29 +486,7 @@ class SearchConfig:
             >>> config.to_europepmc_query()
             'AUTH:"hlavacek ws" AND "modeling" AND OPEN_ACCESS:Y AND HAS_FT:Y'
         """
-        parts = []
-
-        # Author
-        if self.author:
-            parts.append(f'AUTH:"{self.author}"')
-
-        # Handle keyword categories - group by category with AND between groups
-        # Each category uses OR within the group
-        categories = [
-            self.keywords,
-            self.virus_keywords,
-            self.disease_keywords,
-            self.vaccine_keywords,
-        ]
-
-        for cat_keywords in categories:
-            if cat_keywords:
-                # Quote each keyword and combine with OR
-                kw_parts = [f'"{kw}"' for kw in cat_keywords]
-                if len(kw_parts) == 1:
-                    parts.append(kw_parts[0])
-                else:
-                    parts.append(f"({' OR '.join(kw_parts)})")
+        parts = self._europepmc_terms()
 
         # Date range
         if self.date_range:
@@ -521,6 +521,9 @@ class SearchConfig:
 
         # Get source-specific options
         opts = self.source_options.get(server, SourceOptions())
+        terms = self._europepmc_terms("TITLE_ABS:", opts.extra_keywords)
+        if terms:
+            params["search_query"] = " AND ".join(terms)
         if opts.categories:
             # bioRxiv uses single category
             params["category"] = opts.categories[0]

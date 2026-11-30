@@ -243,6 +243,8 @@ class EuropePMCClient:
         page_size: int = 100,
         cursor: str = "*",
         result_type: str = "core",
+        *,
+        raise_on_error: bool = False,
     ) -> tuple[list[EuropePMCArticle], str | None, int]:
         """Search for articles.
 
@@ -251,6 +253,7 @@ class EuropePMCClient:
             page_size: Results per page (max 1000).
             cursor: Cursor for pagination (* for start).
             result_type: "core" for full metadata, "lite" for minimal.
+            raise_on_error: Raise if the service fails to return a search page.
 
         Returns:
             Tuple of (articles, next_cursor, total_count).
@@ -265,6 +268,10 @@ class EuropePMCClient:
         }
 
         data = self._request("/search", params)
+        if raise_on_error and (not data or "hitCount" not in data):
+            raise requests.RequestException(
+                f"Europe PMC did not return a search page for cursor {cursor}"
+            )
         return self._parse_search_response(data, cursor)
 
     def iter_search(
@@ -272,6 +279,9 @@ class EuropePMCClient:
         query: str,
         max_results: int | None = None,
         page_size: int = 100,
+        *,
+        result_type: str = "core",
+        raise_on_error: bool = False,
     ) -> Iterator[EuropePMCArticle]:
         """Iterate through all search results.
 
@@ -281,6 +291,8 @@ class EuropePMCClient:
             query: Lucene query string.
             max_results: Maximum articles to yield.
             page_size: Results per page.
+            result_type: "core" for full metadata, "lite" for minimal.
+            raise_on_error: Raise if any search page fails.
 
         Yields:
             EuropePMCArticle objects.
@@ -293,6 +305,8 @@ class EuropePMCClient:
                 query=query,
                 page_size=page_size,
                 cursor=cursor,
+                result_type=result_type,
+                raise_on_error=raise_on_error,
             )
 
             for article in articles:
