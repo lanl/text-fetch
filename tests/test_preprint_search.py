@@ -86,11 +86,12 @@ def test_unified_keyword_search_saves_only_matching_preprints(
             }
         )
     )
-    wrong, match = "10.1101/123456", "10.1101/234567"
+    wrong, unknown, match = "10.1101/123456", "10.1101/345678", "10.1101/234567"
     first_page = [
         {"id": "PPR1", "doi": wrong},
         {"id": "PPR2", "doi": wrong},
         {"id": "PPR3"},
+        {"id": "PPR6", "doi": unknown},
     ]
     second_page = [
         {"id": "PPR4", "doi": match},
@@ -101,17 +102,18 @@ def test_unified_keyword_search_saves_only_matching_preprints(
         [
             {
                 "json": {
-                    "hitCount": 5,
+                    "hitCount": 6,
                     "resultList": {"result": first_page},
                     "nextCursorMark": "next",
                 }
             },
-            {"json": {"hitCount": 5, "resultList": {"result": second_page}}},
+            {"json": {"hitCount": 6, "resultList": {"result": second_page}}},
         ],
     )
     base = f"{BiorxivClient.BASE_URL}/details/{server}"
     for doi, category in [
         (wrong, "ecology"),
+        (unknown, None),
         (match, subject.replace("_", " ").title()),
     ]:
         latest = {
@@ -168,6 +170,7 @@ def test_unified_keyword_search_saves_only_matching_preprints(
         r.url for r in requests_mock.request_history if not r.url.startswith(SEARCH_URL)
     ] == [
         f"{base}/{wrong}/na",
+        f"{base}/{unknown}/na",
         f"{base}/{match}/na",
         f"https://example.org/{match}.xml",
     ]

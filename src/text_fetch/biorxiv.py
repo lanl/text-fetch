@@ -376,13 +376,14 @@ class BiorxivClient:
         # Published DOI (if not "NA")
         published = item.get("published")
         published_doi = published if published and published != "NA" else None
+        category = item.get("category")
 
         return BiorxivArticle(
             doi=doi,
             title=item.get("title", ""),
             authors=authors,
             abstract=item.get("abstract", ""),
-            category=item.get("category", ""),
+            category=category if isinstance(category, str) else "",
             date=date,
             version=version,
             license=item.get("license"),
