@@ -200,11 +200,11 @@ def pmc_fetch(
     click.echo("\n" + "=" * 50)
     click.echo("Fetch complete!")
     click.echo(f"  PMIDs found: {stats['pmids_found']:,}")
-    click.echo(f"  PMC full-text available: {stats['pmcids_available']:,}")
+    click.echo(f"  With PMCIDs: {stats['pmcids_available']:,}")
     click.echo(f"  Downloaded: {stats['fetched']:,}")
     click.echo(f"    Valid: {stats['valid']:,}")
     click.echo(f"    Incomplete: {stats['incomplete']:,}")
-    click.echo(f"  Skipped (duplicates): {stats['skipped']:,}")
+    click.echo(f"  Skipped: {stats['skipped']:,}")
     if stats.get("resumed_from"):
         click.echo(f"  Resumed from: {stats['resumed_from']:,} completed")
     if stats.get("duplicates_skipped"):

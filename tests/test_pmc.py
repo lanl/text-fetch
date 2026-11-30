@@ -892,12 +892,15 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert stats["pmcids_available"] == 0
         assert stats["fetched"] == 0
 
-    def test_fetch_pmc_handles_fetch_errors(self, tmp_path: Path):
-        """fetch_pmc counts errors when fetch fails."""
+    def test_fetch_pmc_skips_unavailable_full_text(self, tmp_path: Path):
+        """A missing article is skipped and stays eligible for a later update."""
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "corpus")
         mock_client = MagicMock()
         mock_client.esearch_ids.return_value = ["12345"]
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
-        mock_client.fetch_pmc_xml.return_value = None  # Fetch failed
+        mock_client.fetch_pmc_xml.return_value = None
         mock_client.__enter__ = MagicMock(return_value=mock_client)
         mock_client.__exit__ = MagicMock(return_value=False)
 
@@ -905,12 +908,14 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
             stats = fetch_pmc(
                 query="test query",
                 email="test@example.com",
-                output_dir=tmp_path,
+                workspace=ws,
             )
 
         assert stats["pmcids_available"] == 1
         assert stats["fetched"] == 0
-        assert stats["errors"] == 1
+        assert stats["skipped"] == 1
+        assert stats["errors"] == 0
+        assert Workspace.load(ws.path).get_source_record("pmc") is None
 
     def test_fetch_pmc_sorts_valid_incomplete(self, tmp_path: Path):
         """fetch_pmc sorts articles into valid/incomplete folders."""

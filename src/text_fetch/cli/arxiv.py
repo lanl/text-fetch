@@ -184,6 +184,9 @@ def arxiv_fetch(
         }
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
+    if "search_error" in stats:
+        raise click.ClickException(stats["search_error"])
+
     # Summary
     click.echo("\n" + "=" * 50)
     click.echo("Fetch complete!")

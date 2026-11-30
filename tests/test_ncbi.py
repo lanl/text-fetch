@@ -189,11 +189,12 @@ class TestNCBIClientRequest:
 
         with (
             NCBIClient(email="test@example.com") as client,
-            pytest.raises(NCBIRequestError, match="HTTP error"),
+            pytest.raises(NCBIRequestError, match="HTTP error") as exc,
         ):
             client._request("test.fcgi", {})
 
         # Should only try once
+        assert exc.value.status_code == 400
         assert requests_mock.call_count == 1
 
     def test_invalid_json_response(self, requests_mock: rm.Mocker):
@@ -817,31 +818,68 @@ class TestNCBIClientFetchPmcXml:
         assert result is not None
         assert "<article" in result
 
-    def test_fetch_pmc_xml_http_404_raises(self, requests_mock: rm.Mocker):
-        """HTTP 404 error raises NCBIRequestError."""
-        requests_mock.get(
-            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-            status_code=404,
-        )
+    @pytest.mark.parametrize("status", [404, 410])
+    def test_fetch_pmc_xml_unavailable(self, requests_mock: rm.Mocker, status):
+        requests_mock.get(EFETCH_URL, status_code=status)
+        with NCBIClient(email="test@example.com") as client:
+            assert client.fetch_pmc_xml("PMC9999999") is None
+        assert requests_mock.call_count == 1
 
+    @pytest.mark.parametrize("status", [200, 400])
+    def test_missing_pmcid_in_efetch_error_document(self, requests_mock, status):
+        body = '<pmc-articleset><error id="9999999">The following PMCID is not available: 9999999</error></pmc-articleset>'
+        requests_mock.get(EFETCH_URL, status_code=status, text=body)
+        with NCBIClient(email="test@example.com") as client:
+            assert client.fetch_pmc_xml("PMC9999999", raise_on_invalid=True) is None
+
+    def test_article_can_quote_an_error_message(self, requests_mock):
+        body = self.SAMPLE_JATS_XML.replace(
+            "Article body content here.", "ID not found"
+        )
+        requests_mock.get(EFETCH_URL, text=body)
+        with NCBIClient(email="test@example.com") as client:
+            assert client.fetch_pmc_xml("PMC7012345", raise_on_invalid=True) == body
+
+    def test_preserves_jats_with_external_dtd_entities(self, requests_mock):
+        body = self.SAMPLE_JATS_XML.replace("Test Article", "Effects of &alpha;")
+        requests_mock.get(EFETCH_URL, text=body)
+        with NCBIClient(email="test@example.com") as client:
+            assert client.fetch_pmc_xml("PMC7012345", raise_on_invalid=True) == body
+
+    def test_bad_api_key_is_reported_without_disclosing_the_key(self, requests_mock):
+        requests_mock.get(
+            EFETCH_URL, status_code=400, json={"error": "API key invalid"}
+        )
         with (
-            NCBIClient(email="test@example.com") as client,
-            pytest.raises(NCBIRequestError, match="HTTP error"),
+            NCBIClient(
+                email="test@example.com", api_key="example-invalid-key"
+            ) as client,
+            pytest.raises(NCBIRequestError) as exc,
         ):
             client.fetch_pmc_xml("PMC9999999")
+        assert exc.value.status_code == 400
+        assert "example-invalid-key" not in str(exc.value)
 
-    def test_fetch_pmc_xml_http_400_raises(self, requests_mock: rm.Mocker):
-        """HTTP 400 error raises NCBIRequestError."""
-        requests_mock.get(
-            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-            status_code=400,
-        )
-
+    @pytest.mark.parametrize("status", [401, 403, 429])
+    def test_fetch_pmc_xml_request_error_keeps_status(
+        self, requests_mock: rm.Mocker, status
+    ):
+        requests_mock.get(EFETCH_URL, status_code=status)
         with (
-            NCBIClient(email="test@example.com") as client,
-            pytest.raises(NCBIRequestError, match="HTTP error"),
+            NCBIClient(email="test@example.com", max_retries=0) as client,
+            pytest.raises(NCBIRequestError) as exc,
         ):
             client.fetch_pmc_xml("PMC9999999")
+        assert exc.value.status_code == status
+        assert requests_mock.call_count == 1
+
+    def test_fetch_pmc_xml_invalid_response_in_batch(self, requests_mock: rm.Mocker):
+        requests_mock.get(EFETCH_URL, text="<html>Service unavailable</html>")
+        with (
+            NCBIClient(email="test@example.com") as client,
+            pytest.raises(NCBIRequestError, match="PMC9999999"),
+        ):
+            client.fetch_pmc_xml("PMC9999999", raise_on_invalid=True)
 
     def test_fetch_pmc_xml_http_500_raises(self, requests_mock: rm.Mocker):
         """HTTP 500 error raises after retries."""

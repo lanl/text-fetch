@@ -454,13 +454,18 @@ def unified_fetch_cmd(
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
     # Summary
+    source_results = stats["per_source"]
+    search_failed = any(s.get("search_error") for s in source_results.values())
     click.echo("\n" + "=" * 60)
-    click.echo("Unified fetch complete!")
+    click.echo(
+        "A source search failed." if search_failed else "Unified fetch complete!"
+    )
     click.echo()
     click.echo("Per-source statistics:")
-    for source, source_stats in stats["per_source"].items():
-        if "error" in source_stats:
-            click.echo(f"  {source}: ERROR - {source_stats['error']}")
+    for source, source_stats in source_results.items():
+        error = source_stats.get("search_error") or source_stats.get("error")
+        if error:
+            click.echo(f"  {source}: ERROR - {error}")
         else:
             click.echo(
                 f"  {source}: {source_stats.get('fetched', 0)} fetched, "
@@ -492,6 +497,12 @@ def unified_fetch_cmd(
     if not ws and effective_tarball:
         import shutil
 
+        if search_failed and all(
+            s.get("search_error") or s.get("error") for s in source_results.values()
+        ):
+            click.echo("Skipping archive creation because all sources failed.")
+            ctx.exit(1)
+
         cmd = f"text-fetch fetch --config-file {config_source} --out {out}"
         handle_tarball_creation(
             output_dir=out,
@@ -505,7 +516,9 @@ def unified_fetch_cmd(
         )
 
         # If --tarball-only, remove raw XML directories to save space
-        if tarball_only:
+        if tarball_only and search_failed:
+            click.echo("Keeping raw output because a source search failed.")
+        elif tarball_only:
             out_path = Path(out)
             removed_size = 0
             for source_dir in effective_sources:
@@ -531,6 +544,9 @@ def unified_fetch_cmd(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
         )
+
+    if search_failed:
+        ctx.exit(1)
 
 
 def _display_dry_run_report(
