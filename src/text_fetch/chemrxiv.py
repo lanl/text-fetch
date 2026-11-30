@@ -614,7 +614,7 @@ def fetch_chemrxiv(
             result = save_preprint_article(
                 jats,
                 source="chemrxiv",
-                short_id=article.id_short,
+                identifier=article.id_short,
                 doi=article.doi,
                 output_dir=output_path,
                 validator=validator,

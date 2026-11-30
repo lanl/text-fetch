@@ -12,7 +12,6 @@ __all__ = [
 ]
 
 import logging
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -29,6 +28,7 @@ from .checkpoint import (
 )
 from .common import RateLimiter
 from .europepmc import EuropePMCClient
+from .preprint_files import doi_suffix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -155,7 +155,7 @@ class BiorxivArticle:
 
         "10.1101/2024.01.15.123456" -> "2024.01.15.123456"
         """
-        return re.sub(r"^10\.[0-9]{4,9}/", "", self.doi)
+        return doi_suffix(self.doi)
 
 
 class BiorxivClient:
@@ -817,7 +817,7 @@ def _fetch_preprints(
             result = save_preprint_article(
                 jats,
                 source=server,
-                short_id=article.id_short,
+                identifier=article.doi,
                 doi=article.doi,
                 output_dir=output_path,
                 validator=validator,

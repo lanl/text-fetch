@@ -13,7 +13,10 @@ from text_fetch.common import RateLimiter
 from text_fetch.grobid import GROBIDClient
 from text_fetch.workspace import Workspace
 
-JATS = "<article><article-title>Example preprint</article-title></article>"
+JATS = (
+    "<article><front><article-meta><title-group><article-title>Example preprint</article-title>"
+    "</title-group></article-meta></front><body><p>Short passage.</p></body></article>"
+)
 
 
 @pytest.fixture(params=["plain", "workspace"])

@@ -425,44 +425,28 @@ def save_pmc_article(
     article_id = pmcid if ":" in pmcid else normalize_pmcid(pmcid)
     legacy_id = pmcid if pmcid.upper().startswith("PMC") else f"PMC{pmcid}"
     existing = existing_manifest or {}
-    return _save_article(
-        article_id,
-        article_filename(article_id),
-        xml_content,
-        Path(output_dir),
-        validator or JATSValidator(),
-        existing.get(article_id) or existing.get(legacy_id),
-    )
+    existing_entry = existing.get(article_id) or existing.get(legacy_id)
+    output_dir = Path(output_dir)
 
-
-def _save_article(
-    article_id: str,
-    filename: str,
-    xml_content: str,
-    output_dir: Path,
-    validator: JATSValidator,
-    existing: ManifestEntry | None = None,
-) -> tuple[Path | None, ValidationResult, ManifestEntry]:
-    """Save JATS under a flat filename and retain the source ID in the manifest."""
     # Compute content hash for deduplication
     content_hash = compute_sha256(xml_content)
 
     # Check for duplicate
-    if existing and existing.sha256 == content_hash:
+    if existing_entry and existing_entry.sha256 == content_hash:
         logger.debug("Skipping %s: already in manifest with same hash", article_id)
         # Return existing info without re-saving
         result = ValidationResult(
-            status=ValidationStatus(existing.status),
-            has_title=existing.has_title,
-            has_abstract=existing.has_abstract,
-            has_body=existing.has_body,
-            body_chars=existing.body_chars,
+            status=ValidationStatus(existing_entry.status),
+            has_title=existing_entry.has_title,
+            has_abstract=existing_entry.has_abstract,
+            has_body=existing_entry.has_body,
+            body_chars=existing_entry.body_chars,
             pmcid=article_id,
         )
-        return None, result, existing
+        return None, result, existing_entry
 
     # Validate content
-    result = validator.validate(xml_content)
+    result = (validator or JATSValidator()).validate(xml_content)
     result.pmcid = article_id
 
     # Determine target folder
@@ -473,7 +457,18 @@ def _save_article(
 
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save file
+    source, separator, identifier = article_id.partition(":")
+    if separator:
+        filename = preprint_filename(output_dir, source, identifier)
+    else:
+        filename = article_filename(article_id)
+        if existing_entry:
+            old_name = Path(existing_entry.filename).name
+            if (
+                old_name.casefold() == filename.casefold()
+                and (target_dir / old_name).is_file()
+            ):
+                filename = old_name
     file_path = target_dir / filename
     file_path.write_text(xml_content, encoding="utf-8")
 
@@ -504,7 +499,7 @@ def save_preprint_article(
     xml_content: str,
     *,
     source: str,
-    short_id: str,
+    identifier: str,
     doi: str | None,
     output_dir: Path,
     validator: JATSValidator,
@@ -512,11 +507,9 @@ def save_preprint_article(
     search_id: str | None,
 ) -> ValidationResult:
     """Save a preprint under the same source-qualified filename in either mode."""
-    article_id = f"{source}:{short_id}"
-    filename = preprint_filename(output_dir, source, short_id, doi, workspace)
     if workspace is None:
-        _, result, _ = _save_article(
-            article_id, filename, xml_content, output_dir, validator
+        _, result, _ = save_pmc_article(
+            f"{source}:{identifier}", xml_content, output_dir, validator
         )
     else:
         result = validator.validate(xml_content)
@@ -526,7 +519,7 @@ def save_preprint_article(
             source=source,
             search_id=search_id or "",
             is_valid=result.status == ValidationStatus.VALID,
-            filename=filename,
+            filename=preprint_filename(output_dir, source, identifier, workspace),
         )
     return result
 

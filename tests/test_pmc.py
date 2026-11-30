@@ -718,6 +718,43 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert entry.pmcid == "PMC123"
         assert entry.filename == old_entry.filename
 
+    def test_colliding_source_ids_keep_distinct_manifest_files(self, tmp_path: Path):
+        output = tmp_path / "new"
+        papers = {
+            "biorxiv:series/supp:1": self.COMPLETE_XML,
+            "biorxiv:series_supp_1": self.COMPLETE_XML.replace(
+                "Test Title", "Second title"
+            ),
+        }
+        for article_id, xml in papers.items():
+            manifest = read_manifest(output)
+            _, _, entry = save_pmc_article(
+                article_id, xml, output, existing_manifest=manifest
+            )
+            manifest[article_id] = entry
+            write_manifest(output, manifest)
+
+        manifest = read_manifest(output)
+        assert {
+            key: (output / entry.filename).read_text()
+            for key, entry in manifest.items()
+        } == papers
+
+    def test_update_reuses_existing_mixed_case_pmc_filename(self, tmp_path: Path):
+        path, _, entry = save_pmc_article("PMC123", self.COMPLETE_XML, tmp_path)
+        assert path is not None
+        old_file = path.with_name("pMc123.xml")
+        path.rename(old_file)
+        old_entry = replace(entry, pmcid="pMc123", filename="valid/pMc123.xml")
+        write_manifest(tmp_path, {old_entry.pmcid: old_entry})
+        new_xml = self.COMPLETE_XML.replace("Test Title", "Updated title")
+        saved, _, updated = save_pmc_article(
+            "PMC123", new_xml, tmp_path, existing_manifest=read_manifest(tmp_path)
+        )
+        assert saved == old_file
+        assert (tmp_path / updated.filename).read_text() == new_xml
+        assert list(old_file.parent.glob("*.xml")) == [old_file]
+
     def test_invalid_xml_manifest_points_to_saved_file(self, tmp_path: Path):
         path, result, entry = save_pmc_article("PMC123", "<article>", tmp_path)
         assert result.status == ValidationStatus.INVALID

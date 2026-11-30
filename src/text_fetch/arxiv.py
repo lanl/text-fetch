@@ -513,7 +513,7 @@ def fetch_arxiv(
             result = save_preprint_article(
                 jats,
                 source="arxiv",
-                short_id=article.arxiv_id,
+                identifier=article.arxiv_id,
                 doi=article.doi,
                 output_dir=output_path,
                 validator=validator,
