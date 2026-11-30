@@ -66,7 +66,10 @@ def test_mixed_archive_excerpts_prose_and_preserves_physical_pages(
         member = archive.extractfile("guides/manual.PDF.xml")
         assert member is not None
         root = ET.fromstring(member.read())
-    assert root.findtext(".//article-id") == "guides/manual.PDF"
+    assert (
+        root.findtext(".//article-id[@specific-use='corpus-source']")
+        == "guides/manual.PDF"
+    )
     assert root.findtext(".//article-title") == "manual"
     assert root.findtext(".//abstract[@abstract-type='excerpt']/p") == (
         "Field crews measured overnight rainfall at the cedar grove."

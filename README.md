@@ -81,7 +81,7 @@ text-fetch corpus import ./notes --out ./tars/notes.tar.gz
 litkit --build-only --faiss-writer --tar-dir ./tars --papers-index flat --chunks-index flat
 ```
 
-To inspect the JATS for a single document, run `text-fetch corpus import ./notes/setup.md --out ./setup.xml`. Archive members retain their relative source paths, for example `instruments/setup.md.xml`.
+To inspect the JATS for a single document, run `text-fetch corpus import ./notes/setup.md --out ./setup.xml`. The JATS `article-id` with `specific-use="corpus-source"` contains the path relative to the input folder. Archive members retain their relative source paths, for example `instruments/setup.md.xml`.
 
 The first Markdown heading outside a list or block quote supplies the title. Text files and Markdown files without such a heading use the filename stem. To supply your own title and abstract in either text format, add YAML front matter at the top of the file.
 

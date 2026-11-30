@@ -123,7 +123,9 @@ def _serialize_jats(
     article = etree.Element("article")
     meta = etree.SubElement(etree.SubElement(article, "front"), "article-meta")
     etree.SubElement(
-        meta, "article-id", {"pub-id-type": "publisher-id"}
+        meta,
+        "article-id",
+        {"pub-id-type": "publisher-id", "specific-use": "corpus-source"},
     ).text = source.as_posix()
     titles = etree.SubElement(meta, "title-group")
     etree.SubElement(titles, "article-title").text = title

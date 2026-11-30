@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-11-30
+
+### Added
+- Import folders of Markdown, UTF-8 plain text and searchable PDFs with `text-fetch corpus import`.
+  The JATS archive preserves short body paragraphs, the corpus-relative filename and physical PDF pages for downstream citations.
+
 ## [0.3.3] - 2026-11-19
 
 ### Changed
