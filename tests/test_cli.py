@@ -242,6 +242,112 @@ class TestPmcFetchCommand:
 class TestUnifiedFetchCommand:
     """Tests for the unified fetch command."""
 
+    @pytest.mark.parametrize("source", ["biorxiv", "medrxiv", "chemrxiv", "europepmc"])
+    @pytest.mark.parametrize("unified", [True, False], ids=["unified", "standalone"])
+    def test_failed_second_page_exits_without_advancing_workspace(
+        self, runner, tmp_path, requests_mock, monkeypatch, source, unified
+    ):
+        from text_fetch.biorxiv import BiorxivClient
+        from text_fetch.checkpoint import FetchCheckpoint, get_checkpoint_path
+        from text_fetch.chemrxiv import ChemrxivClient
+        from text_fetch.common import RateLimiter
+        from text_fetch.europepmc import EuropePMCClient
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        if source == "chemrxiv":
+            url = f"{ChemrxivClient.BASE_URL}/items?skip="
+            first_url, next_url = url + "0", url + "1"
+            first = {"totalCount": 2, "itemHits": [{"item": {"id": "item_1"}}]}
+            options = ["--term", "optics"]
+        elif source == "europepmc":
+            url = f"{EuropePMCClient.BASE_URL}/search?cursorMark="
+            first_url, next_url = url + "*", url + "next"
+            first = {
+                "hitCount": 2,
+                "nextCursorMark": "next",
+                "resultList": {"result": [{"id": "1"}]},
+            }
+            options = ["--query", "optics"]
+        else:
+            url = f"{BiorxivClient.BASE_URL}/details/{source}/2024-01-01/2024-01-31/"
+            first_url, next_url = url + "0", url + "1"
+            first = {
+                "messages": [{"status": "ok", "cursor": 0, "count": 1, "total": 2}],
+                "collection": [{"doi": "10.1101/match"}],
+            }
+            options = ["--start-date", "2024-01-01", "--end-date", "2024-01-31"]
+
+        requests_mock.get(first_url, json=first)
+        failed = requests_mock.get(next_url, status_code=503)
+        ws = Workspace.init(tmp_path / "ws")
+        checkpoint = get_checkpoint_path(ws.path)
+        FetchCheckpoint.create({"query": "optics"}, source, 2, ws.path).save(checkpoint)
+        original = checkpoint.read_bytes()
+        command = [source, "fetch", *options]
+        if unified:
+            config = {
+                "sources": [source],
+                "date_range": {"start": "2024/01/01", "end": "2024/01/31"},
+            }
+            config_path = tmp_path / "config.json"
+            config_path.write_text(json.dumps(config))
+            command = ["fetch", "--config-file", str(config_path)]
+        result = runner.invoke(
+            cli,
+            [
+                *command,
+                "--out",
+                str(tmp_path / "out"),
+                "--workspace",
+                str(ws.path),
+                "--update",
+                "--resume",
+            ],
+        )
+        assert failed.called, result.output
+        assert result.exit_code == 1, result.output
+        assert "search failed" in result.output.lower()
+        assert Workspace.load(ws.path).get_last_fetch_date(source) is None
+        assert checkpoint.read_bytes() == original
+
+    @pytest.mark.parametrize("command", [["fetch"], ["pmc", "fetch"]])
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"esearchresult": ["malformed response"]},
+            {
+                "esearchresult": {
+                    "ERROR": "Search backend unavailable",
+                    "count": "0",
+                    "idlist": [],
+                }
+            },
+        ],
+    )
+    def test_pmc_search_error_exits_nonzero(
+        self, runner, tmp_path, mock_config_file, requests_mock, command, payload
+    ):
+        from text_fetch.ncbi import NCBIClient
+
+        requests_mock.get(f"{NCBIClient.BASE_URL}/esearch.fcgi", json=payload)
+        result = runner.invoke(
+            cli,
+            [
+                *command,
+                "--config-file",
+                str(mock_config_file),
+                "--out",
+                str(tmp_path / "out"),
+                "--email",
+                "test@example.com",
+            ],
+        )
+        assert result.exit_code == 1
+        assert "PubMed search failed" in result.output
+        assert requests_mock.call_count == 1
+
     @pytest.mark.parametrize(
         ("config_limits", "args", "selected"),
         [

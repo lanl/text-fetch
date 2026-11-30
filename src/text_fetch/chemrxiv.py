@@ -235,9 +235,21 @@ class ChemrxivClient:
         while True:
             size = min(50, max_results - count) if max_results else 50
             data = self._search_page(term, category_ids, date_from, date_to, size, skip)
-            if not data or not data.get("itemHits"):
-                return
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("itemHits"), list)
+                or not isinstance(data.get("totalCount"), int)
+            ):
+                raise requests.RequestException(
+                    f"Invalid ChemRxiv search page at offset {skip}"
+                )
             articles, total = self._parse_response(data)
+            if not data["itemHits"]:
+                if skip == 0 and total == 0:
+                    return
+                raise requests.RequestException(
+                    f"ChemRxiv search ended early at offset {skip}"
+                )
 
             for article in articles:
                 yield article
@@ -506,15 +518,21 @@ def fetch_chemrxiv(
             if article:
                 articles.append(article)
     else:
-        articles = list(
-            client.iter_search(
-                term=term,
-                category_ids=category_ids,
-                date_from=effective_date_from,
-                date_to=date_to,
-                max_results=max_results,
+        try:
+            articles = list(
+                client.iter_search(
+                    term=term,
+                    category_ids=category_ids,
+                    date_from=effective_date_from,
+                    date_to=date_to,
+                    max_results=max_results,
+                )
             )
-        )
+        except requests.RequestException as exc:
+            stats["errors"] = 1
+            stats["search_error"] = f"ChemRxiv search failed: {exc}"
+            logger.error(stats["search_error"])
+            return stats
 
     stats["articles_found"] = len(articles)
 

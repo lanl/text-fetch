@@ -330,14 +330,20 @@ class NCBIClient:
         response = self._request("esearch.fcgi", params)
 
         # Extract esearchresult from response
-        result = response.get("esearchresult") or {}
+        if not isinstance(response, dict):
+            raise NCBIRequestError("Invalid ESearch response: expected a JSON object")
+        result = response.get("esearchresult")
+        if not isinstance(result, dict):
+            detail = response.get("error") or "missing ESearch result object"
+            raise NCBIRequestError(f"Invalid ESearch response: {detail}")
+        if result.get("ERROR"):
+            raise NCBIRequestError(f"ESearch failed: {result['ERROR']}")
         try:
             count = int(result["count"])
             if count < 0 or not isinstance(result["idlist"], list):
                 raise ValueError("invalid count or ID list")
         except (KeyError, TypeError, ValueError) as exc:
-            detail = response.get("error") or result.get("ERROR") or str(exc)
-            raise NCBIRequestError(f"Invalid ESearch response: {detail}") from exc
+            raise NCBIRequestError(f"Invalid ESearch response: {exc}") from exc
 
         # Normalize the response structure
         return {
@@ -412,12 +418,13 @@ class NCBIClient:
     ) -> list[str]:
         """Search and return just the list of IDs.
 
-        Convenience method that wraps esearch() and returns only the ID list.
+        PubMed searches can span multiple ESearch windows.
 
         Args:
             query: Search query using PubMed query syntax.
             db: Database to search (default: "pubmed").
-            max_results: Maximum number of results to return.
+            max_results: Maximum number of results to return. For PubMed, zero
+                requests all matches.
 
         Returns:
             List of matching IDs (PMIDs for pubmed database).

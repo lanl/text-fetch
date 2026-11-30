@@ -112,7 +112,8 @@ class ArxivClient:
     RATE_LIMIT = 3.0
     MAX_RETRIES = 3
     PAGE_SIZE = 1000
-    RESULT_WINDOW = 30_000
+    # The live API rejects offsets at and above 10,000.
+    RESULT_WINDOW = 10_000
 
     def __init__(self) -> None:
         """Initialize arXiv client."""
@@ -142,7 +143,6 @@ class ArxivClient:
         if start < 0 or max_results < 0:
             raise ValueError("start and max_results must be nonnegative")
         articles: list[ArxivArticle] = []
-        total = None
         while start < self.RESULT_WINDOW:
             size = min(self.PAGE_SIZE, self.RESULT_WINDOW - start)
             if max_results:

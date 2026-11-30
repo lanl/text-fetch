@@ -243,6 +243,8 @@ class BiorxivClient:
         end_date: str,
         category: str | None = None,
         cursor: int = 0,
+        *,
+        raise_on_error: bool = False,
     ) -> tuple[list[BiorxivArticle], int | None]:
         """Fetch articles by date range.
 
@@ -251,6 +253,7 @@ class BiorxivClient:
             end_date: End date (YYYY-MM-DD).
             category: Optional category filter.
             cursor: Pagination cursor.
+            raise_on_error: Report a failed or incomplete listing page.
 
         Returns:
             Tuple of (articles, next_cursor).
@@ -260,7 +263,25 @@ class BiorxivClient:
             endpoint += f"?category={category.replace(' ', '_')}"
 
         data = self._request(endpoint)
-        return self._parse_response(data, cursor)
+        if not raise_on_error:
+            return self._parse_response(data, cursor)
+        try:
+            if data is None:
+                raise ValueError("no response")
+            rows = data["collection"]
+            msg = data["messages"][0]
+            status = msg.get("status", "ok")
+            if status == "no posts found" and rows == [] and cursor == 0:
+                return [], None
+            if status != "ok" or not isinstance(rows, list):
+                raise ValueError(f"invalid listing (status {status})")
+            if not rows and (cursor or int(msg.get("total", 0))):
+                raise ValueError("missing promised records")
+            return self._parse_response(data, cursor)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise requests.RequestException(
+                f"Invalid {self.server} listing at cursor {cursor}: {exc}"
+            ) from exc
 
     def _doi_details(self, doi: str) -> dict[str, Any] | None:
         return self._request(f"/details/{self.server}/{doi}/na")
@@ -422,7 +443,7 @@ class BiorxivClient:
 
         while True:
             articles, next_cursor = self.get_by_date_range(
-                start_date, end_date, category, cursor
+                start_date, end_date, category, cursor, raise_on_error=True
             )
 
             for article in articles:
@@ -664,40 +685,33 @@ def _fetch_preprints(
     client = BiorxivClient(server=server)
     grobid_client = None
 
-    # Get articles
-    if dois:
-        articles = client.get_by_dois([client.normalize_doi(d) for d in dois])
-    elif search_query:
-        search_start = effective_start_date
-        search_end = end_date
-        if effective_days:
-            search_start, search_end = _recent_dates(effective_days)
-        try:
+    try:
+        if dois:
+            articles = client.get_by_dois([client.normalize_doi(d) for d in dois])
+        elif search_query:
+            search_start = effective_start_date
+            search_end = end_date
+            if effective_days:
+                search_start, search_end = _recent_dates(effective_days)
             articles = client.search_europepmc(
                 search_query, search_start, search_end, category, max_results
             )
-        except requests.RequestException as exc:
-            stats["errors"] = 1
-            stats["search_error"] = f"{server} search failed: {exc}"
-            logger.error(stats["search_error"])
-            return stats
-    else:
-        # Use effective dates for update mode
-        search_start = effective_start_date
-        search_end = end_date
-        search_days = effective_days
-
-        # If update mode with effective_start_date but no end_date, use today
-        if effective_start_date and not search_end and not search_days:
-            search_end = datetime.now().strftime("%Y-%m-%d")
-
-        articles = client.search(
-            start_date=search_start,
-            end_date=search_end,
-            category=category,
-            days=search_days,
-            max_results=max_results,
-        )
+        else:
+            search_end = end_date
+            if effective_start_date and not search_end and not effective_days:
+                search_end = datetime.now().strftime("%Y-%m-%d")
+            articles = client.search(
+                start_date=effective_start_date,
+                end_date=search_end,
+                category=category,
+                days=effective_days,
+                max_results=max_results,
+            )
+    except requests.RequestException as exc:
+        stats["errors"] = 1
+        stats["search_error"] = f"{server} search failed: {exc}"
+        logger.error(stats["search_error"])
+        return stats
 
     stats["articles_found"] = len(articles)
 
