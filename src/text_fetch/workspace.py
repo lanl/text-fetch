@@ -700,7 +700,10 @@ class Workspace:
         self.valid_dir.mkdir()
         self.incomplete_dir.mkdir()
 
-        # Clear DOI index
+        # Clear filename reservations along with the files they refer to.
+        from .preprint_files import NAME_DATABASE
+
+        (self.meta_dir / NAME_DATABASE).unlink(missing_ok=True)
         self.doi_index.clear()
 
         if not keep_history:

@@ -20,7 +20,7 @@ __all__ = [
 import hashlib
 import json
 import logging
-import re
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -35,6 +35,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
 )
 from .common import normalize_pmcid
+from .preprint_files import article_filename, preprint_filename
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -337,8 +338,15 @@ def read_manifest(output_dir: Path | str) -> dict[str, ManifestEntry]:
 
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entries = data.get("articles", [])
-        return {e["pmcid"]: ManifestEntry.from_dict(e) for e in entries if "pmcid" in e}
+        entries = {}
+        for record in data.get("articles", []):
+            if "pmcid" in record:
+                entry = ManifestEntry.from_dict(record)
+                # Old manifests could use any casing for the PMC prefix.
+                with suppress(ValueError):
+                    entry.pmcid = normalize_pmcid(entry.pmcid)
+                entries[entry.pmcid] = entry
+        return entries
     except (json.JSONDecodeError, OSError) as e:
         logger.warning("Failed to read manifest: %s", e)
         return {}
@@ -390,11 +398,6 @@ def write_manifest(
     return manifest_path
 
 
-def _article_filename(stem: str) -> str:
-    """Make an XML basename from an identifier on both POSIX and Windows."""
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem) + ".xml"
-
-
 def save_pmc_article(
     pmcid: str,
     xml_content: str,
@@ -420,13 +423,15 @@ def save_pmc_article(
     """
     # Older callers also use source-qualified IDs such as arxiv:hep-th/9901001.
     article_id = pmcid if ":" in pmcid else normalize_pmcid(pmcid)
+    legacy_id = pmcid if pmcid.upper().startswith("PMC") else f"PMC{pmcid}"
+    existing = existing_manifest or {}
     return _save_article(
         article_id,
-        _article_filename(article_id),
+        article_filename(article_id),
         xml_content,
         Path(output_dir),
         validator or JATSValidator(),
-        existing_manifest,
+        existing.get(article_id) or existing.get(legacy_id),
     )
 
 
@@ -436,27 +441,25 @@ def _save_article(
     xml_content: str,
     output_dir: Path,
     validator: JATSValidator,
-    existing_manifest: dict[str, ManifestEntry] | None = None,
+    existing: ManifestEntry | None = None,
 ) -> tuple[Path | None, ValidationResult, ManifestEntry]:
     """Save JATS under a flat filename and retain the source ID in the manifest."""
     # Compute content hash for deduplication
     content_hash = compute_sha256(xml_content)
 
     # Check for duplicate
-    if existing_manifest and article_id in existing_manifest:
-        existing = existing_manifest[article_id]
-        if existing.sha256 == content_hash:
-            logger.debug("Skipping %s: already in manifest with same hash", article_id)
-            # Return existing info without re-saving
-            result = ValidationResult(
-                status=ValidationStatus(existing.status),
-                has_title=existing.has_title,
-                has_abstract=existing.has_abstract,
-                has_body=existing.has_body,
-                body_chars=existing.body_chars,
-                pmcid=article_id,
-            )
-            return None, result, existing
+    if existing and existing.sha256 == content_hash:
+        logger.debug("Skipping %s: already in manifest with same hash", article_id)
+        # Return existing info without re-saving
+        result = ValidationResult(
+            status=ValidationStatus(existing.status),
+            has_title=existing.has_title,
+            has_abstract=existing.has_abstract,
+            has_body=existing.has_body,
+            body_chars=existing.body_chars,
+            pmcid=article_id,
+        )
+        return None, result, existing
 
     # Validate content
     result = validator.validate(xml_content)
@@ -510,7 +513,7 @@ def save_preprint_article(
 ) -> ValidationResult:
     """Save a preprint under the same source-qualified filename in either mode."""
     article_id = f"{source}:{short_id}"
-    filename = _article_filename(article_id)
+    filename = preprint_filename(output_dir, source, short_id, doi, workspace)
     if workspace is None:
         _, result, _ = _save_article(
             article_id, filename, xml_content, output_dir, validator

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -684,6 +685,38 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
             existing_manifest=read_manifest(tmp_path),
         )
         assert duplicate is None
+
+    @pytest.mark.parametrize(
+        ("requested", "old_key"),
+        [("pmc123", "pmc123"), ("arxiv:2301.12345", "PMCarxiv:2301.12345")],
+    )
+    def test_duplicate_in_legacy_manifest_keeps_its_filename(
+        self, tmp_path: Path, requested: str, old_key: str
+    ):
+        _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
+        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{old_key}.xml")
+        path, _, entry = save_pmc_article(
+            requested,
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest={old_key: old_entry},
+        )
+        assert path is None
+        assert entry.filename == old_entry.filename
+
+    def test_uppercase_request_reuses_a_mixed_case_manifest_entry(self, tmp_path: Path):
+        _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
+        old_entry = replace(exemplar, pmcid="pMc123", filename="valid/pMc123.xml")
+        write_manifest(tmp_path, {old_entry.pmcid: old_entry})
+        path, _, entry = save_pmc_article(
+            "PMC123",
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest=read_manifest(tmp_path),
+        )
+        assert path is None
+        assert entry.pmcid == "PMC123"
+        assert entry.filename == old_entry.filename
 
     def test_invalid_xml_manifest_points_to_saved_file(self, tmp_path: Path):
         path, result, entry = save_pmc_article("PMC123", "<article>", tmp_path)

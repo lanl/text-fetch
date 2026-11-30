@@ -179,15 +179,43 @@ def extract_doi_from_text(text: str) -> str | None:
 
 
 def iter_saved_articles(directory: Path) -> Iterator[Path]:
-    """Yield flat XML files and preprints saved under legacy DOI-prefix folders."""
+    """Yield flat XML files and preprints saved under older DOI-derived folders."""
+    from .workspace import DOIIndex, Workspace
+
+    index: DOIIndex | None = None
     for path in directory.glob("*"):
         if path.match("*.xml") and path.is_file():
             yield path
-        elif (
-            re.fullmatch(r"(?:bio|med)rxiv_10\.[0-9]{4,9}", path.name)
-            and not path.is_symlink()
+            continue
+        if (
+            not path.name.startswith(("biorxiv_", "medrxiv_"))
+            or not path.is_dir()
+            or path.is_symlink()
         ):
+            continue
+        # Before short IDs supported arbitrary prefixes, the slash in the
+        # DOI created a directory named after the registrant.
+        if re.fullmatch(r"(?:bio|med)rxiv_10\.[0-9]{4,9}", path.name):
             yield from (file for file in path.rglob("*.xml") if file.is_file())
+            continue
+        # A slash within a 10.1101 suffix could also create a directory.
+        # Use the index to distinguish these files from user-created folders.
+        if index is None:
+            index = DOIIndex(
+                directory.parent / Workspace.META_DIR / Workspace.DOI_INDEX_FILE
+            )
+        source, _, suffix_head = path.name.partition("_")
+        for file in path.rglob("*.xml"):
+            suffix = file.relative_to(path).with_suffix("").as_posix()
+            record = index.get(f"10.1101/{suffix_head}/{suffix}")
+            relative = file.relative_to(directory.parent).as_posix()
+            if (
+                record
+                and record.get("source") == source
+                and str(record.get("file")).replace("\\", "/") == relative
+                and file.is_file()
+            ):
+                yield file
 
 
 def create_jats_tarball(

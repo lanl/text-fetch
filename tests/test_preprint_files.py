@@ -1,5 +1,6 @@
 """Fetch preprints into plain directories and persistent workspaces."""
 
+import os
 import tarfile
 from pathlib import Path
 
@@ -111,6 +112,7 @@ def test_build_includes_legacy_doi_paths_in_place(
         "10.64898/2026.08.28.747819": Path(
             "valid/biorxiv_10.64898/2026.08.28.747819.xml"
         ),
+        "10.1101/series/supp-1": Path("valid/biorxiv_series/supp-1.xml"),
         "10.64898/2026.08.29.747820": Path(
             "incomplete/medrxiv_10.64898/2026.08.29.747820.xml"
         ),
@@ -120,12 +122,13 @@ def test_build_includes_legacy_doi_paths_in_place(
         (tmp_path / path).write_text(JATS.replace("Example preprint", doi))
         ws.doi_index.add(doi, str(path), path.parts[1].split("_")[0], "search_001")
     # User-created subdirectories aren't part of the old preprint layout.
-    (ws.valid_dir / "scratch").mkdir()
-    (ws.valid_dir / "scratch/draft.xml").write_text("<draft/>")
+    for name in ("scratch", "biorxiv_notes"):
+        (ws.valid_dir / name).mkdir()
+        (ws.valid_dir / name / "draft.xml").write_text("<draft/>")
 
     ws = Workspace.load(tmp_path)
     stats = ws.get_statistics()
-    assert (stats["total_valid"], stats["total_incomplete"]) == (1, 1)
+    assert (stats["total_valid"], stats["total_incomplete"]) == (2, 1)
     archive = tmp_path / "papers.tar.gz"
     ws.build_tarball(archive, include_incomplete=include_incomplete)
     with tarfile.open(archive) as tar:
@@ -143,3 +146,63 @@ def test_build_includes_legacy_doi_paths_in_place(
                 assert member and member.read().decode() == JATS.replace(
                     "Example preprint", doi
                 )
+
+
+@pytest.mark.parametrize(
+    "dois",
+    [
+        ("10.1101/2026.08.28.747819", "10.64898/2026.08.28.747819"),
+        ("10.64898/series/supp:1", "10.64898/series_supp_1"),
+    ],
+    ids=["different-registrants", "flattened-punctuation"],
+)
+def test_conflicting_dois_keep_both_papers_across_fetches(
+    dois, workspace, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    for number, doi in enumerate(dois):
+        url = f"https://example.org/paper{number}.xml"
+        requests_mock.get(
+            f"{BiorxivClient.BASE_URL}/details/biorxiv/{doi}/na",
+            json={"collection": [{"doi": doi, "jatsxml": url}]},
+        )
+        requests_mock.get(url, text=JATS.replace("Example preprint", f"Paper {number}"))
+
+    for doi in [*dois, *reversed(dois)]:
+        ws = Workspace.load(tmp_path) if workspace else None
+        stats = fetch_biorxiv(dois=[doi], output_dir=tmp_path, workspace=ws)
+        assert stats["errors"] == 0
+    files = list((tmp_path / "valid").glob("*.xml"))
+    assert len(files) == 2
+    assert {p.read_text() for p in files} == {
+        JATS.replace("Example preprint", f"Paper {i}") for i in range(2)
+    }
+    if workspace:
+        index = Workspace.load(tmp_path).doi_index
+        for number, doi in enumerate(dois):
+            entry = index.get(doi)
+            assert entry and (tmp_path / entry["file"]).read_text() == JATS.replace(
+                "Example preprint", f"Paper {number}"
+            )
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Old filenames containing a colon were POSIX-only"
+)
+def test_refetch_reuses_existing_plain_filename(
+    tmp_path: Path, requests_mock: Mocker, monkeypatch
+) -> None:
+    monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+    doi = "10.1101/2024.01.15.123456"
+    url = "https://example.org/preprint.xml"
+    requests_mock.get(
+        f"{BiorxivClient.BASE_URL}/details/biorxiv/{doi}/na",
+        json={"collection": [{"doi": doi, "jatsxml": url}]},
+    )
+    requests_mock.get(url, text=JATS)
+    path = tmp_path / "valid" / "PMCbiorxiv:2024.01.15.123456.xml"
+    path.parent.mkdir()
+    path.write_text("<article><article-title>Earlier version</article-title></article>")
+    stats = fetch_biorxiv(dois=[doi], output_dir=tmp_path)
+    assert stats["errors"] == 0
+    assert list(path.parent.glob("*.xml")) == [path]
+    assert path.read_text() == JATS
