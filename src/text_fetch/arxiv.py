@@ -6,6 +6,7 @@ __all__ = ["ArxivClient", "ArxivArticle", "build_query", "fetch_arxiv"]
 
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +21,7 @@ from .checkpoint import (
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
-from .common import RateLimiter
+from .common import MAX_RETRY_WAIT, RateLimiter, retry_after_seconds
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -104,11 +105,12 @@ def build_query(
 class ArxivClient:
     """arXiv API client with rate limiting."""
 
-    BASE_URL = "http://export.arxiv.org/api/query"
+    BASE_URL = "https://export.arxiv.org/api/query"
     PDF_URL_TEMPLATE = "https://arxiv.org/pdf/{arxiv_id}.pdf"
 
     # arXiv requests 3-second delay between requests
     RATE_LIMIT = 3.0
+    MAX_RETRIES = 3
 
     def __init__(self) -> None:
         """Initialize arXiv client."""
@@ -130,9 +132,11 @@ class ArxivClient:
 
         Returns:
             List of ArxivArticle objects.
-        """
-        self.limiter.wait()
 
+        Raises:
+            requests.RequestException: If the search request fails. HTTP 429
+                and 5xx responses are retried before raising.
+        """
         params: dict[str, str | int] = {
             "search_query": query,
             "start": start,
@@ -141,17 +145,24 @@ class ArxivClient:
             "sortOrder": "descending",
         }
 
-        try:
-            resp = self.session.get(
-                self.BASE_URL,
-                params=params,
-                timeout=30,
+        for attempt in range(self.MAX_RETRIES + 1):
+            self.limiter.wait()
+            resp = self.session.get(self.BASE_URL, params=params, timeout=30)
+            retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+            if not retryable or attempt == self.MAX_RETRIES:
+                break
+            delay = retry_after_seconds(
+                resp.headers.get("Retry-After"), self.RATE_LIMIT * 2**attempt
             )
-            resp.raise_for_status()
-            return self._parse_atom_feed(resp.text)
-        except requests.RequestException as e:
-            logger.error("arXiv API request failed: %s", e)
-            return []
+            if delay > MAX_RETRY_WAIT:
+                break
+            logger.warning(
+                "arXiv returned HTTP %d, retrying in %.1fs", resp.status_code, delay
+            )
+            time.sleep(delay)
+
+        resp.raise_for_status()
+        return self._parse_atom_feed(resp.text)
 
     def _parse_atom_feed(self, xml_content: str) -> list[ArxivArticle]:
         """Parse arXiv Atom feed into article list."""
@@ -163,8 +174,17 @@ class ArxivClient:
 
         articles = []
         root = ET.fromstring(xml_content)
+        if root.tag != f"{{{ns['atom']}}}feed":
+            raise ET.ParseError("Expected an arXiv Atom feed")
 
         for entry in root.findall("atom:entry", ns):
+            entry_id = entry.findtext("atom:id", "", ns)
+            if entry_id.startswith(
+                ("http://arxiv.org/api/errors", "https://arxiv.org/api/errors")
+            ):
+                raise ET.ParseError(
+                    entry.findtext("atom:summary", "arXiv rejected the query", ns)
+                )
             try:
                 article = self._parse_entry(entry, ns)
                 if article:
@@ -399,7 +419,13 @@ def fetch_arxiv(
         logger.info("GROBID: %s", grobid_client.url)
 
     # Search arXiv
-    articles = arxiv_client.search(effective_query, max_results=max_results)
+    try:
+        articles = arxiv_client.search(effective_query, max_results=max_results)
+    except (requests.RequestException, ET.ParseError) as e:
+        stats["errors"] = 1
+        stats["search_error"] = f"arXiv search failed: {e}"
+        logger.error(stats["search_error"])
+        return stats
     stats["articles_found"] = len(articles)
 
     if verbose:

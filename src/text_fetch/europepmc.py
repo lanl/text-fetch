@@ -162,7 +162,7 @@ class EuropePMCClient:
         Args:
             endpoint: API endpoint path.
             params: Query parameters.
-            max_retries: Number of retries for transient errors (502, 503, timeout).
+            max_retries: Number of retries for 502, 503, 504, or a timeout.
             retry_delay: Seconds to wait between retries.
 
         Returns:
@@ -182,7 +182,7 @@ class EuropePMCClient:
                 return result
 
             except requests.exceptions.HTTPError as e:
-                status_code = e.response.status_code if e.response else 0
+                status_code = e.response.status_code if e.response is not None else None
                 # Transient errors - retry
                 if status_code in (502, 503, 504) and attempt < max_retries:
                     logger.warning(
@@ -1381,6 +1381,7 @@ def fetch_europepmc(
     # Process articles
     validator = JATSValidator()
     total = len(fetchable)
+    has_unavailable_full_text = False
 
     for i, article in enumerate(fetchable):
         # We know pmcid is not None because we filtered for it above
@@ -1425,11 +1426,14 @@ def fetch_europepmc(
                 if verbose:
                     logger.info("Using NCBI for full-text downloads")
 
-            xml_content = ncbi_client.fetch_pmc_xml(article_pmcid)
+            xml_content = ncbi_client.fetch_pmc_xml(
+                article_pmcid, raise_on_invalid=True
+            )
 
             if xml_content is None:
-                stats["errors"] += 1
-                checkpoint.mark_failed(article_pmcid, "Failed to fetch full-text XML")
+                has_unavailable_full_text = True
+                stats["skipped"] += 1
+                checkpoint.mark_failed(article_pmcid, "Full text unavailable")
                 checkpoint.save_if_needed(checkpoint_path)
                 continue
             stats["fetched"] += 1
@@ -1483,8 +1487,8 @@ def fetch_europepmc(
         if verbose:
             logger.info("Fetch complete, checkpoint cleared")
 
-    # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0:
+    # Keep the update window open for unavailable full text.
+    if workspace and stats["errors"] == 0 and not has_unavailable_full_text:
         workspace.update_source_record(
             "europepmc",
             stats["fetched"],

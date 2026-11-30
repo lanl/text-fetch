@@ -464,6 +464,76 @@ class TestUnifiedFetchCommand:
         assert "ERROR" in result.output
         assert "Total errors: 1" in result.output
 
+    def test_partial_archive_after_search_failure(
+        self, runner, tmp_path, mock_config_file
+    ):
+        import tarfile
+
+        output = tmp_path / "out"
+        article = output / "pmc" / "valid" / "PMC1.xml"
+        article.parent.mkdir(parents=True)
+        article.write_text("<article/>")
+        stats = {
+            "per_source": {
+                "arxiv": {"search_error": "arXiv search failed", "errors": 1},
+                "pmc": {"fetched": 1, "valid": 1},
+            },
+            "total_fetched": 1,
+            "total_valid": 1,
+            "total_incomplete": 0,
+            "total_errors": 1,
+            "duplicates_removed": 0,
+        }
+        with patch("text_fetch.fetch.unified_fetch", return_value=stats):
+            result = runner.invoke(
+                cli,
+                [
+                    "fetch",
+                    "--config-file",
+                    str(mock_config_file),
+                    "--sources",
+                    "arxiv,pmc",
+                    "--email",
+                    "test@example.com",
+                    "--out",
+                    str(output),
+                    "--tarball-only",
+                ],
+            )
+        assert result.exit_code == 1, result.output
+        assert "arXiv search failed" in result.output
+        with tarfile.open(output / "unified_corpus.tar.gz") as archive:
+            assert "pmc/valid/PMC1.xml" in archive.getnames()
+        assert article.is_file()
+
+    def test_failed_search_preserves_previous_archive(
+        self, runner, tmp_path, mock_config_file, requests_mock
+    ):
+        from text_fetch.arxiv import ArxivClient
+
+        archive = tmp_path / "unified_corpus.tar.gz"
+        archive.write_bytes(b"previous archive")
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        requests_mock.get(ArxivClient.BASE_URL, status_code=400)
+        result = runner.invoke(
+            cli,
+            [
+                "fetch",
+                "--config-file",
+                str(mock_config_file),
+                "--sources",
+                "arxiv",
+                "--out",
+                str(tmp_path),
+                "--grobid-url",
+                "http://grobid.test",
+                "--tarball-only",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "arXiv search failed" in result.output
+        assert archive.read_bytes() == b"previous archive"
+
 
 class TestBiorxivFetchCommand:
     """Tests for biorxiv fetch command."""
@@ -885,8 +955,13 @@ class TestFromPlanMalformedStats:
 
     @pytest.mark.parametrize(
         "stats",
-        [None, {"expansion_stats": None}, {"expansion_stats": []}]
-        + [{"expansion_stats": {"lookup_failed": "2"}}, "x"],
+        [
+            None,
+            {"expansion_stats": None},
+            {"expansion_stats": []},
+            {"expansion_stats": {"lookup_failed": "2"}},
+            "x",
+        ],
     )
     @patch("text_fetch.fetch.unified_fetch")
     def test_runs_without_warning(
@@ -926,6 +1001,95 @@ class TestFromPlanMalformedStats:
 
 class TestArxivFetchCommand:
     """Tests for arxiv fetch command."""
+
+    @pytest.mark.parametrize(
+        "unified", [False, True], ids=["arxiv-fetch", "unified-fetch"]
+    )
+    def test_update_after_search_outage(
+        self, runner, tmp_path, mock_config_file, requests_mock, monkeypatch, unified
+    ):
+        from text_fetch.arxiv import ArxivClient
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "workspace")
+        ws.update_source_record("arxiv", 5)
+        previous = ws.manifest.source_records["arxiv"].last_fetch
+        args = ["fetch", "--sources", "arxiv"] if unified else ["arxiv", "fetch"]
+        args += [
+            "--config-file",
+            str(mock_config_file),
+            "--out",
+            str(tmp_path / "output"),
+            "--workspace",
+            str(ws.path),
+            "--update",
+            "--grobid-url",
+            "http://grobid.test",
+        ]
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        outage = requests_mock.get(ArxivClient.BASE_URL, status_code=503)
+
+        failed = runner.invoke(cli, args)
+
+        assert failed.exit_code == 1, failed.output
+        assert "arXiv search failed" in failed.output and "503" in failed.output
+        assert outage.call_count == 4
+        workspace = Workspace.load(ws.path)
+        assert workspace.manifest.source_records["arxiv"].last_fetch == previous
+        stats = workspace.get_searches()[0].statistics
+        assert stats["total_errors" if unified else "errors"] == 1
+
+        requests_mock.get(
+            ArxivClient.BASE_URL, text='<feed xmlns="http://www.w3.org/2005/Atom"/>'
+        )
+        recovered = runner.invoke(cli, args)
+
+        assert recovered.exit_code == 0, recovered.output
+        workspace = Workspace.load(ws.path)
+        record = workspace.manifest.source_records["arxiv"]
+        assert record.last_fetch > previous
+        assert record.papers_fetched == 5
+        stats = workspace.get_searches()[0].statistics
+        assert stats["total_errors" if unified else "errors"] == 0
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "<html>Temporarily unavailable</html>",
+            '<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+            "<id>http://arxiv.org/api/errors#incorrect_id_format</id>"
+            "<summary>Invalid identifier</summary></entry></feed>",
+        ],
+    )
+    def test_invalid_search_response_is_a_failure(
+        self, runner, tmp_path, requests_mock, body
+    ):
+        from text_fetch.arxiv import ArxivClient
+        from text_fetch.workspace import Workspace
+
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        requests_mock.get(ArxivClient.BASE_URL, text=body)
+        result = runner.invoke(
+            cli,
+            [
+                "arxiv",
+                "fetch",
+                "--query",
+                "cat:cs.AI",
+                "--out",
+                str(tmp_path),
+                "--workspace",
+                str(tmp_path),
+                "--update",
+                "--grobid-url",
+                "http://grobid.test",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "arXiv search failed" in result.output
+        assert Workspace.load(tmp_path).get_source_record("arxiv") is None
+        assert requests_mock.call_count == 2
 
     def test_arxiv_requires_query_or_config(
         self, runner: CliRunner, tmp_path: Path

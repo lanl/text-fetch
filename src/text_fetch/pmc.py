@@ -675,6 +675,7 @@ def fetch_pmc(
         validator = JATSValidator()
         pmcids = list(pmcid_map.values())
         total = len(pmcids)
+        has_unavailable_full_text = False
 
         for i, pmcid in enumerate(pmcids):
             if progress_callback:
@@ -687,11 +688,12 @@ def fetch_pmc(
 
             try:
                 # Fetch XML
-                xml_content = client.fetch_pmc_xml(pmcid)
+                xml_content = client.fetch_pmc_xml(pmcid, raise_on_invalid=True)
 
                 if xml_content is None:
-                    stats["errors"] += 1
-                    checkpoint.mark_failed(pmcid, "Failed to fetch XML")
+                    has_unavailable_full_text = True
+                    stats["skipped"] += 1
+                    checkpoint.mark_failed(pmcid, "Full text unavailable")
                     checkpoint.save_if_needed(checkpoint_path)
                     continue
 
@@ -773,8 +775,8 @@ def fetch_pmc(
     if not workspace:
         write_manifest(output_path, manifest, metadata={"query": effective_query})
 
-    # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0:
+    # Keep the update window open for unavailable full text.
+    if workspace and stats["errors"] == 0 and not has_unavailable_full_text:
         workspace.update_source_record("pmc", stats["fetched"])
 
     if verbose:

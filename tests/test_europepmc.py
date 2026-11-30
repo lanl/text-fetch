@@ -5,7 +5,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-
 from text_fetch.europepmc import (
     EuropePMCArticle,
     EuropePMCClient,
@@ -329,6 +328,28 @@ class TestEuropePMCClient:
         assert articles == []
         assert total == 0
         assert next_cursor is None
+
+    @pytest.mark.parametrize("status", [502, 503, 504])
+    def test_transient_error_retries_same_search_page(
+        self, requests_mock, monkeypatch, status
+    ):
+        payload = {
+            "hitCount": 1,
+            "resultList": {"result": [{"id": "123", "source": "MED"}]},
+        }
+        page = requests_mock.get(
+            f"{EuropePMCClient.BASE_URL}/search",
+            [
+                {"status_code": status},
+                {"json": payload},
+            ],
+        )
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        articles, _, total = EuropePMCClient().search("test", cursor="page-two")
+
+        assert [a.id for a in articles] == ["123"]
+        assert total == 1
+        assert [r.qs["cursormark"] for r in page.request_history] == [["page-two"]] * 2
 
     def test_get_full_text_xml_success(self, requests_mock) -> None:
         """get_full_text_xml returns XML content."""
@@ -1827,10 +1848,14 @@ class TestExpansionDedup:
 class TestFetchEuropepmc:
     """Tests for fetch_europepmc function."""
 
-    def test_mark_failed_called_on_fetch_none(
+    def test_unavailable_full_text_is_skipped_and_can_be_retried(
         self, tmp_path: Path, requests_mock
     ) -> None:
-        """mark_failed is called when NCBI returns None."""
+        """A missing article is skipped and stays eligible for a later update."""
+        from text_fetch.checkpoint import load_checkpoint_if_exists
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "corpus")
         # Mock search to return one article with PMCID
         search_response = {
             "hitCount": 1,
@@ -1859,22 +1884,17 @@ class TestFetchEuropepmc:
 
         stats = fetch_europepmc(
             query="test",
-            output_dir=tmp_path,
+            workspace=ws,
             max_results=1,
             email="test@example.com",  # Required for NCBI
         )
 
-        assert stats["errors"] == 1
+        assert stats["errors"] == 0
+        assert stats["skipped"] == 1
         assert stats["fetched"] == 0
-
-        # Check checkpoint contains failed ID
-        checkpoint_path = tmp_path / ".text-fetch" / "checkpoint.json"
-        if checkpoint_path.exists():
-            import json
-
-            checkpoint_data = json.loads(checkpoint_path.read_text())
-            failed_ids = [f["id"] for f in checkpoint_data.get("failed", [])]
-            assert "PMC123456" in failed_ids
+        assert Workspace.load(ws.path).get_source_record("europepmc") is None
+        checkpoint = load_checkpoint_if_exists(ws.path)
+        assert checkpoint is not None and checkpoint.is_failed("PMC123456")
 
     def test_checkpoint_contains_failed_ids(
         self, tmp_path: Path, requests_mock
@@ -1908,7 +1928,7 @@ class TestFetchEuropepmc:
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
             json=search_response,
         )
-        # First article fails (404 = not found, no retry), second succeeds
+        # First article fails authorization, second succeeds.
         # Use NCBI endpoint (all PMCID articles use NCBI)
         valid_xml = """<?xml version="1.0"?>
         <pmc-articleset>
@@ -1922,11 +1942,10 @@ class TestFetchEuropepmc:
             <body><p>Test content.</p></body>
         </article>
         </pmc-articleset>"""
-        # Mock NCBI - first call fails (404), second succeeds
         requests_mock.get(
             "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
             [
-                {"status_code": 404},  # First article fails (not found)
+                {"status_code": 403},
                 {"text": valid_xml},  # Second article succeeds
             ],
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "RateLimiter",
+    "MAX_RETRY_WAIT",
     "build_provenance",
     "clean",
     "create_jats_tarball",
@@ -16,6 +17,7 @@ __all__ = [
     "find_jats_files",
     "normalize_pmcid",
     "read_tarball_provenance",
+    "retry_after_seconds",
     "sha1_of_bytes",
     "sha1_of_file",
     "validate_and_collect_stats",
@@ -30,10 +32,14 @@ import tempfile
 import time
 import unicodedata
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from unidecode import unidecode
+
+# Give the caller the HTTP error when the service asks for more than six hours.
+MAX_RETRY_WAIT = 6 * 60 * 60
 
 
 def clean(text: str, normalize_unicode: bool = False) -> str:
@@ -115,6 +121,23 @@ class RateLimiter:
         if delta < self.min_interval:
             time.sleep(self.min_interval - delta)
         self.last = time.time()
+
+
+def retry_after_seconds(header: str | None, fallback: float) -> float:
+    """Read a Retry-After delay or HTTP date, falling back on invalid headers."""
+    if not header:
+        return fallback
+    value = header.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        # The obsolete asctime HTTP-date format has no explicit time zone.
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    except (ValueError, OverflowError):
+        return fallback
 
 
 _PMCID_RE = re.compile(r"(?:pmc)?([0-9]+)", re.IGNORECASE)

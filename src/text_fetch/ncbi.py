@@ -13,13 +13,21 @@ __all__ = [
     "NCBIRequestError",
 ]
 
+import contextlib
 import logging
 import time
+import xml.etree.ElementTree as ET
+from io import StringIO
 from typing import Any
 
 import requests
 
-from text_fetch.common import RateLimiter, normalize_pmcid
+from text_fetch.common import (
+    MAX_RETRY_WAIT,
+    RateLimiter,
+    normalize_pmcid,
+    retry_after_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +47,16 @@ class NCBIRateLimitError(NCBIError):
 class NCBIRequestError(NCBIError):
     """Raised when an NCBI API request fails."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        response: requests.Response | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.response = response
 
 
 class NCBIClient:
@@ -149,8 +164,12 @@ class NCBIClient:
                 )
 
                 # Check for rate limiting (HTTP 429)
-                if response.status_code == 429:
-                    retry_after = int(response.headers.get("Retry-After", 60))
+                if response.status_code == 429 and attempt < self.max_retries:
+                    retry_after = retry_after_seconds(
+                        response.headers.get("Retry-After"), 60
+                    )
+                    if retry_after > MAX_RETRY_WAIT:
+                        response.raise_for_status()
                     logger.warning(
                         "NCBI rate limit hit, waiting %d seconds", retry_after
                     )
@@ -198,9 +217,11 @@ class NCBIClient:
                     continue
 
             except requests.exceptions.HTTPError as e:
+                status_code = e.response.status_code if e.response is not None else None
                 raise NCBIRequestError(
-                    f"HTTP error: {e}",
-                    status_code=e.response.status_code if e.response else None,
+                    f"HTTP error {status_code} from NCBI {endpoint}",
+                    status_code=status_code,
+                    response=e.response,
                 ) from e
 
         # All retries exhausted
@@ -527,7 +548,9 @@ class NCBIClient:
         mapping = self.convert_ids(pmids, id_type="pmid")
         return {pmid: pmcid for pmid, pmcid in mapping.items() if pmcid is not None}
 
-    def fetch_pmc_xml(self, pmcid: str) -> str | None:
+    def fetch_pmc_xml(
+        self, pmcid: str, *, raise_on_invalid: bool = False
+    ) -> str | None:
         """Fetch full-text JATS/NXML from PubMed Central.
 
         Retrieves the full-text XML (JATS format) for a PMC article using
@@ -536,6 +559,8 @@ class NCBIClient:
         Args:
             pmcid: PMC ID (with or without "PMC" prefix,
                    e.g., "PMC12345" or "12345").
+            raise_on_invalid: Raise if the response contains neither an article
+                nor an explicit unavailable-article message.
 
         Returns:
             Full-text XML string (JATS/NXML format) if available,
@@ -562,45 +587,25 @@ class NCBIClient:
 
         try:
             xml_content = self._request_xml("efetch.fcgi", params)
-
-            # Check if we got valid content
-            # PMC returns an error document if the article is not available
-            if not xml_content or len(xml_content) < 100:
-                logger.warning("Empty or minimal response for PMC%s", pmcid_num)
-                return None
-
-            # Check for error responses in the XML
-            lower_content = xml_content.lower()
-            has_error = "<error>" in lower_content
-            not_found = "id not found" in lower_content
-            if has_error or not_found:
-                logger.warning("PMC article not found: PMC%s", pmcid_num)
-                return None
-
-            # Check for valid PMC article structure
-            # JATS/NXML should contain <article> or <pmc-articleset>
-            has_article = "<article" in xml_content
-            has_articleset = "<pmc-articleset" in xml_content
-            if not has_article and not has_articleset:
-                logger.warning(
-                    "Response does not appear to be JATS/NXML for PMC%s",
-                    pmcid_num,
-                )
-                return None
-
-            logger.debug(
-                "Retrieved JATS/NXML for PMC%s (%d bytes)",
-                pmcid_num,
-                len(xml_content),
-            )
-            return xml_content
-
         except NCBIRequestError as e:
-            # 400-level errors may indicate the article is not available
-            if e.status_code and 400 <= e.status_code < 500:
+            if e.status_code in (404, 410):
                 logger.warning("PMC article not available: PMC%s (%s)", pmcid_num, e)
                 return None
+            if e.status_code == 400 and e.response is not None:
+                # A bad API key also gets a 400. Only skip an explicit missing ID.
+                with contextlib.suppress(ValueError, ET.ParseError):
+                    if _pmc_article_xml(e.response.text) is None:
+                        return None
             raise
+
+        try:
+            return _pmc_article_xml(xml_content)
+        except (ValueError, ET.ParseError) as e:
+            message = f"No usable JATS/NXML in NCBI response for PMC{pmcid_num}"
+            if raise_on_invalid:
+                raise NCBIRequestError(message) from e
+            logger.warning(message)
+            return None
 
     def fetch_pmc_xml_batch(
         self,
@@ -644,6 +649,30 @@ class NCBIClient:
                 results[pmcid_norm] = None
 
         return results
+
+
+def _pmc_article_xml(body: str) -> str | None:
+    """Read the EFetch envelope. Return raw JATS or None for an explicit missing ID."""
+    with StringIO(body) as stream:
+        starts = ET.iterparse(stream, events=("start",))
+        _, root = next(starts)
+        root_tag = root.tag.rsplit("}", 1)[-1]
+        if root_tag == "article":
+            return body
+        # Stop at the article. Its body can contain entities defined by a JATS DTD.
+        for _, element in starts:
+            if (
+                root_tag == "pmc-articleset"
+                and element.tag.rsplit("}", 1)[-1] == "article"
+                and root.find("{*}article") is element
+            ):
+                return body
+    for element in (root, *root):
+        if element.tag.rsplit("}", 1)[-1].lower() in ("error", "status"):
+            message = "".join(element.itertext()).lower()
+            if "id not found" in message or "pmcid is not available" in message:
+                return None
+    raise ValueError("Expected a PMC article or unavailable-article message")
 
 
 def _id_key(value: str, id_type: str) -> str:

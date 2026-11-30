@@ -301,13 +301,15 @@ def europepmc_fetch(
     without_pmcid = articles_found - with_pmcid
 
     click.echo(f"\nQuery matched: {articles_found} articles")
-    click.echo(f"  With PMCIDs (downloadable): {with_pmcid}")
+    click.echo(f"  With PMCIDs: {with_pmcid}")
     if without_pmcid > 0:
         click.echo(f"  Without PMCIDs (skipped):   {without_pmcid}")
 
     click.echo(f"\nDownloaded: {stats['fetched']}")
     click.echo(f"  Valid:      {stats['valid']}")
     click.echo(f"  Incomplete: {stats['incomplete']}")
+    if stats.get("skipped"):
+        click.echo(f"  Skipped:    {stats['skipped']}")
     if stats.get("errors", 0) > 0:
         click.echo(f"  Errors:     {stats['errors']}")
     if stats.get("duplicates_skipped", 0) > 0:

@@ -1,7 +1,10 @@
 """Tests for arXiv client."""
 
-from datetime import datetime
+from datetime import UTC, datetime
+from unittest.mock import patch
 
+import pytest
+import requests
 from text_fetch.arxiv import ArxivArticle, ArxivClient, build_query
 
 
@@ -117,7 +120,7 @@ class TestArxivClient:
   </entry>
 </feed>"""
         requests_mock.get(
-            "http://export.arxiv.org/api/query",
+            ArxivClient.BASE_URL,
             text=atom_response,
         )
         client = ArxivClient()
@@ -138,34 +141,78 @@ class TestArxivClient:
 <feed xmlns="http://www.w3.org/2005/Atom">
 </feed>"""
         requests_mock.get(
-            "http://export.arxiv.org/api/query",
+            ArxivClient.BASE_URL,
             text=atom_response,
         )
         client = ArxivClient()
         articles = client.search('au:"nonexistent"')
         assert articles == []
 
-    def test_search_api_error(self, requests_mock):
-        """search returns empty list on API error."""
-        requests_mock.get(
-            "http://export.arxiv.org/api/query",
-            status_code=500,
+    def test_search_retries_same_page_and_honors_retry_after(self, requests_mock):
+        feed = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://arxiv.org/abs/2301.12345</id></entry></feed>'
+        page = requests_mock.get(
+            ArxivClient.BASE_URL,
+            [
+                {
+                    "status_code": 503,
+                    "headers": {"Retry-After": "Tue, 01 Dec 2026 00:00:45 GMT"},
+                },
+                {"status_code": 429, "headers": {"Retry-After": "17"}},
+                {"status_code": 500, "headers": {"Retry-After": "invalid"}},
+                {"text": feed},
+            ],
         )
         client = ArxivClient()
-        articles = client.search('au:"Doe"')
-        assert articles == []
+        with (
+            patch.object(client.limiter, "wait") as wait,
+            patch("time.sleep") as sleep,
+            patch("text_fetch.common.datetime") as clock,
+        ):
+            clock.now.return_value = datetime(2026, 12, 1, tzinfo=UTC)
+            articles = client.search("cat:cs.AI", max_results=5, start=20)
+
+        assert [a.arxiv_id for a in articles] == ["2301.12345"]
+        assert [call.args[0] for call in sleep.call_args_list] == [45, 17, 12]
+        assert wait.call_count == page.call_count == 4
+        assert all(r.url == page.request_history[0].url for r in page.request_history)
+
+    @pytest.mark.parametrize(("status", "attempts"), [(400, 1), (500, 4), (429, 4)])
+    def test_search_raises_on_terminal_http_error(
+        self, requests_mock, status, attempts
+    ):
+        page = requests_mock.get(ArxivClient.BASE_URL, status_code=status)
+        client = ArxivClient()
+        with (
+            patch.object(client.limiter, "wait"),
+            patch("time.sleep") as sleep,
+            pytest.raises(requests.HTTPError) as exc,
+        ):
+            client.search('au:"Doe"')
+        assert exc.value.response.status_code == status
+        assert page.call_count == attempts
+        assert [call.args[0] for call in sleep.call_args_list] == [3, 6, 12][
+            : attempts - 1
+        ]
 
     def test_search_connection_error(self, requests_mock):
         """search handles connection error."""
-        import requests
-
         requests_mock.get(
-            "http://export.arxiv.org/api/query",
+            ArxivClient.BASE_URL,
             exc=requests.exceptions.ConnectionError,
         )
         client = ArxivClient()
-        articles = client.search('au:"Doe"')
-        assert articles == []
+        with pytest.raises(requests.ConnectionError):
+            client.search('au:"Doe"')
+
+    def test_search_does_not_retry_early_for_excessive_retry_after(self, requests_mock):
+        page = requests_mock.get(
+            ArxivClient.BASE_URL, status_code=503, headers={"Retry-After": "9" * 40}
+        )
+        with patch("time.sleep") as sleep, pytest.raises(requests.HTTPError) as exc:
+            ArxivClient().search("cat:cs.AI")
+        assert exc.value.response.status_code == 503
+        assert page.call_count == 1
+        sleep.assert_not_called()
 
     def test_download_pdf_success(self, requests_mock):
         """download_pdf returns PDF bytes."""
