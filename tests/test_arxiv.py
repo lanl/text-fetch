@@ -101,6 +101,62 @@ class TestArxivClient:
     """Tests for ArxivClient."""
 
     @pytest.mark.parametrize(
+        ("limit", "sizes"), [(0, [2, 2, 2]), (1, [1]), (3, [2, 1])]
+    )
+    def test_pages_from_start_to_limit(self, requests_mock, monkeypatch, limit, sizes):
+        client = ArxivClient()
+        monkeypatch.setattr(client, "PAGE_SIZE", 2)
+        monkeypatch.setattr(client.limiter, "wait", lambda: None)
+        calls = []
+
+        def feed(request, context):
+            start = int(request.qs["start"][0])
+            size = int(request.qs["max_results"][0])
+            calls.append((start, size))
+            entries = "".join(
+                f"<entry><id>https://arxiv.org/abs/{i}</id></entry>"
+                for i in range(start, min(start + size, 6))
+            )
+            return (
+                '<feed xmlns="http://www.w3.org/2005/Atom" '
+                'xmlns:o="http://a9.com/-/spec/opensearch/1.1/">'
+                f"<o:totalResults>6</o:totalResults>{entries}</feed>"
+            )
+
+        requests_mock.get(client.BASE_URL, text=feed)
+        articles = client.search("cat:cs.AI", max_results=limit, start=1)
+        assert [a.arxiv_id for a in articles] == [
+            str(i) for i in range(1, 1 + (limit or 5))
+        ]
+        assert calls == list(zip(range(1, 6, 2), sizes, strict=False))
+
+    def test_window_limit_warns_and_malformed_entry_consumes_offset(
+        self, requests_mock, monkeypatch, caplog
+    ):
+        client = ArxivClient()
+        monkeypatch.setattr(client.limiter, "wait", lambda: None)
+        monkeypatch.setattr(client, "PAGE_SIZE", 2)
+        monkeypatch.setattr(client, "RESULT_WINDOW", 3)
+        feed = (
+            '<feed xmlns="http://www.w3.org/2005/Atom" '
+            'xmlns:o="http://a9.com/-/spec/opensearch/1.1/">'
+            "<o:totalResults>4</o:totalResults>"
+        )
+        page = requests_mock.get(
+            client.BASE_URL,
+            [
+                {"text": feed + "<entry/><entry><id>two</id></entry></feed>"},
+                {"text": feed + "<entry><id>three</id></entry></feed>"},
+            ],
+        )
+        assert [a.arxiv_id for a in client.search("all:optics", 0)] == ["two", "three"]
+        assert [(r.qs["start"], r.qs["max_results"]) for r in page.request_history] == [
+            (["0"], ["2"]),
+            (["2"], ["1"]),
+        ]
+        assert "Narrow the query" in caplog.text
+
+    @pytest.mark.parametrize(
         ("arxiv_id", "pdf_id"),
         [
             ("2301.12345v12", "2301.12345"),

@@ -42,6 +42,14 @@ class SearchConfigError(Exception):
     pass
 
 
+def _result_limit(value: Any, field_name: str) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise SearchConfigError(f"{field_name} must be a nonnegative integer")
+    return value
+
+
 @dataclass
 class SourceOptions:
     """Source-specific options for multi-source queries."""
@@ -61,7 +69,11 @@ class SourceOptions:
         return cls(
             categories=data.get("categories", []),
             extra_keywords=data.get("extra_keywords", []),
-            max_results=data.get("max_results"),
+            max_results=(
+                _result_limit(data["max_results"], "max_results")
+                if data.get("max_results") is not None
+                else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -153,7 +165,7 @@ class SearchConfig:
     # Multi-source support
     sources: list[str] = field(default_factory=list)
     source_options: dict[str, SourceOptions] = field(default_factory=dict)
-    max_results_per_source: int = 100
+    max_results_per_source: int = 0  # Unlimited
     open_access_only: bool = True
     deduplicate_by_doi: bool = True
 
@@ -247,7 +259,9 @@ class SearchConfig:
             arxiv_categories=data.get("arxiv_categories", []),
             sources=data.get("sources", []),
             source_options=source_options,
-            max_results_per_source=data.get("max_results_per_source", 100),
+            max_results_per_source=_result_limit(
+                data.get("max_results_per_source", 0), "max_results_per_source"
+            ),
             open_access_only=data.get("open_access_only", True),
             deduplicate_by_doi=data.get("deduplicate_by_doi", True),
             expand_references=data.get("expand_references", False),
@@ -290,7 +304,7 @@ class SearchConfig:
                 k: v.to_dict() for k, v in self.source_options.items()
             }
         # Only include if non-default values
-        if self.max_results_per_source != 100:
+        if self.max_results_per_source:
             result["max_results_per_source"] = self.max_results_per_source
         if not self.open_access_only:
             result["open_access_only"] = self.open_access_only
@@ -519,6 +533,13 @@ class SearchConfig:
 
         return " AND ".join(parts) if parts else "*"
 
+    def result_limit(self, source: str) -> int:
+        """Return the search limit for this source, with zero meaning unlimited."""
+        opts = self.source_options.get(source)
+        if opts is not None and opts.max_results is not None:
+            return opts.max_results
+        return self.max_results_per_source
+
     def to_biorxiv_params(self, server: str = "biorxiv") -> dict[str, Any]:
         """Convert config to bioRxiv/medRxiv fetch parameters.
 
@@ -529,7 +550,7 @@ class SearchConfig:
             Dictionary of parameters for fetch_biorxiv/fetch_medrxiv.
         """
         params: dict[str, Any] = {
-            "max_results": self.max_results_per_source,
+            "max_results": self.result_limit(server),
         }
 
         # Get source-specific options
@@ -540,8 +561,6 @@ class SearchConfig:
         if opts.categories:
             # bioRxiv uses single category
             params["category"] = opts.categories[0]
-        if opts.max_results is not None:
-            params["max_results"] = opts.max_results
 
         # Convert date range
         if self.date_range:
@@ -557,7 +576,7 @@ class SearchConfig:
             Dictionary of parameters for fetch_chemrxiv.
         """
         params: dict[str, Any] = {
-            "max_results": self.max_results_per_source,
+            "max_results": self.result_limit("chemrxiv"),
         }
 
         # Keywords become search term
@@ -570,8 +589,6 @@ class SearchConfig:
             from .chemrxiv import get_category_ids
 
             params["category_ids"] = get_category_ids(opts.categories)
-        if opts.max_results is not None:
-            params["max_results"] = opts.max_results
 
         # Convert date range
         if self.date_range:

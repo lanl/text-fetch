@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Unified fetch honors per-source and global result limits from the search config. An explicit `--max-results` overrides both. Searches with no limit page through all available results, including recent bioRxiv and medRxiv listings and arXiv's API result window.
+- PMC applies the requested limit before full-text lookup and reports the number of PMIDs selected out of all PubMed matches. Large searches can retrieve more than 9,999 PMIDs.
 - Preprint fetches use the same filenames in plain output directories and workspaces, including for old-style arXiv IDs and both bioRxiv and medRxiv DOI prefixes. Workspace counts and tarballs now include preprints previously saved under DOI-prefix directories.
 - arXiv PDF downloads preserve the full archive name in IDs such as `solv-int/9901001v1`.
 - An interrupted write preserves the last saved DOI index and workspace manifest. Opening a workspace with a damaged DOI index now reports the file to restore from backup.

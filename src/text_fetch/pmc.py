@@ -38,6 +38,7 @@ from .common import normalize_pmcid
 from .preprint_files import article_filename, preprint_filename
 
 if TYPE_CHECKING:
+    from .query import SearchConfig
     from .workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -525,7 +526,7 @@ def save_preprint_article(
 
 
 def fetch_pmc(
-    config: Any = None,
+    config: SearchConfig | None = None,
     query: str | None = None,
     email: str = "",
     api_key: str | None = None,
@@ -535,6 +536,7 @@ def fetch_pmc(
     progress_callback: Any = None,
     resume: bool = False,
     update: bool = False,
+    max_results: int | None = None,
 ) -> dict[str, Any]:
     """Fetch PMC articles via PubMed search.
 
@@ -557,12 +559,15 @@ def fetch_pmc(
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
         update: Only fetch papers since last fetch (requires workspace).
+        max_results: Maximum matching PMIDs to consider before full-text lookup.
+            Defaults to the configured PMC limit, or unlimited. Zero means unlimited.
 
     Returns:
         Statistics dictionary with:
         - source: "pmc"
         - query: The PubMed query used
-        - pmids_found: Number of PMIDs from search
+        - pmids_matched: Total number of PubMed hits
+        - pmids_found: Number of PMIDs selected for full-text lookup
         - pmcids_available: Number with PMC full-text
         - fetched: Number successfully fetched
         - valid: Number passing validation
@@ -581,7 +586,7 @@ def fetch_pmc(
         >>> stats = fetch_pmc(config=config, email="user@example.com")
         >>> print(f"Fetched {stats['fetched']} articles")
     """
-    from text_fetch.ncbi import NCBIClient
+    from text_fetch.ncbi import NCBIClient, NCBIError
 
     # Validate inputs
     if not email:
@@ -591,6 +596,8 @@ def fetch_pmc(
 
     # Build query string
     pubmed_query = config.to_pubmed_query() if config is not None else query
+    if max_results is None:
+        max_results = config.result_limit("pmc") if config else 0
 
     # Determine output path and search_id
     if workspace:
@@ -627,6 +634,7 @@ def fetch_pmc(
     stats: dict[str, Any] = {
         "source": "pmc",
         "query": effective_query,
+        "pmids_matched": 0,
         "pmids_found": 0,
         "pmcids_available": 0,
         "fetched": 0,
@@ -650,11 +658,21 @@ def fetch_pmc(
         # Step 1: Search PubMed
         if verbose:
             logger.info("Searching PubMed...")
-        pmids = client.esearch_ids(effective_query)
+        try:
+            pmids, stats["pmids_matched"] = client.search_pubmed(
+                effective_query, max_results
+            )
+        except NCBIError as exc:
+            stats["errors"] = 1
+            stats["search_error"] = f"PubMed search failed: {exc}"
+            logger.error(stats["search_error"])
+            return stats
         stats["pmids_found"] = len(pmids)
 
         if verbose:
-            logger.info("Found %d PMIDs", len(pmids))
+            logger.info(
+                "Selected %d of %d matching PMIDs", len(pmids), stats["pmids_matched"]
+            )
 
         if not pmids:
             if not workspace:
@@ -688,9 +706,11 @@ def fetch_pmc(
             return stats
 
         # Build config for checkpoint
-        fetch_config = {
+        fetch_config: dict[str, Any] = {
             "query": effective_query,
         }
+        if max_results:
+            fetch_config["max_results"] = max_results
 
         # Load or create checkpoint
         checkpoint: FetchCheckpoint | None = None

@@ -133,6 +133,7 @@ class TestPmcFetchCommand:
     ) -> None:
         """Succeeds with query and email."""
         mock_fetch_pmc.return_value = {
+            "pmids_matched": 10,
             "pmids_found": 10,
             "pmcids_available": 5,
             "fetched": 5,
@@ -171,6 +172,7 @@ class TestPmcFetchCommand:
     ) -> None:
         """Succeeds with config file and email."""
         mock_fetch_pmc.return_value = {
+            "pmids_matched": 10,
             "pmids_found": 10,
             "pmcids_available": 5,
             "fetched": 5,
@@ -207,6 +209,7 @@ class TestPmcFetchCommand:
     ) -> None:
         """Verbose mode shows additional info."""
         mock_fetch_pmc.return_value = {
+            "pmids_matched": 0,
             "pmids_found": 0,
             "pmcids_available": 0,
             "fetched": 0,
@@ -238,6 +241,116 @@ class TestPmcFetchCommand:
 
 class TestUnifiedFetchCommand:
     """Tests for the unified fetch command."""
+
+    @pytest.mark.parametrize(
+        ("config_limits", "args", "selected"),
+        [
+            ({}, [], 4),
+            ({"max_results_per_source": 2}, [], 2),
+            (
+                {
+                    "max_results_per_source": 2,
+                    "source_options": {"pmc": {"max_results": 0}},
+                },
+                [],
+                4,
+            ),
+            ({"source_options": {"pmc": {"max_results": 1}}}, [], 1),
+            (
+                {"source_options": {"pmc": {"max_results": 1}}},
+                ["--max-results", "3"],
+                3,
+            ),
+            ({"max_results_per_source": 1}, ["--max-results", "0"], 4),
+            (
+                {"source_options": {"pmc": {"max_results": 1}}},
+                ["--max-results", "all"],
+                4,
+            ),
+        ],
+    )
+    def test_result_limits_reach_pmc_full_text_lookup(
+        self,
+        tmp_path,
+        runner,
+        requests_mock,
+        monkeypatch,
+        config_limits,
+        args,
+        selected,
+    ):
+        from text_fetch.common import RateLimiter
+        from text_fetch.ncbi import NCBIClient
+        from text_fetch.query import SearchConfig
+
+        monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({"keywords": ["optics"], **config_limits}))
+        output = tmp_path / "output"
+        pmids = ["1", "2", "3", "4"]
+        requests_mock.get(
+            f"{NCBIClient.BASE_URL}/esearch.fcgi",
+            json=lambda r, _: {
+                "esearchresult": {
+                    "count": "4",
+                    "idlist": pmids[: int(r.qs["retmax"][0])],
+                }
+            },
+        )
+        lookup = requests_mock.get(
+            NCBIClient.ID_CONVERTER_URL,
+            json={"records": [{"requested-id": "1", "pmid": 1, "pmcid": "PMC101"}]},
+        )
+        requests_mock.get(
+            f"{NCBIClient.BASE_URL}/efetch.fcgi",
+            text="<article><front><article-meta><title-group><article-title>Optics</article-title>"
+            "</title-group></article-meta></front><body><p>Light.</p></body></article>",
+        )
+        result = runner.invoke(
+            cli,
+            [
+                "fetch",
+                "--config-file",
+                str(config_path),
+                "--out",
+                str(output),
+                "--email",
+                "test@example.com",
+                *args,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert lookup.last_request.qs["ids"] == [",".join(pmids[:selected])]
+        assert f"{selected} of 4 matching PMIDs selected" in result.output
+        manifest = json.loads((output / "manifest.json").read_text())
+        stats = manifest["per_source"]["pmc"]
+        assert (stats["pmids_found"], stats["pmids_matched"], stats["fetched"]) == (
+            selected,
+            4,
+            1,
+        )
+        assert len(list((output / "pmc").rglob("PMC101.xml"))) == 1
+        restored = SearchConfig.from_dict(manifest["config"])
+        assert restored.result_limit("pmc") == (0 if selected == 4 else selected)
+
+    @pytest.mark.parametrize("value", ["-1", "many"])
+    def test_invalid_result_limit_is_a_usage_error(
+        self, runner, mock_config_file, tmp_path, value
+    ):
+        result = runner.invoke(
+            cli,
+            [
+                "fetch",
+                "--config-file",
+                str(mock_config_file),
+                "--out",
+                str(tmp_path),
+                "--max-results",
+                value,
+            ],
+        )
+        assert result.exit_code == 2
+        assert "--max-results" in result.output
 
     def test_fetch_requires_config_file(self, runner: CliRunner) -> None:
         """Fails without --config-file."""

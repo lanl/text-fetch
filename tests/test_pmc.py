@@ -899,7 +899,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_fetch_pmc_with_query(self, tmp_path: Path):
         """fetch_pmc works with raw query string."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345", "67890"]
+        mock_client.search_pubmed.return_value = ["12345", "67890"], 2
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
         mock_client.fetch_pmc_xml.return_value = self.VALID_JATS
         mock_client.__enter__ = MagicMock(return_value=mock_client)
@@ -926,13 +926,13 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_fetch_pmc_with_search_config(self, tmp_path: Path):
         """fetch_pmc works with SearchConfig."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345"]
+        mock_client.search_pubmed.return_value = ["12345"], 1
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
         mock_client.fetch_pmc_xml.return_value = self.VALID_JATS
         mock_client.__enter__ = MagicMock(return_value=mock_client)
         mock_client.__exit__ = MagicMock(return_value=False)
 
-        config = SearchConfig(author="hlavacek ws")
+        config = SearchConfig(author="hlavacek ws", max_results_per_source=1)
 
         with patch("text_fetch.ncbi.NCBIClient", return_value=mock_client):
             stats = fetch_pmc(
@@ -944,12 +944,12 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert stats["pmids_found"] == 1
         assert stats["query"] == "hlavacek ws[au]"
         # Verify the client was called with correct query
-        mock_client.esearch_ids.assert_called_once_with("hlavacek ws[au]")
+        mock_client.search_pubmed.assert_called_once_with("hlavacek ws[au]", 1)
 
     def test_fetch_pmc_handles_no_results(self, tmp_path: Path):
         """fetch_pmc handles empty search results gracefully."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = []
+        mock_client.search_pubmed.return_value = [], 0
         mock_client.__enter__ = MagicMock(return_value=mock_client)
         mock_client.__exit__ = MagicMock(return_value=False)
 
@@ -964,10 +964,31 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert stats["pmcids_available"] == 0
         assert stats["fetched"] == 0
 
+    def test_changing_limit_starts_a_new_checkpoint(self, tmp_path: Path):
+        from text_fetch.checkpoint import FetchCheckpoint, get_checkpoint_path
+
+        checkpoint = FetchCheckpoint.create({"query": "optics"}, "pmc", 5, tmp_path)
+        checkpoint.mark_complete("PMC2")
+        checkpoint.save(get_checkpoint_path(tmp_path))
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.search_pubmed.return_value = (["1"], 5)
+            client.get_pmcids.return_value = {"1": "PMC1"}
+            client.fetch_pmc_xml.return_value = self.VALID_JATS
+            stats = fetch_pmc(
+                query="optics",
+                email="test@example.com",
+                output_dir=tmp_path,
+                max_results=1,
+                resume=True,
+            )
+        assert stats["resumed_from"] == 0
+        assert stats["fetched"] == 1
+
     def test_fetch_pmc_handles_no_pmcids(self, tmp_path: Path):
         """fetch_pmc handles case where no PMCIDs available."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345", "67890"]
+        mock_client.search_pubmed.return_value = ["12345", "67890"], 2
         mock_client.get_pmcids.return_value = {}  # No PMC full-text
         mock_client.__enter__ = MagicMock(return_value=mock_client)
         mock_client.__exit__ = MagicMock(return_value=False)
@@ -989,7 +1010,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
 
         ws = Workspace.init(tmp_path / "corpus")
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345"]
+        mock_client.search_pubmed.return_value = ["12345"], 1
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
         mock_client.fetch_pmc_xml.return_value = None
         mock_client.__enter__ = MagicMock(return_value=mock_client)
@@ -1011,7 +1032,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_fetch_pmc_sorts_valid_incomplete(self, tmp_path: Path):
         """fetch_pmc sorts articles into valid/incomplete folders."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345", "67890"]
+        mock_client.search_pubmed.return_value = ["12345", "67890"], 2
         mock_client.get_pmcids.return_value = {
             "12345": "PMC12345",
             "67890": "PMC67890",
@@ -1058,7 +1079,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         (tmp_path / "valid" / "PMC12345.xml").write_text(self.VALID_JATS)
 
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345"]
+        mock_client.search_pubmed.return_value = ["12345"], 1
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
         mock_client.fetch_pmc_xml.return_value = self.VALID_JATS
         mock_client.__enter__ = MagicMock(return_value=mock_client)
@@ -1077,7 +1098,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_fetch_pmc_progress_callback(self, tmp_path: Path):
         """fetch_pmc calls progress_callback during fetch."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345", "67890"]
+        mock_client.search_pubmed.return_value = ["12345", "67890"], 2
         mock_client.get_pmcids.return_value = {
             "12345": "PMC12345",
             "67890": "PMC67890",
@@ -1106,7 +1127,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_fetch_pmc_manifest_has_metadata(self, tmp_path: Path):
         """fetch_pmc writes query to manifest metadata."""
         mock_client = MagicMock()
-        mock_client.esearch_ids.return_value = ["12345"]
+        mock_client.search_pubmed.return_value = ["12345"], 1
         mock_client.get_pmcids.return_value = {"12345": "PMC12345"}
         mock_client.fetch_pmc_xml.return_value = self.VALID_JATS
         mock_client.__enter__ = MagicMock(return_value=mock_client)

@@ -43,7 +43,7 @@ class SearchConfig:
     date_range: DateRange | None = None
     sources: list[str] | None = None
     source_options: dict[str, SourceOptions] | None = None
-    max_results_per_source: int = 100
+    max_results_per_source: int = 0  # Unlimited
     deduplicate_by_doi: bool = True
     arxiv_categories: list[str] | None = None
 ```
@@ -247,6 +247,7 @@ with NCBIClient(email="user@example.com", api_key="optional") as client:
 | Method | Description |
 |--------|-------------|
 | `esearch_ids(query, db, max_results)` | Search and return ID list |
+| `search_pubmed(query, max_results=0)` | Return selected PMIDs and the total hit count. Zero selects all matches, including searches above 9,999 hits. |
 | `get_pmcids(pmids)` | Convert PMIDs to PMCIDs |
 | `fetch_pmc_xml(pmcid)` | Fetch JATS XML for a PMC article |
 | `convert_ids(ids, id_type)` | Convert between ID types (doi, pmid, pmcid) |

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import requests_mock as rm
 from text_fetch.ncbi import NCBIClient, NCBIError, NCBIRequestError
@@ -379,6 +381,61 @@ class TestNCBIClientESearch:
 
 class TestNCBIClientESearchIds:
     """Tests for esearch_ids convenience method."""
+
+    @pytest.mark.parametrize("limit", [0, 1, 9_999, 10_001])
+    def test_pubmed_search_spans_esearch_window(
+        self, requests_mock, monkeypatch, limit
+    ):
+        # Search order can differ from PMID order, and IDs can be sparse.
+        pmids = list(range(40_000_001, 40_020_030, 2))
+        pmids = pmids[::2] + pmids[1::2]
+        query = "optics OR lenses"
+
+        def esearch(request, context):
+            term = request.qs["term"][0]
+            size = int(request.qs["retmax"][0])
+            assert 0 < size <= 9_999
+            assert "retstart" not in request.qs
+            if term == query.lower():
+                matches = pmids
+            else:
+                subset = re.fullmatch(
+                    r"\(optics or lenses\) (and|not) (\d+):(\d+)\[uid\]", term
+                )
+                assert subset is not None
+                op, low, high = subset.groups()
+                matches = [
+                    i for i in pmids if (int(low) <= i <= int(high)) == (op == "and")
+                ]
+            return {
+                "esearchresult": {
+                    "count": str(len(matches)),
+                    "idlist": list(map(str, matches[:size])),
+                }
+            }
+
+        page = requests_mock.get(f"{NCBIClient.BASE_URL}/esearch.fcgi", json=esearch)
+        with NCBIClient(email="test@example.com") as client:
+            monkeypatch.setattr(client.limiter, "wait", lambda: None)
+            ids, total = client.search_pubmed(query, max_results=limit)
+
+        assert total == len(pmids)
+        assert len(ids) == len(set(ids)) == (limit or total)
+        assert set(map(int, ids)) <= set(pmids)
+        prefix = min(9_999, limit or total)
+        assert list(map(int, ids[:prefix])) == pmids[:prefix]
+        assert (page.call_count > 1) == (limit == 0 or limit > 9_999)
+
+    def test_pubmed_short_page_is_reported(self, requests_mock):
+        requests_mock.get(
+            f"{NCBIClient.BASE_URL}/esearch.fcgi",
+            json={"esearchresult": {"count": "3", "idlist": ["1"]}},
+        )
+        with (
+            NCBIClient(email="test@example.com") as client,
+            pytest.raises(NCBIRequestError, match="incomplete"),
+        ):
+            client.search_pubmed("optics")
 
     def test_esearch_ids_returns_list(self, requests_mock: rm.Mocker):
         """esearch_ids returns just the ID list."""

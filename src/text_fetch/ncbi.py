@@ -81,6 +81,7 @@ class NCBIClient:
 
     BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
     ID_CONVERTER_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+    PUBMED_WINDOW = 9999
 
     def __init__(
         self,
@@ -329,16 +330,79 @@ class NCBIClient:
         response = self._request("esearch.fcgi", params)
 
         # Extract esearchresult from response
-        result = response.get("esearchresult", {})
+        result = response.get("esearchresult") or {}
+        try:
+            count = int(result["count"])
+            if count < 0 or not isinstance(result["idlist"], list):
+                raise ValueError("invalid count or ID list")
+        except (KeyError, TypeError, ValueError) as exc:
+            detail = response.get("error") or result.get("ERROR") or str(exc)
+            raise NCBIRequestError(f"Invalid ESearch response: {detail}") from exc
 
         # Normalize the response structure
         return {
             "idlist": result.get("idlist", []),
-            "count": int(result.get("count", 0)),
+            "count": count,
             "querytranslation": result.get("querytranslation", ""),
             "webenv": result.get("webenv", ""),
             "querykey": result.get("querykey", ""),
         }
+
+    def search_pubmed(self, query: str, max_results: int = 0) -> tuple[list[str], int]:
+        """Return selected PMIDs and the full hit count. Zero selects all matches.
+
+        PubMed enforces a 9,999-record window even on its history server.
+        Like EDirect, divide larger searches into disjoint UID ranges.
+        """
+        if max_results < 0:
+            raise ValueError("max_results must be nonnegative")
+        size = min(max_results or self.PUBMED_WINDOW, self.PUBMED_WINDOW)
+        selected: dict[str, None] = {}
+        ranges: list[tuple[int, int | None]] = [(1, None)]
+        total = target = 0
+        while ranges:
+            low, high = ranges.pop()
+            if high is not None:
+                term = f"({query}) AND {low}:{high}[uid]"
+            elif low > 1:
+                term = f"({query}) NOT 1:{low - 1}[uid]"
+            else:
+                term = query
+            page = self.esearch(term, max_results=size)
+            count = page["count"]
+            ids: list[str] = page["idlist"]
+            if term == query:
+                total = count
+                target = min(max_results, total) if max_results else total
+            if any(
+                not isinstance(uid, str) or not uid.isascii() or not uid.isdecimal()
+                for uid in ids
+            ):
+                raise NCBIRequestError("PubMed returned an invalid PMID")
+            numbers = [int(uid) for uid in ids]
+            if (
+                len(ids) != min(size, count)
+                or len(set(numbers)) != len(ids)
+                or any(n < low or (high is not None and n > high) for n in numbers)
+            ):
+                raise NCBIRequestError(
+                    "PubMed returned an incomplete or invalid PMID page"
+                )
+            for uid in ids:
+                selected[uid] = None
+                if len(selected) == target:
+                    return list(selected), total
+            if len(ids) < count:
+                # Split inside the observed page even for sparse ranges. The
+                # uppermost interval stays open to PMIDs beyond this page.
+                mid = (min(numbers) + max(numbers)) // 2
+                ranges.extend([(low, mid), (mid + 1, high)])
+
+        if len(selected) != target:
+            raise NCBIRequestError(
+                f"PubMed returned {len(selected)} of {target} requested PMIDs"
+            )
+        return list(selected), total
 
     def esearch_ids(
         self,
@@ -363,6 +427,8 @@ class NCBIClient:
             >>> pmids = client.esearch_ids("hlavacek ws[author]")
             >>> print(f"Found {len(pmids)} papers")
         """
+        if db == "pubmed":
+            return self.search_pubmed(query, max_results)[0]
         result = self.esearch(query, db=db, max_results=max_results)
         idlist: list[str] = result["idlist"]
         return idlist

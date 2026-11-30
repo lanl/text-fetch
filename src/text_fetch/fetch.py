@@ -346,12 +346,6 @@ def _fetch_from_source(
     update: bool = False,
 ) -> dict[str, Any]:
     """Fetch from a single source."""
-    # Get source-specific options
-    opts = config.source_options.get(source)
-    max_results = (
-        opts.max_results if opts and opts.max_results else config.max_results_per_source
-    )
-
     if source == "pmc":
         from .pmc import fetch_pmc
 
@@ -361,6 +355,7 @@ def _fetch_from_source(
             api_key=api_key,
             output_dir=output_dir,
             workspace=workspace,
+            max_results=config.result_limit(source),
             verbose=verbose,
             progress_callback=_wrap_callback(progress_callback, source),
             resume=resume,
@@ -374,7 +369,7 @@ def _fetch_from_source(
             query=config.to_europepmc_query(),
             output_dir=output_dir,
             workspace=workspace,
-            max_results=max_results,
+            max_results=config.result_limit(source),
             open_access_only=config.open_access_only,
             verbose=verbose,
             progress_callback=_wrap_callback(progress_callback, source),
@@ -393,7 +388,7 @@ def _fetch_from_source(
             output_dir=output_dir,
             workspace=workspace,
             grobid_url=grobid_url,
-            max_results=max_results,
+            max_results=config.result_limit(source),
             verbose=verbose,
             progress_callback=_wrap_callback(progress_callback, source),
             resume=resume,
@@ -487,10 +482,7 @@ def _handle_europepmc_expansion(
     query = config.to_europepmc_query()
 
     # Get source-specific max_results
-    opts = config.source_options.get("europepmc")
-    max_results = (
-        opts.max_results if opts and opts.max_results else config.max_results_per_source
-    )
+    max_results = config.result_limit("europepmc")
 
     # Phase 1: Search for seed papers (metadata only, don't download yet)
     if verbose:

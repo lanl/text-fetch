@@ -158,6 +158,14 @@ class BiorxivArticle:
         return doi_suffix(self.doi)
 
 
+def _recent_dates(days: int) -> tuple[str, str]:
+    """Inclusive date interval covering the most recent N calendar days."""
+    if days < 1:
+        raise ValueError("days must be positive")
+    today = datetime.now().date()
+    return (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
+
+
 class BiorxivClient:
     """bioRxiv/medRxiv API client with rate limiting.
 
@@ -226,12 +234,8 @@ class BiorxivClient:
         Returns:
             Tuple of (articles, next_cursor). next_cursor is None if no more pages.
         """
-        endpoint = f"/details/{self.server}/d{days}/{cursor}"
-        if category:
-            endpoint += f"?category={category.replace(' ', '_')}"
-
-        data = self._request(endpoint)
-        return self._parse_response(data, cursor)
+        start_date, end_date = _recent_dates(days)
+        return self.get_by_date_range(start_date, end_date, category, cursor)
 
     def get_by_date_range(
         self,
@@ -495,16 +499,10 @@ class BiorxivClient:
         Returns:
             List of matching articles.
         """
-        if days:
-            articles, _ = self.get_recent(days, category)
-            return articles[:max_results]
-
-        if not start_date or not end_date:
-            # Default to last 30 days
-            end = datetime.now()
-            start = end - timedelta(days=30)
-            start_date = start.strftime("%Y-%m-%d")
-            end_date = end.strftime("%Y-%m-%d")
+        if days or not start_date or not end_date:
+            # The recent-days endpoint does not accept a cursor. Freeze both
+            # dates before paging so the interval also stays fixed at midnight.
+            start_date, end_date = _recent_dates(days or 30)
 
         return list(
             self.iter_by_date_range(start_date, end_date, category, max_results)
@@ -673,9 +671,7 @@ def _fetch_preprints(
         search_start = effective_start_date
         search_end = end_date
         if effective_days:
-            today = datetime.now().date()
-            search_start = (today - timedelta(days=effective_days)).isoformat()
-            search_end = today.isoformat()
+            search_start, search_end = _recent_dates(effective_days)
         try:
             articles = client.search_europepmc(
                 search_query, search_start, search_end, category, max_results
