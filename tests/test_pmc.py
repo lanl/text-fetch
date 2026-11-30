@@ -658,17 +658,38 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert result.status == ValidationStatus.INCOMPLETE
         assert entry.status == "incomplete"
 
-    def test_pmcid_normalization(self, tmp_path: Path):
+    @pytest.mark.parametrize("pmcid", ["12345", "pmc12345", "Pmc12345"])
+    def test_pmcid_normalization(self, tmp_path: Path, pmcid: str):
         """PMCID is normalized to include PMC prefix."""
-        # Without prefix
         path1, _, entry1 = save_pmc_article(
-            "12345",
+            pmcid,
             self.COMPLETE_XML,
             tmp_path,
         )
         assert path1 is not None
-        assert "PMC12345" in path1.name
+        assert path1.name == "PMC12345.xml"
         assert entry1.pmcid == "PMC12345"
+
+    def test_preprint_manifest_uses_identifier_and_flat_filename(self, tmp_path: Path):
+        article_id = "arxiv:hep-th/9901001"
+        path, result, entry = save_pmc_article(article_id, self.COMPLETE_XML, tmp_path)
+        assert path == tmp_path / "valid" / "arxiv_hep-th_9901001.xml"
+        assert entry.pmcid == result.pmcid == article_id
+        assert entry.filename == "valid/arxiv_hep-th_9901001.xml"
+        write_manifest(tmp_path, {article_id: entry})
+        duplicate, _, _ = save_pmc_article(
+            article_id,
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest=read_manifest(tmp_path),
+        )
+        assert duplicate is None
+
+    def test_invalid_xml_manifest_points_to_saved_file(self, tmp_path: Path):
+        path, result, entry = save_pmc_article("PMC123", "<article>", tmp_path)
+        assert result.status == ValidationStatus.INVALID
+        assert path == tmp_path / "incomplete" / "PMC123.xml"
+        assert tmp_path / entry.filename == path
 
     def test_duplicate_detection_skips(self, tmp_path: Path):
         """Duplicate with same hash is skipped."""

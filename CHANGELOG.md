@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Preprint fetches use the same filenames in plain output directories and workspaces, including for old-style arXiv IDs and both bioRxiv and medRxiv DOI prefixes. Workspace counts and tarballs now include preprints previously saved under DOI-prefix directories.
+- arXiv PDF downloads preserve the full archive name in IDs such as `solv-int/9901001v1`.
 - An interrupted write preserves the last saved DOI index and workspace manifest. Opening a workspace with a damaged DOI index now reports the file to restore from backup.
 - Europe PMC retries transient gateway errors while searching and expanding citations.
 - PMC and Europe PMC count unavailable NCBI full text as skipped. Authentication and server failures still count as errors.

@@ -1,0 +1,145 @@
+"""Fetch preprints into plain directories and persistent workspaces."""
+
+import tarfile
+from pathlib import Path
+
+import pytest
+from requests_mock import Mocker
+from text_fetch.arxiv import ArxivClient, fetch_arxiv
+from text_fetch.biorxiv import BiorxivClient, fetch_biorxiv, fetch_medrxiv
+from text_fetch.chemrxiv import ChemrxivClient, fetch_chemrxiv
+from text_fetch.common import RateLimiter
+from text_fetch.grobid import GROBIDClient
+from text_fetch.workspace import Workspace
+
+JATS = "<article><article-title>Example preprint</article-title></article>"
+
+
+@pytest.fixture(params=["plain", "workspace"])
+def workspace(
+    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Workspace | None:
+    monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+    return Workspace.init(tmp_path) if request.param == "workspace" else None
+
+
+@pytest.fixture
+def grobid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(GROBIDClient, "is_available", lambda self: True)
+    monkeypatch.setattr(GROBIDClient, "pdf_to_jats", lambda self, pdf, xslt: JATS)
+
+
+def test_arxiv_fetch_saves_versioned_archive_id(
+    workspace, grobid, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    requests_mock.get(
+        ArxivClient.BASE_URL,
+        text='<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+        "<id>http://arxiv.org/abs/solv-int/9901001v2</id></entry></feed>",
+    )
+    requests_mock.get("https://arxiv.org/pdf/solv-int/9901001.pdf", content=b"PDF")
+    stats = fetch_arxiv(
+        query="id:solv-int/9901001", output_dir=tmp_path, workspace=workspace
+    )
+
+    assert stats["errors"] == 0
+    assert (tmp_path / "valid/arxiv_solv-int_9901001v2.xml").read_text() == JATS
+
+
+def test_chemrxiv_fetch_saves_item_id(
+    workspace, grobid, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    item_id = "item_2024-abc123"
+    pdf = "https://example.org/preprint.pdf"
+    requests_mock.get(
+        f"{ChemrxivClient.BASE_URL}/items/{item_id}",
+        json={"id": item_id, "asset": {"original": {"url": pdf}}},
+    )
+    requests_mock.get(pdf, content=b"PDF")
+    stats = fetch_chemrxiv(item_ids=[item_id], output_dir=tmp_path, workspace=workspace)
+
+    assert stats["errors"] == 0
+    assert (tmp_path / "valid/chemrxiv_2024-abc123.xml").read_text() == JATS
+
+
+@pytest.mark.parametrize(
+    ("server", "fetch"), [("biorxiv", fetch_biorxiv), ("medrxiv", fetch_medrxiv)]
+)
+def test_doi_prefixes_produce_flat_indexed_files(
+    server, fetch, workspace, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    papers = {
+        "10.1101/2024.01.15.123456": "2024.01.15.123456",
+        "10.64898/2026.08.28.747819": "2026.08.28.747819",
+        "10.12345/series/supp:1": "series_supp_1",
+    }
+    for doi in papers:
+        jats_url = f"https://example.org/{doi}.xml"
+        requests_mock.get(
+            f"{BiorxivClient.BASE_URL}/details/{server}/{doi}/na",
+            json={"collection": [{"doi": doi, "jatsxml": jats_url}]},
+        )
+        requests_mock.get(jats_url, text=JATS.replace("Example preprint", doi))
+
+    stats = fetch(dois=list(papers), output_dir=tmp_path, workspace=workspace)
+    assert stats["errors"] == 0
+    assert stats["valid"] == len(papers)
+    for doi, short_id in papers.items():
+        relative = Path("valid", f"{server}_{short_id}.xml")
+        assert (tmp_path / relative).read_text() == JATS.replace(
+            "Example preprint", doi
+        )
+        if workspace:
+            entry = Workspace.load(tmp_path).doi_index.get(doi)
+            assert entry and Path(entry["file"]) == relative
+
+    if workspace:
+        archive = tmp_path / "papers.tar.gz"
+        workspace.build_tarball(archive)
+        with tarfile.open(archive) as tar:
+            assert set(tar.getnames()) == {
+                f"valid/{server}_{short_id}.xml" for short_id in papers.values()
+            }
+
+
+@pytest.mark.parametrize("include_incomplete", [False, True])
+def test_build_includes_legacy_doi_paths_in_place(
+    tmp_path: Path, include_incomplete: bool
+) -> None:
+    ws = Workspace.init(tmp_path)
+    paths = {
+        "10.64898/2026.08.28.747819": Path(
+            "valid/biorxiv_10.64898/2026.08.28.747819.xml"
+        ),
+        "10.64898/2026.08.29.747820": Path(
+            "incomplete/medrxiv_10.64898/2026.08.29.747820.xml"
+        ),
+    }
+    for doi, path in paths.items():
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).write_text(JATS.replace("Example preprint", doi))
+        ws.doi_index.add(doi, str(path), path.parts[1].split("_")[0], "search_001")
+    # User-created subdirectories aren't part of the old preprint layout.
+    (ws.valid_dir / "scratch").mkdir()
+    (ws.valid_dir / "scratch/draft.xml").write_text("<draft/>")
+
+    ws = Workspace.load(tmp_path)
+    stats = ws.get_statistics()
+    assert (stats["total_valid"], stats["total_incomplete"]) == (1, 1)
+    archive = tmp_path / "papers.tar.gz"
+    ws.build_tarball(archive, include_incomplete=include_incomplete)
+    with tarfile.open(archive) as tar:
+        assert set(tar.getnames()) == {
+            path.as_posix()
+            for path in paths.values()
+            if include_incomplete or path.parts[0] == "valid"
+        }
+        for doi, path in paths.items():
+            assert (tmp_path / path).read_text() == JATS.replace(
+                "Example preprint", doi
+            )
+            if path.as_posix() in tar.getnames():
+                member = tar.extractfile(path.as_posix())
+                assert member and member.read().decode() == JATS.replace(
+                    "Example preprint", doi
+                )

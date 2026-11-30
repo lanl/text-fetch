@@ -15,6 +15,7 @@ __all__ = [
     "extract_doi_from_text",
     "extract_search_config_from_tarball",
     "find_jats_files",
+    "iter_saved_articles",
     "normalize_pmcid",
     "read_tarball_provenance",
     "retry_after_seconds",
@@ -31,6 +32,7 @@ import tarfile
 import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -176,6 +178,18 @@ def extract_doi_from_text(text: str) -> str | None:
     return None
 
 
+def iter_saved_articles(directory: Path) -> Iterator[Path]:
+    """Yield flat XML files and preprints saved under legacy DOI-prefix folders."""
+    for path in directory.glob("*"):
+        if path.match("*.xml") and path.is_file():
+            yield path
+        elif (
+            re.fullmatch(r"(?:bio|med)rxiv_10\.[0-9]{4,9}", path.name)
+            and not path.is_symlink()
+        ):
+            yield from (file for file in path.rglob("*.xml") if file.is_file())
+
+
 def create_jats_tarball(
     output_dir: str | Path,
     tarball_path: str | Path,
@@ -226,53 +240,25 @@ def create_jats_tarball(
         if manifest_path.exists():
             tar.add(manifest_path, arcname="manifest.json")
 
-        # Check for valid/ directory at root level (single-source fetch)
-        root_valid = output_dir / "valid"
-        if root_valid.is_dir():
-            stats["sources"].append("root")
-            for xml_file in root_valid.glob("*.xml"):
-                tar.add(xml_file, arcname=f"valid/{xml_file.name}")
-                stats["files_included"] += 1
-                stats["valid_count"] += 1
-
-        # Check for incomplete/ at root level
-        root_incomplete = output_dir / "incomplete"
-        if include_incomplete and root_incomplete.is_dir():
-            for xml_file in root_incomplete.glob("*.xml"):
-                tar.add(xml_file, arcname=f"incomplete/{xml_file.name}")
-                stats["files_included"] += 1
-                stats["incomplete_count"] += 1
-
-        # Check for source subdirectories (unified fetch structure)
-        # e.g., pmc/valid/, europepmc/valid/, biorxiv/valid/
-        for subdir in output_dir.iterdir():
-            if subdir.is_dir() and subdir.name not in (
-                "valid",
-                "incomplete",
-                "_duplicates",
-            ):
-                source_valid = subdir / "valid"
-                if source_valid.is_dir():
-                    if subdir.name not in stats["sources"]:
-                        stats["sources"].append(subdir.name)
-                    for xml_file in source_valid.glob("*.xml"):
-                        tar.add(
-                            xml_file,
-                            arcname=f"{subdir.name}/valid/{xml_file.name}",
-                        )
-                        stats["files_included"] += 1
-                        stats["valid_count"] += 1
-
-                # Include incomplete from source subdirs
-                source_incomplete = subdir / "incomplete"
-                if include_incomplete and source_incomplete.is_dir():
-                    for xml_file in source_incomplete.glob("*.xml"):
-                        tar.add(
-                            xml_file,
-                            arcname=f"{subdir.name}/incomplete/{xml_file.name}",
-                        )
-                        stats["files_included"] += 1
-                        stats["incomplete_count"] += 1
+        # A single-source output or workspace stores articles at the root.
+        # A unified fetch stores them under one directory per source.
+        sources = [output_dir]
+        sources.extend(
+            path
+            for path in output_dir.iterdir()
+            if path.is_dir() and path.name not in ("valid", "incomplete", "_duplicates")
+        )
+        statuses = ("valid", "incomplete") if include_incomplete else ("valid",)
+        for source in sources:
+            if (source / "valid").is_dir():
+                stats["sources"].append("root" if source == output_dir else source.name)
+            for status in statuses:
+                for xml_file in iter_saved_articles(source / status):
+                    tar.add(
+                        xml_file, arcname=xml_file.relative_to(output_dir).as_posix()
+                    )
+                    stats["files_included"] += 1
+                    stats[f"{status}_count"] += 1
 
     # Get final tarball size
     stats["bytes"] = tarball_path.stat().st_size

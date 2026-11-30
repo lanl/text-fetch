@@ -8,6 +8,7 @@ on:
       - "tests/test_corpus.py"
       - "tests/test_corpus_pdf.py"
       - "tests/test_workspace_durability.py"
+      - "tests/test_preprint_files.py"
       - "tests/fixtures/corpus/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -35,3 +36,4 @@ jobs:
       - run: uv run --no-sync text-fetch corpus import --help
       - run: uv run --no-sync pytest -q tests/test_corpus.py tests/test_corpus_pdf.py
       - run: uv run --no-sync pytest -q tests/test_workspace_durability.py
+      - run: uv run --no-sync pytest -q tests/test_preprint_files.py

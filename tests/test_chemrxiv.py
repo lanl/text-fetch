@@ -15,10 +15,11 @@ from text_fetch.chemrxiv import (
 class TestChemrxivArticle:
     """Tests for ChemrxivArticle dataclass."""
 
-    def test_id_short(self) -> None:
+    @pytest.mark.parametrize("suffix", ["2024-abc123", "2024-item_abc"])
+    def test_id_short(self, suffix: str) -> None:
         """Short ID removes prefix."""
         article = ChemrxivArticle(
-            item_id="item_2024-abc123",
+            item_id=f"item_{suffix}",
             doi="10.26434/chemrxiv-2024-abc123",
             title="Test",
             authors=[],
@@ -27,7 +28,7 @@ class TestChemrxivArticle:
             subjects=[],
             published_date=datetime.now(),
         )
-        assert article.id_short == "2024-abc123"
+        assert article.id_short == suffix
 
     def test_id_short_no_prefix(self) -> None:
         """Short ID handles missing prefix."""

@@ -22,6 +22,8 @@ from shutil import copymode
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from .common import iter_saved_articles
+
 logger = logging.getLogger(__name__)
 
 
@@ -665,14 +667,8 @@ class Workspace:
             - duplicates_skipped: Number of duplicates skipped
         """
         # Recount files to ensure accuracy
-        valid_count = (
-            len(list(self.valid_dir.glob("*.xml"))) if self.valid_dir.exists() else 0
-        )
-        incomplete_count = (
-            len(list(self.incomplete_dir.glob("*.xml")))
-            if self.incomplete_dir.exists()
-            else 0
-        )
+        valid_count = sum(1 for _ in iter_saved_articles(self.valid_dir))
+        incomplete_count = sum(1 for _ in iter_saved_articles(self.incomplete_dir))
 
         return {
             "name": self.manifest.name,

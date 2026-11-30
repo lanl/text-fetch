@@ -947,7 +947,7 @@ my-corpus/
 │   ├── pmc_10.1234_example.xml
 │   └── europepmc_PMC123456.xml
 ├── incomplete/
-│   └── biorxiv_10.1101_2024.01.xml
+│   └── biorxiv_2024.01.15.123456.xml
 └── manifest.json          # Standard manifest
 ```
 
