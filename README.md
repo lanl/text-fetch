@@ -458,6 +458,7 @@ uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpu
 - `name` / `description` - Metadata for the search
 - `author` - Author name to search
 - `keywords` - Keywords to search in title/abstract
+- `keyword_groups` - Groups of alternative terms, such as `[["sleep", "circadian rhythm"], ["memory"]]`. A JSON object can also name each group.
 - `sources` - Array of sources: `pmc`, `europepmc`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`
 - `source_options` - Per-source configuration (categories, etc.)
 - `max_results_per_source` - Limit per source (default: 100)
@@ -466,13 +467,13 @@ uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpu
 
 For `biorxiv` and `medrxiv`, a config with an author or keywords searches
 Europe PMC's preprint index for that server. Keywords match the title or
-abstract. Any term can match within a group (`keywords`, `virus_keywords`,
-`disease_keywords`, or `vaccine_keywords`), and each supplied group must
-match. A date range restricts the first publication date. Text-fetch resolves
-each matching DOI on the selected preprint server, checks the latest version's
-subject category, and downloads that version's JATS. The result
-limit counts distinct matching DOIs. Newly posted preprints can take time to
-appear in Europe PMC.
+abstract. Any term can match within a group, and each supplied group must
+match. The `virus_keywords`, `disease_keywords`, and `vaccine_keywords` fields
+each supply one group. A date range restricts the first publication date.
+Text-fetch resolves each matching DOI on the selected preprint server, checks
+the latest version's subject category, and downloads that version's JATS.
+The result limit counts distinct matching DOIs. Newly posted preprints can
+take time to appear in Europe PMC.
 
 Date- and category-only searches use the preprint server's listing API
 directly. Each server accepts one listing category, taken from the first

@@ -166,6 +166,9 @@ class SearchConfig:
     # Source file path (for error messages)
     source_path: str | None = None
 
+    # Additional groups of alternative terms, combined with AND across groups.
+    keyword_groups: list[list[str]] | dict[str, list[str]] = field(default_factory=list)
+
     @classmethod
     def from_json(cls, path: str | Path) -> SearchConfig:
         """Load and validate config from JSON file.
@@ -215,11 +218,28 @@ class SearchConfig:
             for source, opts in data["source_options"].items():
                 source_options[source] = SourceOptions.from_dict(opts)
 
+        keyword_groups = data.get("keyword_groups", [])
+        groups = (
+            list(keyword_groups.values())
+            if isinstance(keyword_groups, dict)
+            else keyword_groups
+        )
+        if not isinstance(groups, list) or any(
+            not isinstance(group, list)
+            or not group
+            or not all(isinstance(term, str) and term.strip() for term in group)
+            for group in groups
+        ):
+            raise SearchConfigError(
+                "keyword_groups must contain groups of nonempty keyword strings"
+            )
+
         return cls(
             name=data.get("name"),
             description=data.get("description"),
             author=data.get("author"),
             keywords=data.get("keywords", []),
+            keyword_groups=keyword_groups,
             virus_keywords=data.get("virus_keywords", []),
             disease_keywords=data.get("disease_keywords", []),
             vaccine_keywords=data.get("vaccine_keywords", []),
@@ -248,6 +268,8 @@ class SearchConfig:
             result["author"] = self.author
         if self.keywords:
             result["keywords"] = self.keywords
+        if self.keyword_groups:
+            result["keyword_groups"] = self.keyword_groups
         if self.virus_keywords:
             result["virus_keywords"] = self.virus_keywords
         if self.disease_keywords:
@@ -286,21 +308,25 @@ class SearchConfig:
         return result
 
     @property
+    def _all_keyword_groups(self) -> list[list[str]]:
+        groups = self.keyword_groups
+        extra = groups.values() if isinstance(groups, dict) else groups
+        return [
+            self.keywords,
+            self.virus_keywords,
+            self.disease_keywords,
+            self.vaccine_keywords,
+            *extra,
+        ]
+
+    @property
     def all_keywords(self) -> list[str]:
         """Combine all keyword arrays.
 
         Returns:
             List of all keywords from all categories.
         """
-        result = []
-        for kw_list in [
-            self.keywords,
-            self.virus_keywords,
-            self.disease_keywords,
-            self.vaccine_keywords,
-        ]:
-            result.extend(kw_list)
-        return result
+        return [term for group in self._all_keyword_groups for term in group]
 
     def validate(self) -> list[str]:
         """Validate configuration.
@@ -316,7 +342,7 @@ class SearchConfig:
 
         if not has_author and not has_keywords:
             errors.append(
-                "Config must specify at least one of: author, keywords, "
+                "Config must specify at least one of: author, keywords, keyword_groups, "
                 "virus_keywords, disease_keywords, vaccine_keywords"
             )
 
@@ -393,14 +419,7 @@ class SearchConfig:
             parts.append(f"{self.author}[au]")
 
         # Group keywords by category
-        categories = [
-            self.keywords,
-            self.virus_keywords,
-            self.disease_keywords,
-            self.vaccine_keywords,
-        ]
-
-        for cat_keywords in categories:
+        for cat_keywords in self._all_keyword_groups:
             if cat_keywords:
                 kw_parts = [f'"{kw}"[tiab]' for kw in cat_keywords]
                 if len(kw_parts) == 1:
@@ -457,13 +476,7 @@ class SearchConfig:
             return f'"{escaped}"'
 
         parts = [f"AUTH:{quote(self.author)}"] if self.author else []
-        for group in (
-            self.keywords,
-            self.virus_keywords,
-            self.disease_keywords,
-            self.vaccine_keywords,
-            extra_keywords,
-        ):
+        for group in (*self._all_keyword_groups, extra_keywords):
             if group:
                 terms = [f"{keyword_field}{quote(kw)}" for kw in group]
                 parts.append(terms[0] if len(terms) == 1 else f"({' OR '.join(terms)})")

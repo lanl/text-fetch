@@ -14,7 +14,7 @@ from text_fetch.cli import cli
 from text_fetch.common import RateLimiter
 from text_fetch.europepmc import EuropePMCClient
 from text_fetch.fetch import unified_fetch
-from text_fetch.query import SearchConfig
+from text_fetch.query import SearchConfig, SearchConfigError
 from text_fetch.workspace import Workspace
 
 SEARCH_URL = f"{EuropePMCClient.BASE_URL}/search"
@@ -38,6 +38,32 @@ def test_grouped_keywords_and_source_terms_trigger_discovery() -> None:
     assert config.to_biorxiv_params("medrxiv")["search_query"] == (
         common + r' AND TITLE_ABS:"term \"D\""'
     )
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        [["sleep", "circadian rhythm"], ["memory"]],
+        {"topic": ["sleep", "circadian rhythm"], "outcome": ["memory"]},
+    ],
+)
+def test_explicit_keyword_groups_trigger_discovery_and_round_trip(groups) -> None:
+    config = SearchConfig.from_dict({"keyword_groups": groups})
+    assert config.to_dict()["keyword_groups"] == groups
+    restored = SearchConfig.from_dict(config.to_dict())
+    assert restored.validate() == []
+    assert restored.all_keywords == ["sleep", "circadian rhythm", "memory"]
+    assert restored.to_biorxiv_params()["search_query"] == (
+        '(TITLE_ABS:"sleep" OR TITLE_ABS:"circadian rhythm") AND TITLE_ABS:"memory"'
+    )
+    assert restored.to_pubmed_query_by_category() == (
+        '("sleep"[tiab] OR "circadian rhythm"[tiab]) AND "memory"[tiab]'
+    )
+
+
+def test_malformed_keyword_groups_cannot_turn_into_a_listing() -> None:
+    with pytest.raises(SearchConfigError, match="keyword_groups"):
+        SearchConfig.from_dict({"keyword_groups": ["sleep", "memory"]})
 
 
 @pytest.mark.parametrize(
