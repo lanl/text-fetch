@@ -1,4 +1,4 @@
-name: Corpus importer
+name: Native package tests
 
 on:
   pull_request:
@@ -7,6 +7,7 @@ on:
       - "src/text_fetch/**"
       - "tests/test_corpus.py"
       - "tests/test_corpus_pdf.py"
+      - "tests/test_workspace_durability.py"
       - "tests/fixtures/corpus/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -16,7 +17,7 @@ permissions:
 
 jobs:
   import:
-    name: Import Markdown, TXT, and PDF (${{ matrix.os }})
+    name: Corpus import and workspace durability (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,3 +34,4 @@ jobs:
       - run: uv sync --locked --extra dev --no-editable
       - run: uv run --no-sync text-fetch corpus import --help
       - run: uv run --no-sync pytest -q tests/test_corpus.py tests/test_corpus_pdf.py
+      - run: uv run --no-sync pytest -q tests/test_workspace_durability.py

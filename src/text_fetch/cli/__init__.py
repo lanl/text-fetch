@@ -7,13 +7,24 @@ Command groups are organized in submodules for maintainability.
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 from .. import __version__
 from ..config import load_config
+from ..workspace import WorkspaceError
 
 
-@click.group()
+class _TextFetchGroup(click.Group):
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except WorkspaceError as e:
+            raise click.ClickException(str(e)) from e
+
+
+@click.group(cls=_TextFetchGroup)
 @click.version_option(version=__version__, prog_name="text-fetch")
 @click.pass_context
 def cli(ctx: click.Context) -> None:

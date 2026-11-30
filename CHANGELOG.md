@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- An interrupted write preserves the last saved DOI index and workspace manifest. Opening a workspace with a damaged DOI index now reports the file to restore from backup.
 - Europe PMC retries transient gateway errors while searching and expanding citations.
 - PMC and Europe PMC count unavailable NCBI full text as skipped. Authentication and server failures still count as errors.
 - arXiv searches retry HTTP 429 and server errors with backoff and honor `Retry-After`. A failed search exits nonzero in both fetch commands and preserves the workspace's previous update date.
