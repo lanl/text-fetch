@@ -13,9 +13,13 @@ __all__ = [
 
 import json
 import logging
+import os
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from shutil import copymode
+from tempfile import TemporaryDirectory
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -23,6 +27,21 @@ logger = logging.getLogger(__name__)
 
 class WorkspaceError(Exception):
     """Workspace-related errors."""
+
+
+def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
+    """Publish a complete JSON file on the destination filesystem."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        staged = Path(staging) / path.name
+        with staged.open("w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+        with suppress(FileNotFoundError):
+            # On POSIX, rename alone would let us overwrite a read-only file.
+            os.close(os.open(path, os.O_WRONLY))
+            copymode(path, staged)
+        staged.replace(path)
 
 
 @dataclass
@@ -149,24 +168,30 @@ class DOIIndex:
             path: Path to the doi_index.json file.
         """
         self.path = path
-        self._index: dict[str, dict[str, Any]] = {}
-        self._load()
+        self._index = self._load()
 
-    def _load(self) -> None:
+    def _load(self) -> dict[str, dict[str, Any]]:
         """Load index from disk."""
-        if self.path.exists():
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    self._index = json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning("Failed to load DOI index: %s", e)
-                self._index = {}
+        try:
+            with self.path.open(encoding="utf-8") as stream:
+                index = json.load(stream)
+            if not isinstance(index, dict) or not all(
+                isinstance(record, dict) for record in index.values()
+            ):
+                raise ValueError("expected an object mapping DOIs to metadata objects")
+            return index
+        except (OSError, ValueError, RecursionError) as e:
+            if isinstance(e, FileNotFoundError) and not self.path.is_symlink():
+                return {}
+            raise WorkspaceError(
+                f"Cannot load DOI index {self.path}: {e}. "
+                "Restore the index from a backup before retrying."
+            ) from e
 
-    def _save(self) -> None:
-        """Save index to disk."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self._index, f, indent=2)
+    def _save(self, index: dict[str, dict[str, Any]]) -> None:
+        """Publish the new index before making it visible to lookups."""
+        _write_json_atomically(self.path, index)
+        self._index = index
 
     def _normalize_doi(self, doi: str) -> str:
         """Normalize DOI for case-insensitive comparison.
@@ -206,13 +231,13 @@ class DOIIndex:
             search_id: ID of the search that fetched this DOI.
         """
         normalized = self._normalize_doi(doi)
-        self._index[normalized] = {
+        entry = {
             "file": file_path,
             "source": source,
             "search_id": search_id,
             "added": datetime.now(UTC).isoformat(),
         }
-        self._save()
+        self._save(self._index | {normalized: entry})
 
     def get(self, doi: str) -> dict[str, Any] | None:
         """Get metadata for a DOI.
@@ -236,15 +261,15 @@ class DOIIndex:
         """
         normalized = self._normalize_doi(doi)
         if normalized in self._index:
-            del self._index[normalized]
-            self._save()
+            updated = self._index.copy()
+            del updated[normalized]
+            self._save(updated)
             return True
         return False
 
     def clear(self) -> None:
         """Clear all DOIs from index."""
-        self._index = {}
-        self._save()
+        self._save({})
 
     def __len__(self) -> int:
         """Return number of DOIs in index."""
@@ -295,6 +320,9 @@ class Workspace:
 
         self._manifest: WorkspaceManifest | None = None
         self._doi_index: DOIIndex | None = None
+        # Validate at startup. Take the working snapshot on first use so an
+        # intervening fetch can finish adding papers before this one starts.
+        DOIIndex(self.meta_dir / self.DOI_INDEX_FILE)
         self._search_counter: int = 0
 
     @property
@@ -325,9 +353,12 @@ class Workspace:
     def _save_manifest(self) -> None:
         """Save manifest to disk."""
         manifest_path = self.meta_dir / self.MANIFEST_FILE
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(self.manifest.to_dict(), f, indent=2)
+        try:
+            _write_json_atomically(manifest_path, self.manifest.to_dict())
+        except BaseException:
+            # Discard unsaved counters and update dates, including on Ctrl-C.
+            self._manifest = None
+            raise
 
     def _get_next_search_id(self) -> str:
         """Get next search ID."""
@@ -396,9 +427,6 @@ class Workspace:
             },
         )
         ws._save_manifest()
-
-        # Initialize empty DOI index
-        ws._doi_index = DOIIndex(meta_dir / cls.DOI_INDEX_FILE)
 
         logger.info("Initialized workspace: %s", path)
         return ws
