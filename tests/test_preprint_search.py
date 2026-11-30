@@ -88,16 +88,21 @@ def test_unified_keyword_search_saves_only_matching_preprints(
         (wrong, "ecology"),
         (match, subject.replace("_", " ").title()),
     ]:
+        latest = {
+            "doi": doi,
+            "server": server,
+            "version": "10",
+            "category": category,
+            "jatsxml": f"https://example.org/{doi}.xml",
+        }
         requests_mock.get(
             f"{base}/{doi}/na",
             json={
                 "messages": [{"status": "ok"}],
                 "collection": [
-                    {
-                        "doi": doi,
-                        "category": category,
-                        "jatsxml": f"https://example.org/{doi}.xml",
-                    }
+                    dict(latest, version="1", jatsxml="https://example.org/v1.xml"),
+                    latest,
+                    dict(latest, version="2", jatsxml="https://example.org/v2.xml"),
                 ],
             },
         )
@@ -193,6 +198,65 @@ def test_failed_discovery_exits_nonzero_and_preserves_workspace_date(
     assert result.exit_code == 1
     assert "medrxiv search failed" in result.output
     assert Workspace.load(ws.path).get_last_fetch_date(server) is None
+
+
+@pytest.mark.parametrize(
+    "collection",
+    [
+        None,
+        [{}],
+        [{"doi": "10.1101/unrelated", "version": "1"}],
+        [{"doi": "10.1101/234567", "version": "1", "server": "medRxiv"}],
+    ],
+    ids=["null", "missing-doi", "different-doi", "different-server"],
+)
+def test_malformed_doi_response_does_not_advance_workspace(
+    collection, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    ws = Workspace.load_or_init(tmp_path)
+    doi = "10.1101/234567"
+    requests_mock.get(
+        SEARCH_URL,
+        json={
+            "hitCount": 1,
+            "resultList": {"result": [{"id": "PPR1", "doi": doi}]},
+        },
+    )
+    requests_mock.get(
+        f"{BiorxivClient.BASE_URL}/details/biorxiv/{doi}/na",
+        json={
+            "messages": [{"status": "ok"}],
+            "collection": collection,
+        },
+    )
+    stats = unified_fetch(
+        SearchConfig(author="Taylor J", sources=["biorxiv"]), workspace=ws
+    )
+    assert "Invalid biorxiv metadata" in stats["per_source"]["biorxiv"]["search_error"]
+    assert stats["total_errors"] == 1
+    assert ws.get_last_fetch_date("biorxiv") is None
+    assert requests_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"hitCount": 1},
+        {"hitCount": 2, "resultList": {"result": [{"id": "PPR1"}]}},
+    ],
+    ids=["no-result-list", "missing-next-page"],
+)
+def test_incomplete_search_page_is_an_error(
+    page, requests_mock: Mocker, tmp_path: Path
+) -> None:
+    requests_mock.get(SEARCH_URL, json=page)
+    ws = Workspace.load_or_init(tmp_path)
+    stats = unified_fetch(
+        SearchConfig(keywords=["sleep"], sources=["biorxiv"]), workspace=ws
+    )
+    assert "Europe PMC" in stats["per_source"]["biorxiv"]["search_error"]
+    assert stats["total_errors"] == 1
+    assert ws.get_last_fetch_date("biorxiv") is None
 
 
 def test_empty_author_search_uses_workspace_update_date(

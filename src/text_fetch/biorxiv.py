@@ -257,35 +257,47 @@ class BiorxivClient:
         data = self._request(endpoint)
         return self._parse_response(data, cursor)
 
-    def get_by_doi(
-        self, doi: str, *, raise_on_error: bool = False
-    ) -> BiorxivArticle | None:
+    def _doi_details(self, doi: str) -> dict[str, Any] | None:
+        return self._request(f"/details/{self.server}/{doi}/na")
+
+    def get_by_doi(self, doi: str) -> BiorxivArticle | None:
         """Fetch single article by DOI.
 
         Args:
             doi: Article DOI (e.g., "10.1101/2024.01.15.123456").
-            raise_on_error: Distinguish a failed lookup from a missing DOI.
 
         Returns:
             BiorxivArticle or None if not found.
         """
-        endpoint = f"/details/{self.server}/{doi}/na"
-        data = self._request(endpoint)
-
-        if raise_on_error:
-            messages = (data or {}).get("messages") or [{}]
-            status = messages[0].get("status")
-            if status == "no posts found":
-                return None
-            if not data or status != "ok" or "collection" not in data:
-                raise requests.RequestException(
-                    f"Could not retrieve {self.server} metadata for DOI {doi}"
-                )
-        if not data:
-            return None
-
-        articles, _ = self._parse_response(data)
+        articles, _ = self._parse_response(self._doi_details(doi))
         return articles[0] if articles else None
+
+    def _latest_by_doi(self, doi: str) -> BiorxivArticle | None:
+        """Resolve a discovery hit to the latest version on the requested server."""
+        data = self._doi_details(doi)
+        if not data:
+            raise requests.RequestException(
+                f"Could not retrieve {self.server} DOI {doi}"
+            )
+        try:
+            status = data["messages"][0]["status"]
+            rows = data["collection"]
+            if status == "no posts found" and rows == []:
+                return None
+            if status != "ok" or not isinstance(rows, list) or not rows:
+                raise ValueError(f"unexpected collection or status ({status})")
+            for row in rows:
+                if (
+                    row["doi"].casefold() != doi
+                    or row.get("server", self.server).casefold() != self.server
+                ):
+                    raise ValueError("record belongs to a different DOI or server")
+            latest = max(rows, key=lambda row: int(row["version"]))
+            return self._parse_item(latest)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise requests.RequestException(
+                f"Invalid {self.server} metadata for DOI {doi}: {exc}"
+            ) from exc
 
     def get_by_dois(self, dois: list[str]) -> list[BiorxivArticle]:
         """Fetch multiple articles by DOI.
@@ -438,11 +450,15 @@ class BiorxivClient:
         ):
             if not hit.doi:
                 continue
+            if not isinstance(hit.doi, str):
+                raise requests.RequestException(
+                    f"Invalid DOI on Europe PMC record {hit.id}"
+                )
             doi = self.normalize_doi(hit.doi).casefold()
             if doi in seen:
                 continue
             seen.add(doi)
-            article = self.get_by_doi(doi, raise_on_error=True)
+            article = self._latest_by_doi(doi)
             if article is None:
                 continue
             if (

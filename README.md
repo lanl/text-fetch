@@ -466,10 +466,11 @@ uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpu
 
 For `biorxiv` and `medrxiv`, a config with an author or keywords searches
 Europe PMC's preprint index for that server. Keywords match the title or
-abstract. Any term can match within a keyword group, and each supplied group
-must match. A date range restricts the first publication date. Text-fetch
-resolves each matching DOI on the selected preprint server, checks the
-configured subject category, and downloads the article's JATS. The result
+abstract. Any term can match within a group (`keywords`, `virus_keywords`,
+`disease_keywords`, or `vaccine_keywords`), and each supplied group must
+match. A date range restricts the first publication date. Text-fetch resolves
+each matching DOI on the selected preprint server, checks the latest version's
+subject category, and downloads that version's JATS. The result
 limit counts distinct matching DOIs. Newly posted preprints can take time to
 appear in Europe PMC.
 

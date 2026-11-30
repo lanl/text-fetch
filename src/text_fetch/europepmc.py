@@ -268,11 +268,24 @@ class EuropePMCClient:
         }
 
         data = self._request("/search", params)
-        if raise_on_error and (not data or "hitCount" not in data):
+        if not raise_on_error:
+            return self._parse_search_response(data, cursor)
+
+        try:
+            if data is None:
+                raise ValueError("no response")
+            total = data["hitCount"]
+            records = data["resultList"]["result"]
+            if not isinstance(total, int) or total < 0 or not isinstance(records, list):
+                raise ValueError("invalid hitCount or result list")
+            articles, next_cursor, _ = self._parse_search_response(data, cursor)
+            if len(articles) != len(records) or len(records) > total:
+                raise ValueError("invalid search records")
+            return articles, next_cursor, total
+        except (KeyError, TypeError, ValueError) as exc:
             raise requests.RequestException(
-                f"Europe PMC did not return a search page for cursor {cursor}"
-            )
-        return self._parse_search_response(data, cursor)
+                f"Invalid Europe PMC search page for cursor {cursor}: {exc}"
+            ) from exc
 
     def iter_search(
         self,
@@ -301,7 +314,7 @@ class EuropePMCClient:
         count = 0
 
         while True:
-            articles, next_cursor, _total = self.search(
+            articles, next_cursor, total = self.search(
                 query=query,
                 page_size=page_size,
                 cursor=cursor,
@@ -316,6 +329,13 @@ class EuropePMCClient:
                     return
 
             # Cursor unchanged means no more results
+            if raise_on_error:
+                if count >= total:
+                    return
+                if not articles or next_cursor is None:
+                    raise requests.RequestException(
+                        f"Europe PMC search ended after {count} of {total} records"
+                    )
             if next_cursor is None or next_cursor == cursor:
                 break
             cursor = next_cursor
