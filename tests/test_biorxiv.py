@@ -43,10 +43,11 @@ class TestBiorxivArticle:
         )
         assert article.pdf_url == expected
 
-    def test_id_short(self) -> None:
+    @pytest.mark.parametrize("prefix", ["10.1101", "10.64898", "10.123456"])
+    def test_id_short(self, prefix: str) -> None:
         """Short ID removes prefix."""
         article = BiorxivArticle(
-            doi="10.1101/2024.01.15.123456",
+            doi=f"{prefix}/2024.01.15.123456",
             title="Test",
             authors=[],
             abstract="",
@@ -580,10 +581,8 @@ class TestFetchBiorxiv:
     """Tests for fetch_biorxiv orchestrator."""
 
     @patch("text_fetch.biorxiv.BiorxivClient")
-    @patch("text_fetch.pmc.save_pmc_article")
     def test_fetch_with_jats_direct(
         self,
-        mock_save: MagicMock,
         mock_client_class: MagicMock,
         tmp_path: Path,
     ) -> None:
@@ -604,18 +603,6 @@ class TestFetchBiorxiv:
         mock_client.search.return_value = [article]
         mock_client.download_jats.return_value = "<article>Test</article>"
 
-        # Mock save result
-        from text_fetch.pmc import ValidationResult, ValidationStatus
-
-        mock_result = ValidationResult(
-            status=ValidationStatus.VALID,
-            has_title=True,
-            has_abstract=True,
-            has_body=True,
-            body_chars=1000,
-        )
-        mock_save.return_value = (tmp_path / "test.xml", mock_result, {})
-
         stats = fetch_biorxiv(
             start_date="2024-01-01",
             end_date="2024-01-31",
@@ -624,7 +611,8 @@ class TestFetchBiorxiv:
 
         assert stats["articles_found"] == 1
         assert stats["jats_direct"] == 1
-        mock_save.assert_called_once()
+        saved = tmp_path / "incomplete/biorxiv_2024.01.15.123456.xml"
+        assert saved.read_text() == "<article>Test</article>"
 
     @patch("text_fetch.biorxiv.BiorxivClient")
     def test_fetch_no_articles(

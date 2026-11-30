@@ -12,6 +12,7 @@ __all__ = [
     "ValidationStatus",
     "fetch_pmc",
     "save_pmc_article",
+    "save_preprint_article",
     "read_manifest",
     "write_manifest",
 ]
@@ -19,6 +20,7 @@ __all__ = [
 import hashlib
 import json
 import logging
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -32,6 +34,8 @@ from .checkpoint import (
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
+from .common import normalize_pmcid
+from .preprint_files import article_filename, preprint_filename
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -334,8 +338,15 @@ def read_manifest(output_dir: Path | str) -> dict[str, ManifestEntry]:
 
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entries = data.get("articles", [])
-        return {e["pmcid"]: ManifestEntry.from_dict(e) for e in entries if "pmcid" in e}
+        entries = {}
+        for record in data.get("articles", []):
+            if "pmcid" in record:
+                entry = ManifestEntry.from_dict(record)
+                # Old manifests could use any casing for the PMC prefix.
+                with suppress(ValueError):
+                    entry.pmcid = normalize_pmcid(entry.pmcid)
+                entries[entry.pmcid] = entry
+        return entries
     except (json.JSONDecodeError, OSError) as e:
         logger.warning("Failed to read manifest: %s", e)
         return {}
@@ -400,7 +411,7 @@ def save_pmc_article(
     Skips saving if PMCID already exists in manifest with same content hash.
 
     Args:
-        pmcid: PMC identifier (e.g., "PMC12345").
+        pmcid: PMC identifier (e.g., "PMC12345") or source-qualified preprint ID.
         xml_content: JATS/NXML content.
         output_dir: Base output directory.
         validator: JATSValidator instance (creates default if None).
@@ -410,34 +421,33 @@ def save_pmc_article(
         Tuple of (saved_path, validation_result, manifest_entry).
         saved_path is None if skipped due to duplicate.
     """
+    # Older callers also use source-qualified IDs such as arxiv:hep-th/9901001.
+    article_id = pmcid if ":" in pmcid else normalize_pmcid(pmcid)
+    legacy_id = pmcid if pmcid.upper().startswith("PMC") else f"PMC{pmcid}"
+    existing = existing_manifest or {}
+    existing_entry = existing.get(article_id) or existing.get(legacy_id)
     output_dir = Path(output_dir)
-    validator = validator or JATSValidator()
-
-    # Normalize PMCID
-    pmcid_norm = pmcid if pmcid.upper().startswith("PMC") else f"PMC{pmcid}"
 
     # Compute content hash for deduplication
     content_hash = compute_sha256(xml_content)
 
     # Check for duplicate
-    if existing_manifest and pmcid_norm in existing_manifest:
-        existing = existing_manifest[pmcid_norm]
-        if existing.sha256 == content_hash:
-            logger.debug("Skipping %s: already in manifest with same hash", pmcid_norm)
-            # Return existing info without re-saving
-            result = ValidationResult(
-                status=ValidationStatus(existing.status),
-                has_title=existing.has_title,
-                has_abstract=existing.has_abstract,
-                has_body=existing.has_body,
-                body_chars=existing.body_chars,
-                pmcid=pmcid_norm,
-            )
-            return None, result, existing
+    if existing_entry and existing_entry.sha256 == content_hash:
+        logger.debug("Skipping %s: already in manifest with same hash", article_id)
+        # Return existing info without re-saving
+        result = ValidationResult(
+            status=ValidationStatus(existing_entry.status),
+            has_title=existing_entry.has_title,
+            has_abstract=existing_entry.has_abstract,
+            has_body=existing_entry.has_body,
+            body_chars=existing_entry.body_chars,
+            pmcid=article_id,
+        )
+        return None, result, existing_entry
 
     # Validate content
-    result = validator.validate(xml_content)
-    result.pmcid = pmcid_norm
+    result = (validator or JATSValidator()).validate(xml_content)
+    result.pmcid = article_id
 
     # Determine target folder
     if result.status == ValidationStatus.VALID:
@@ -447,22 +457,32 @@ def save_pmc_article(
 
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save file
-    filename = f"{pmcid_norm}.xml"
+    source, separator, identifier = article_id.partition(":")
+    if separator:
+        filename = preprint_filename(output_dir, source, identifier)
+    else:
+        filename = article_filename(article_id)
+        if existing_entry:
+            old_name = Path(existing_entry.filename).name
+            if (
+                old_name.casefold() == filename.casefold()
+                and (target_dir / old_name).is_file()
+            ):
+                filename = old_name
     file_path = target_dir / filename
     file_path.write_text(xml_content, encoding="utf-8")
 
     logger.debug(
         "Saved %s to %s (%s)",
-        pmcid_norm,
+        article_id,
         result.status.value,
         file_path,
     )
 
     # Create manifest entry
     entry = ManifestEntry(
-        pmcid=pmcid_norm,
-        filename=f"{result.status.value}/{filename}",
+        pmcid=article_id,
+        filename=file_path.relative_to(output_dir).as_posix(),
         status=result.status.value,
         has_title=result.has_title,
         has_abstract=result.has_abstract,
@@ -473,6 +493,35 @@ def save_pmc_article(
     )
 
     return file_path, result, entry
+
+
+def save_preprint_article(
+    xml_content: str,
+    *,
+    source: str,
+    identifier: str,
+    doi: str | None,
+    output_dir: Path,
+    validator: JATSValidator,
+    workspace: Workspace | None,
+    search_id: str | None,
+) -> ValidationResult:
+    """Save a preprint under the same source-qualified filename in either mode."""
+    if workspace is None:
+        _, result, _ = save_pmc_article(
+            f"{source}:{identifier}", xml_content, output_dir, validator
+        )
+    else:
+        result = validator.validate(xml_content)
+        workspace.add_file(
+            jats_content=xml_content,
+            doi=doi,
+            source=source,
+            search_id=search_id or "",
+            is_valid=result.status == ValidationStatus.VALID,
+            filename=preprint_filename(output_dir, source, identifier, workspace),
+        )
+    return result
 
 
 def fetch_pmc(

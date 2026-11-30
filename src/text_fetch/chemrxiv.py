@@ -111,7 +111,7 @@ class ChemrxivArticle:
     def id_short(self) -> str:
         """Short ID for filenames."""
         # "item_2024-abc123" -> "2024-abc123"
-        return self.item_id.replace("item_", "")
+        return self.item_id.removeprefix("item_")
 
 
 class ChemrxivClient:
@@ -448,7 +448,7 @@ def fetch_chemrxiv(
         Statistics dict.
     """
     from .grobid import GROBIDClient
-    from .pmc import JATSValidator, save_pmc_article
+    from .pmc import JATSValidator, ValidationStatus, save_preprint_article
 
     # Determine output path and search_id
     if workspace:
@@ -611,32 +611,17 @@ def fetch_chemrxiv(
                 continue
             stats["converted"] += 1
 
-            # Validate content
-            result = validator.validate(jats)
-            is_valid = result.status.value == "valid"
-
-            # Save to appropriate location
-            if workspace:
-                # Use workspace to save file (handles DOI indexing)
-                workspace.add_file(
-                    jats_content=jats,
-                    doi=article.doi,
-                    source="chemrxiv",
-                    search_id=search_id or "",
-                    is_valid=is_valid,
-                    filename=f"chemrxiv_{article.id_short}.xml",
-                )
-            else:
-                # Save with standard method
-                article_id = f"chemrxiv:{article.id_short}"
-                _saved_path, result, _entry = save_pmc_article(
-                    pmcid=article_id,
-                    xml_content=jats,
-                    output_dir=output_path,
-                    validator=validator,
-                )
-
-            if is_valid:
+            result = save_preprint_article(
+                jats,
+                source="chemrxiv",
+                identifier=article.id_short,
+                doi=article.doi,
+                output_dir=output_path,
+                validator=validator,
+                workspace=workspace,
+                search_id=search_id,
+            )
+            if result.status == ValidationStatus.VALID:
                 stats["valid"] += 1
             else:
                 stats["incomplete"] += 1

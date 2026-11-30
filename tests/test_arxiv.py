@@ -100,6 +100,27 @@ class TestArxivArticle:
 class TestArxivClient:
     """Tests for ArxivClient."""
 
+    @pytest.mark.parametrize(
+        ("arxiv_id", "pdf_id"),
+        [
+            ("2301.12345v12", "2301.12345"),
+            ("hep-th/9901001v1", "hep-th/9901001"),
+            ("solv-int/9901001v2", "solv-int/9901001"),
+            ("solv-int/9901001", "solv-int/9901001"),
+        ],
+    )
+    def test_search_preserves_archive_name_in_pdf_url(
+        self, requests_mock, arxiv_id, pdf_id
+    ):
+        requests_mock.get(
+            ArxivClient.BASE_URL,
+            text=f'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+            f"<id>http://arxiv.org/abs/{arxiv_id}</id></entry></feed>",
+        )
+        [article] = ArxivClient().search(f"id:{arxiv_id}")
+        assert article.arxiv_id == arxiv_id
+        assert article.pdf_url == f"https://arxiv.org/pdf/{pdf_id}.pdf"
+
     def test_search_success(self, requests_mock):
         """search returns parsed articles."""
         # Sample arXiv Atom response

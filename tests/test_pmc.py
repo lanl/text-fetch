@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -658,17 +659,107 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         assert result.status == ValidationStatus.INCOMPLETE
         assert entry.status == "incomplete"
 
-    def test_pmcid_normalization(self, tmp_path: Path):
+    @pytest.mark.parametrize("pmcid", ["12345", "pmc12345", "Pmc12345"])
+    def test_pmcid_normalization(self, tmp_path: Path, pmcid: str):
         """PMCID is normalized to include PMC prefix."""
-        # Without prefix
         path1, _, entry1 = save_pmc_article(
-            "12345",
+            pmcid,
             self.COMPLETE_XML,
             tmp_path,
         )
         assert path1 is not None
-        assert "PMC12345" in path1.name
+        assert path1.name == "PMC12345.xml"
         assert entry1.pmcid == "PMC12345"
+
+    def test_preprint_manifest_uses_identifier_and_flat_filename(self, tmp_path: Path):
+        article_id = "arxiv:hep-th/9901001"
+        path, result, entry = save_pmc_article(article_id, self.COMPLETE_XML, tmp_path)
+        assert path == tmp_path / "valid" / "arxiv_hep-th_9901001.xml"
+        assert entry.pmcid == result.pmcid == article_id
+        assert entry.filename == "valid/arxiv_hep-th_9901001.xml"
+        write_manifest(tmp_path, {article_id: entry})
+        duplicate, _, _ = save_pmc_article(
+            article_id,
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest=read_manifest(tmp_path),
+        )
+        assert duplicate is None
+
+    @pytest.mark.parametrize(
+        ("requested", "old_key"),
+        [("pmc123", "pmc123"), ("arxiv:2301.12345", "PMCarxiv:2301.12345")],
+    )
+    def test_duplicate_in_legacy_manifest_keeps_its_filename(
+        self, tmp_path: Path, requested: str, old_key: str
+    ):
+        _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
+        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{old_key}.xml")
+        path, _, entry = save_pmc_article(
+            requested,
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest={old_key: old_entry},
+        )
+        assert path is None
+        assert entry.filename == old_entry.filename
+
+    def test_uppercase_request_reuses_a_mixed_case_manifest_entry(self, tmp_path: Path):
+        _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
+        old_entry = replace(exemplar, pmcid="pMc123", filename="valid/pMc123.xml")
+        write_manifest(tmp_path, {old_entry.pmcid: old_entry})
+        path, _, entry = save_pmc_article(
+            "PMC123",
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest=read_manifest(tmp_path),
+        )
+        assert path is None
+        assert entry.pmcid == "PMC123"
+        assert entry.filename == old_entry.filename
+
+    def test_colliding_source_ids_keep_distinct_manifest_files(self, tmp_path: Path):
+        output = tmp_path / "new"
+        papers = {
+            "biorxiv:series/supp:1": self.COMPLETE_XML,
+            "biorxiv:series_supp_1": self.COMPLETE_XML.replace(
+                "Test Title", "Second title"
+            ),
+        }
+        for article_id, xml in papers.items():
+            manifest = read_manifest(output)
+            _, _, entry = save_pmc_article(
+                article_id, xml, output, existing_manifest=manifest
+            )
+            manifest[article_id] = entry
+            write_manifest(output, manifest)
+
+        manifest = read_manifest(output)
+        assert {
+            key: (output / entry.filename).read_text()
+            for key, entry in manifest.items()
+        } == papers
+
+    def test_update_reuses_existing_mixed_case_pmc_filename(self, tmp_path: Path):
+        path, _, entry = save_pmc_article("PMC123", self.COMPLETE_XML, tmp_path)
+        assert path is not None
+        old_file = path.with_name("pMc123.xml")
+        path.rename(old_file)
+        old_entry = replace(entry, pmcid="pMc123", filename="valid/pMc123.xml")
+        write_manifest(tmp_path, {old_entry.pmcid: old_entry})
+        new_xml = self.COMPLETE_XML.replace("Test Title", "Updated title")
+        saved, _, updated = save_pmc_article(
+            "PMC123", new_xml, tmp_path, existing_manifest=read_manifest(tmp_path)
+        )
+        assert saved == old_file
+        assert (tmp_path / updated.filename).read_text() == new_xml
+        assert list(old_file.parent.glob("*.xml")) == [old_file]
+
+    def test_invalid_xml_manifest_points_to_saved_file(self, tmp_path: Path):
+        path, result, entry = save_pmc_article("PMC123", "<article>", tmp_path)
+        assert result.status == ValidationStatus.INVALID
+        assert path == tmp_path / "incomplete" / "PMC123.xml"
+        assert tmp_path / entry.filename == path
 
     def test_duplicate_detection_skips(self, tmp_path: Path):
         """Duplicate with same hash is skipped."""

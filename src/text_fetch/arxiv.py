@@ -264,10 +264,7 @@ class ArxivClient:
                     )
                     break
 
-        # PDF URL
-        pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=arxiv_id.split("v")[0])
-
-        return ArxivArticle(
+        article = ArxivArticle(
             arxiv_id=arxiv_id,
             title=title,
             authors=authors,
@@ -276,8 +273,9 @@ class ArxivClient:
             published=published,
             updated=updated,
             doi=doi,
-            pdf_url=pdf_url,
         )
+        article.pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=article.id_for_url)
+        return article
 
     def download_pdf(self, article: ArxivArticle) -> bytes | None:
         """Download PDF for an article.
@@ -345,7 +343,7 @@ def fetch_arxiv(
         RuntimeError: If GROBID service is not available.
     """
     from .grobid import GROBIDClient
-    from .pmc import JATSValidator, save_pmc_article
+    from .pmc import JATSValidator, ValidationStatus, save_preprint_article
 
     # Validate inputs
     if config is None and query is None:
@@ -512,33 +510,17 @@ def fetch_arxiv(
                 continue
             stats["converted"] += 1
 
-            # Validate content
-            result = validator.validate(jats)
-            is_valid = result.status.value == "valid"
-
-            # Save to appropriate location
-            if workspace:
-                # Use workspace to save file (handles DOI indexing)
-                arxiv_id_clean = article.arxiv_id.replace("/", "_")
-                workspace.add_file(
-                    jats_content=jats,
-                    doi=article.doi,
-                    source="arxiv",
-                    search_id=search_id or "",
-                    is_valid=is_valid,
-                    filename=f"arxiv_{arxiv_id_clean}.xml",
-                )
-            else:
-                # Save with standard method (reuse PMC infrastructure)
-                arxiv_pmcid = f"arxiv:{article.arxiv_id}"
-                _saved_path, result, _entry = save_pmc_article(
-                    pmcid=arxiv_pmcid,
-                    xml_content=jats,
-                    output_dir=output_path,
-                    validator=validator,
-                )
-
-            if is_valid:
+            result = save_preprint_article(
+                jats,
+                source="arxiv",
+                identifier=article.arxiv_id,
+                doi=article.doi,
+                output_dir=output_path,
+                validator=validator,
+                workspace=workspace,
+                search_id=search_id,
+            )
+            if result.status == ValidationStatus.VALID:
                 stats["valid"] += 1
             else:
                 stats["incomplete"] += 1

@@ -947,9 +947,16 @@ my-corpus/
 │   ├── pmc_10.1234_example.xml
 │   └── europepmc_PMC123456.xml
 ├── incomplete/
-│   └── biorxiv_10.1101_2024.01.xml
+│   └── biorxiv_2024.01.15.123456.xml
 └── manifest.json          # Standard manifest
 ```
+
+Preprint fetches use the same filenames with `--out` and `--workspace`.
+For example, `solv-int/9901001v2` becomes `arxiv_solv-int_9901001v2.xml`.
+If two DOIs would produce the same filename, the second paper gets a filename
+derived from its full identifier. A small SQLite file, `.preprint-filenames.sqlite3`,
+records these assignments in the output directory or the workspace's `.text-fetch/`
+directory so subsequent fetches reuse them.
 
 ### Error Handling
 

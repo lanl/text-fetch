@@ -28,6 +28,7 @@ from .checkpoint import (
 )
 from .common import RateLimiter
 from .europepmc import EuropePMCClient
+from .preprint_files import doi_suffix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -154,7 +155,7 @@ class BiorxivArticle:
 
         "10.1101/2024.01.15.123456" -> "2024.01.15.123456"
         """
-        return self.doi.replace("10.1101/", "")
+        return doi_suffix(self.doi)
 
 
 class BiorxivClient:
@@ -619,7 +620,7 @@ def _fetch_preprints(
         Statistics dict.
     """
     from .grobid import GROBIDClient
-    from .pmc import JATSValidator, save_pmc_article
+    from .pmc import JATSValidator, ValidationStatus, save_preprint_article
 
     # Determine output path and search_id
     if workspace:
@@ -813,33 +814,17 @@ def _fetch_preprints(
                 checkpoint.save_if_needed(checkpoint_path)
                 continue
 
-            # Validate content
-            result = validator.validate(jats)
-            is_valid = result.status.value == "valid"
-
-            # Save to appropriate location
-            if workspace:
-                # Use workspace to save file (handles DOI indexing)
-                article_id = f"{server}_{article.id_short}"
-                workspace.add_file(
-                    jats_content=jats,
-                    doi=article.doi,
-                    source=server,
-                    search_id=search_id or "",
-                    is_valid=is_valid,
-                    filename=f"{article_id}.xml",
-                )
-            else:
-                # Save with standard method
-                article_id = f"{server}:{article.id_short}"
-                _saved_path, result, _entry = save_pmc_article(
-                    pmcid=article_id,
-                    xml_content=jats,
-                    output_dir=output_path,
-                    validator=validator,
-                )
-
-            if is_valid:
+            result = save_preprint_article(
+                jats,
+                source=server,
+                identifier=article.doi,
+                doi=article.doi,
+                output_dir=output_path,
+                validator=validator,
+                workspace=workspace,
+                search_id=search_id,
+            )
+            if result.status == ValidationStatus.VALID:
                 stats["valid"] += 1
             else:
                 stats["incomplete"] += 1
