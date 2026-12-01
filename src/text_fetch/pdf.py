@@ -547,7 +547,8 @@ def process_pdf_batch(
                             "Kept %s from an earlier extraction of %s: the new "
                             "extraction has DOI %s, which another article owns, "
                             "so a fresh run wouldn't save it. Deleting the file "
-                            "by hand leaves its DOI in the workspace; see %s",
+                            "by hand leaves its DOI, if it has one, in the "
+                            "workspace's DOI index; see %s",
                             kept,
                             pdf_path,
                             doi,

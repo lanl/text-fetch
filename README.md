@@ -599,8 +599,9 @@ already owns, such as the same paper from PMC. The batch skips it as a duplicate
 and keeps the scan's article from an earlier run without OCR, which a fresh run
 wouldn't save. The summary counts these (`Earlier articles kept`), and their
 notes include `kept_earlier_article` with the article's path. Don't delete these
-files by hand: the workspace would still list their DOIs and count them, and
-would skip a later article with one of those DOIs as a duplicate. See
+files by hand: the workspace's DOI index would keep a deleted article's DOI, if
+it had one, and skip a later article with that DOI as a duplicate, and the
+totals stored in `.text-fetch/workspace.json` would still count it. See
 [issue #64](https://github.com/lanl/text-fetch/issues/64).
 
 OCRmyPDF skips every page that has any text, so a scanned page that carries a
@@ -641,7 +642,8 @@ If you know their original settings, add `--legacy-tei-mode fulltext`,
 `fulltext-ocr`, `header`, or `header-ocr` on the matching batch run. It can
 reuse those TEI files offline and saves mode-specific copies for future runs.
 Earlier versions never did OCR, so `fulltext-ocr` and `header-ocr` files are
-reused as the `fulltext` and `header` extractions they are.
+reused as the `fulltext` and `header` extractions they are, on runs without
+`--ocr`. A run with `--ocr` does OCR instead.
 
 ## JATS Validation
 
