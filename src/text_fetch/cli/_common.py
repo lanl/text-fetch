@@ -74,10 +74,7 @@ def handle_tarball_creation(
     verified = {}
     try:
         with staged_tarball(tarball_path) as staged:
-            previous_articles = existing_archive_articles(
-                tarball_path,
-                check_members=cleanup_sources is not None or bool(keep_raw),
-            )
+            previous_articles = existing_archive_articles(tarball_path)
             tarball_stats = create_jats_tarball(
                 out_path, staged, include_incomplete=cleanup_sources is not None
             )

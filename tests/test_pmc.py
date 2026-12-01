@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -768,7 +769,9 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         self, tmp_path: Path, requested: str, old_key: str
     ):
         _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
-        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{old_key}.xml")
+        # Windows cannot create a literal colon in a filename.
+        filename = old_key.replace(":", "_") if sys.platform == "win32" else old_key
+        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{filename}.xml")
         (tmp_path / old_entry.filename).write_text(self.COMPLETE_XML)
         path, _, entry = save_pmc_article(
             requested,

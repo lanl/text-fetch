@@ -1297,8 +1297,9 @@ class TestUnifiedFetchExpansion:
         assert (output / "europepmc/valid/PMC1.xml").is_file()
         assert (output / "europepmc/valid/PMC11.xml").is_file()
 
+    @pytest.mark.parametrize("retry_flag", ["--tarball", "--tarball-only"])
     def test_partial_from_plan_retry_preserves_previous_tarball(
-        self, runner, tmp_path, expansion_apis
+        self, runner, tmp_path, expansion_apis, retry_flag
     ):
         apis = expansion_apis(1)
         plan = _write_plan(tmp_path / "plan.json")
@@ -1314,7 +1315,9 @@ class TestUnifiedFetchExpansion:
         assert not list(output.rglob("*.xml"))
 
         apis.fail_lookup.add("PMC1")
-        retry = runner.invoke(cli, [*args, "--resume"])
+        retry = runner.invoke(
+            cli, _plan_fetch_args(plan, output, retry_flag, "--resume")
+        )
         assert retry.exit_code == 1, retry.output
         assert "would lose 1 XML" in retry.output
         assert archive.read_bytes() == previous
@@ -1369,7 +1372,7 @@ class TestUnifiedFetchExpansion:
         previous = archive.read_bytes()
         with tarfile.open(archive) as tar:
             assert len([m for m in tar if m.name.endswith(".xml")]) == 3
-        retry = runner.invoke(cli, args)
+        retry = runner.invoke(cli, _plan_fetch_args(plan, output, "--tarball"))
         assert retry.exit_code == 1, retry.output
         assert "would lose 1 XML" in retry.output
         assert archive.read_bytes() == previous

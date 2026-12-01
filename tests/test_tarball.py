@@ -84,6 +84,81 @@ def unified_output_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_tarball_only_writers_keep_the_losing_input(
+    tmp_path, monkeypatch, existing
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import suppress
+
+    from click import ClickException
+    from text_fetch.cli import _common
+
+    destination = tmp_path / "shared.tar.gz"
+    if existing:
+        with tarfile.open(destination, "w:gz"):
+            pass
+    writers = [tmp_path / "first", tmp_path / "second"]
+    for root in writers:
+        valid = root / "pmc" / "valid"
+        valid.mkdir(parents=True)
+        (valid / f"{root.name}.xml").write_bytes(root.name.encode())
+
+    verified = threading.Barrier(2, timeout=10)
+    verify = _common.verify_tarball_articles
+
+    def both_verified(*args):
+        result = verify(*args)
+        verified.wait()
+        return result
+
+    monkeypatch.setattr(_common, "verify_tarball_articles", both_verified)
+
+    # Widen the interval between checking the destination and renaming.
+    # Without serialized publication, both writers pass the check.
+    replacing = threading.Barrier(2, timeout=0.5)
+    replace = Path.replace
+
+    def simultaneous_replace(path, target):
+        if target == destination:
+            with suppress(threading.BrokenBarrierError):
+                replacing.wait()
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", simultaneous_replace)
+
+    def fetch(root):
+        try:
+            _common.handle_tarball_creation(
+                str(root),
+                True,
+                str(destination),
+                {},
+                None,
+                "text-fetch fetch",
+                "pmc",
+                cleanup_sources=["pmc"],
+            )
+        except ClickException as exc:
+            assert "while writing" in str(exc)
+            return False
+        return True
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(fetch, writers))
+    assert sorted(results) == [False, True]
+    with tarfile.open(destination) as archive:
+        for root, published in zip(writers, results, strict=True):
+            name = f"pmc/valid/{root.name}.xml"
+            if published:
+                assert archive.extractfile(name).read() == root.name.encode()
+                assert not (root / name).exists()
+            else:
+                assert name not in archive.getnames()
+                assert (root / name).read_bytes() == root.name.encode()
+
+
 class TestCreateJatsTarball:
     """Tests for create_jats_tarball function."""
 

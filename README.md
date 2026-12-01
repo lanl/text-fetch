@@ -784,7 +784,8 @@ It archives both valid and incomplete XML and checks each file against its
 archived copy before removing it. Notes, manifests, and checkpoints stay
 on disk. An incomplete fetch keeps its raw XML for `--resume`. If a retry
 would drop articles from an existing archive, use `--tarball-name` to write
-the new selection to a different file.
+the new selection to a different file. Writers coordinate the final replacement
+using a small lock file in `.text-fetch/` beside the archive.
 
 This is useful for:
 - **Reproducing previous fetches** - Run the same search criteria again

@@ -45,6 +45,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
+from filelock import FileLock
 from unidecode import unidecode
 
 # Give the caller the HTTP error when the service asks for more than six hours.
@@ -396,23 +397,21 @@ def remove_verified_articles(
     return removed
 
 
-def existing_archive_articles(destination: Path, *, check_members: bool) -> set[str]:
-    """Protect existing fetch inputs and the sole copies left by --tarball-only."""
+def existing_archive_articles(destination: Path) -> set[str]:
+    """Find XML that an earlier fetch may have removed after archiving it."""
     if not destination.exists():
         return set()
     try:
         with tarfile.open(destination, "r:*") as archive:
-            if check_members:
-                return {
-                    m.name
-                    for m in archive
-                    if not m.isdir() and m.name.lower().endswith(".xml")
-                }
+            return {
+                m.name
+                for m in archive
+                if not m.isdir() and m.name.lower().endswith(".xml")
+            }
     except tarfile.ReadError as exc:
         raise ValueError(
             f"Destination is not a readable tarball: {destination}"
         ) from exc
-    return set()
 
 
 def _read_tar_trailer(archive: tarfile.TarFile) -> None:
@@ -431,19 +430,24 @@ def staged_tarball(destination: Path) -> Iterator[Path]:
         staged = Path(tmp.name)
     try:
         yield staged
-        if original is None:
-            if destination.exists():
-                raise FileExistsError(
-                    f"Archive destination appeared while writing: {destination}"
-                )
-        else:
-            current = destination.stat()
-            if not _same_file_version(current, original):
-                raise OSError(
-                    f"Archive destination changed while writing: {destination}"
-                )
-            staged.chmod(current.st_mode & 0o777)
-        staged.replace(destination)
+        # The check and rename must agree on which version is being replaced.
+        # Different names can alias the same destination on case-insensitive volumes.
+        with FileLock(
+            destination.parent / ".text-fetch" / "archive-publish.lock", mode=0o666
+        ):
+            if original is None:
+                if destination.exists():
+                    raise FileExistsError(
+                        f"Archive destination appeared while writing: {destination}"
+                    )
+            else:
+                current = destination.stat()
+                if not _same_file_version(current, original):
+                    raise OSError(
+                        f"Archive destination changed while writing: {destination}"
+                    )
+                staged.chmod(current.st_mode & 0o777)
+            staged.replace(destination)
     finally:
         staged.unlink(missing_ok=True)
 
