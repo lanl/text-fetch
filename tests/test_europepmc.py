@@ -1894,13 +1894,15 @@ class TestFetchEuropepmc:
         assert stats["skipped"] == 1
         assert stats["fetched"] == 0
         assert Workspace.load(ws.path).get_source_record("europepmc") is None
-        checkpoint = load_checkpoint_if_exists(ws.path)
+        checkpoint = load_checkpoint_if_exists(ws.path, "europepmc")
         assert checkpoint is not None and checkpoint.is_failed("PMC123456")
 
     def test_checkpoint_contains_failed_ids(
         self, tmp_path: Path, requests_mock
     ) -> None:
-        """Checkpoint records failed IDs when fetch fails."""
+        """Checkpoint records failed IDs when fetch fails, and is kept (#19)."""
+        from text_fetch.checkpoint import load_checkpoint_if_exists
+
         # Mock search with articles
         search_response = {
             "hitCount": 2,
@@ -1960,6 +1962,10 @@ class TestFetchEuropepmc:
 
         assert stats["errors"] == 1
         assert stats["fetched"] == 1
+        checkpoint = load_checkpoint_if_exists(tmp_path, "europepmc")
+        assert checkpoint is not None
+        assert checkpoint.is_failed("PMC111111")
+        assert checkpoint.completed == ["PMC222222"]
 
     def test_update_source_record_not_called_on_errors(
         self, tmp_path: Path, requests_mock

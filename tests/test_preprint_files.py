@@ -209,3 +209,103 @@ def test_refetch_reuses_existing_plain_filename(
     assert stats["errors"] == 0
     assert list(path.parent.glob("*.xml")) == [path]
     assert path.read_text() == JATS
+
+
+@pytest.mark.parametrize("source", ["arxiv", "chemrxiv", "biorxiv", "medrxiv"])
+def test_failed_preprint_is_retried_on_resume(
+    source, workspace, grobid, tmp_path: Path, requests_mock: Mocker
+) -> None:
+    """One of two downloads fails; --resume downloads only that one (#19).
+
+    The first run keeps its checkpoint because a paper failed. The resumed
+    run finishes the fetch and removes it.
+    """
+    if source == "arxiv":
+        requests_mock.get(
+            ArxivClient.BASE_URL,
+            text='<feed xmlns="http://www.w3.org/2005/Atom">'
+            "<entry><id>http://arxiv.org/abs/2401.00001v1</id></entry>"
+            "<entry><id>http://arxiv.org/abs/2401.00002v1</id></entry></feed>",
+        )
+        good = requests_mock.get("https://arxiv.org/pdf/2401.00001.pdf", content=b"P")
+        bad = "https://arxiv.org/pdf/2401.00002.pdf"
+        requests_mock.get(bad, status_code=404)
+
+        def run(resume: bool) -> dict:
+            return fetch_arxiv(
+                query="cat:q-bio.MN",
+                output_dir=tmp_path,
+                workspace=workspace,
+                resume=resume,
+            )
+
+        def fix() -> None:
+            requests_mock.get(bad, content=b"P")
+
+    elif source == "chemrxiv":
+        for item in ("item_a", "item_b"):
+            requests_mock.get(
+                f"{ChemrxivClient.BASE_URL}/items/{item}",
+                json={
+                    "id": item,
+                    "asset": {"original": {"url": f"https://example.org/{item}.pdf"}},
+                },
+            )
+        good = requests_mock.get("https://example.org/item_a.pdf", content=b"P")
+        bad = "https://example.org/item_b.pdf"
+        requests_mock.get(bad, status_code=404)
+
+        def run(resume: bool) -> dict:
+            return fetch_chemrxiv(
+                item_ids=["item_a", "item_b"],
+                output_dir=tmp_path,
+                workspace=workspace,
+                resume=resume,
+            )
+
+        def fix() -> None:
+            requests_mock.get(bad, content=b"P")
+
+    else:
+        dois = ["10.1101/2024.01.15.000001", "10.1101/2024.01.15.000002"]
+        for doi in dois:
+            requests_mock.get(
+                f"{BiorxivClient.BASE_URL}/details/{source}/{doi}/na",
+                json={
+                    "collection": [
+                        {
+                            "doi": doi,
+                            "version": "1",
+                            "jatsxml": f"https://example.org/{doi}.xml",
+                        }
+                    ]
+                },
+            )
+        good = requests_mock.get(f"https://example.org/{dois[0]}.xml", text=JATS)
+        bad = f"https://example.org/{dois[1]}.xml"
+        requests_mock.get(bad, status_code=404)
+        requests_mock.get(
+            f"https://www.{source}.org/content/{dois[1]}v1.full.pdf", status_code=404
+        )
+        fetch = fetch_biorxiv if source == "biorxiv" else fetch_medrxiv
+
+        def run(resume: bool) -> dict:
+            return fetch(
+                dois=dois, output_dir=tmp_path, workspace=workspace, resume=resume
+            )
+
+        def fix() -> None:
+            requests_mock.get(bad, text=JATS)
+
+    first = run(resume=False)
+    checkpoints = list(tmp_path.glob(".text-fetch/checkpoint*.json"))
+    fix()
+    second = run(resume=True)
+
+    assert first["errors"] == 1
+    assert len(checkpoints) == 1
+    assert second["errors"] == 0
+    assert second["resumed_from"] == 1
+    assert good.call_count == 1
+    assert sum(r.url == bad for r in requests_mock.request_history) == 2
+    assert not list(tmp_path.glob(".text-fetch/checkpoint*.json"))

@@ -969,7 +969,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
 
         checkpoint = FetchCheckpoint.create({"query": "optics"}, "pmc", 5, tmp_path)
         checkpoint.mark_complete("PMC2")
-        checkpoint.save(get_checkpoint_path(tmp_path))
+        checkpoint.save(get_checkpoint_path(tmp_path, "pmc"))
         with patch("text_fetch.ncbi.NCBIClient") as factory:
             client = factory.return_value.__enter__.return_value
             client.search_pubmed.return_value = (["1"], 5)
@@ -1194,3 +1194,109 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         manifest = json.loads((tmp_path / "manifest.json").read_text())
         pmcids = sorted(e["pmcid"] for e in manifest["articles"])
         assert pmcids == ["PMC1111", "PMC3333"]
+
+
+class _Interrupted(BaseException):
+    """Stands in for Ctrl-C partway through a fetch."""
+
+
+class TestFetchPmcResume:
+    """--resume skips finished papers and retries only the others (#19)."""
+
+    VALID_JATS = TestFetchPmc.VALID_JATS
+
+    def _client(self, factory: MagicMock, count: int, fail: dict) -> MagicMock:
+        """Set up a mocked NCBIClient serving PMC1..PMC<count>.
+
+        ``fail`` maps a PMCID to the exception its download raises.
+        """
+        client: MagicMock = factory.return_value.__enter__.return_value
+        client.reset_mock()
+        pmids = [str(n) for n in range(1, count + 1)]
+        client.search_pubmed.return_value = (pmids, count)
+        client.get_pmcids.return_value = {pmid: f"PMC{pmid}" for pmid in pmids}
+
+        def fetch_pmc_xml(pmcid: str, **kwargs: object) -> str:
+            if pmcid in fail:
+                raise fail[pmcid]
+            return self.VALID_JATS
+
+        client.fetch_pmc_xml.side_effect = fetch_pmc_xml
+        return client
+
+    @staticmethod
+    def _downloads(client: MagicMock) -> list[str]:
+        return [c.args[0] for c in client.fetch_pmc_xml.call_args_list]
+
+    def test_failed_papers_are_retried_on_resume(self, tmp_path: Path) -> None:
+        """5 papers, 2 fail: the resume downloads only those 2, then cleans up."""
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            error = RuntimeError("HTTP 500")
+            self._client(factory, 5, {"PMC4": error, "PMC5": error})
+            first = fetch_pmc(query="optics", email="a@b.org", output_dir=tmp_path)
+
+            client = self._client(factory, 5, {})
+            second = fetch_pmc(
+                query="optics", email="a@b.org", output_dir=tmp_path, resume=True
+            )
+
+        assert (first["fetched"], first["errors"]) == (3, 2)
+        assert second["resumed_from"] == 3
+        assert self._downloads(client) == ["PMC4", "PMC5"]
+        assert (second["fetched"], second["errors"]) == (2, 0)
+        assert not list(tmp_path.glob(".text-fetch/checkpoint*.json"))
+
+    def test_rerun_with_nothing_new_clears_the_checkpoint(self, tmp_path: Path) -> None:
+        """A run that finds every paper already saved leaves no checkpoint."""
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            self._client(factory, 2, {})
+            fetch_pmc(query="optics", email="a@b.org", output_dir=tmp_path)
+            self._client(factory, 2, {})
+            second = fetch_pmc(query="optics", email="a@b.org", output_dir=tmp_path)
+
+        assert (second["fetched"], second["skipped"]) == (0, 2)
+        assert not list(tmp_path.glob(".text-fetch/checkpoint*.json"))
+
+    def test_other_sources_leave_the_checkpoint_alone(
+        self, tmp_path: Path, requests_mock, monkeypatch
+    ) -> None:
+        """An interrupted PMC fetch resumes after a Europe PMC fetch in between.
+
+        Both write to the same workspace, and the Europe PMC fetch finishes.
+        """
+        from text_fetch.checkpoint import FetchCheckpoint
+        from text_fetch.europepmc import fetch_europepmc
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        # Save after every paper, so the interruption keeps the first two
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            self._client(factory, 3, {"PMC3": _Interrupted()})
+            with pytest.raises(_Interrupted):
+                fetch_pmc(query="optics", email="a@b.org", workspace=ws)
+
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={
+                "hitCount": 1,
+                "resultList": {
+                    "result": [{"id": "9", "source": "MED", "pmcid": "PMC9"}]
+                },
+            },
+        )
+        requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text=self.VALID_JATS,
+        )
+        europepmc = fetch_europepmc(query="x", workspace=ws, email="a@b.org")
+
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            client = self._client(factory, 3, {})
+            stats = fetch_pmc(
+                query="optics", email="a@b.org", workspace=ws, resume=True
+            )
+
+        assert europepmc["fetched"] == 1
+        assert stats["resumed_from"] == 2
+        assert self._downloads(client) == ["PMC3"]

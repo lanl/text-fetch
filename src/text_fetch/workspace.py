@@ -296,7 +296,8 @@ class Workspace:
         │   ├── searches/          # Search history
         │   │   ├── search_001.json
         │   │   └── ...
-        │   └── doi_index.json     # DOI → location mapping
+        │   ├── doi_index.json     # DOI → location mapping
+        │   └── checkpoint-<source>.json  # Resume point of an unfinished fetch
         ├── valid/                 # Complete JATS files
         │   └── *.xml
         ├── incomplete/            # Incomplete JATS files

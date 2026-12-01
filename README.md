@@ -405,7 +405,8 @@ my-corpus/
 │   ├── searches/          # Search history
 │   │   ├── search_001.json
 │   │   └── ...
-│   └── doi_index.json     # DOI deduplication index
+│   ├── doi_index.json     # DOI deduplication index
+│   └── checkpoint-<source>.json  # Resume point of an unfinished fetch
 ├── valid/                 # Complete JATS files
 │   └── *.xml
 ├── incomplete/            # Incomplete JATS files
@@ -804,6 +805,7 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
+- **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. Citation expansion (`--expand`) doesn't resume yet.
 - **Per-source tracking** - Each source tracks its last fetch date independently
 - **Config validation** - Changing search criteria resets the checkpoint
 - **Workspace integration** - `--update` requires `--workspace` for date tracking

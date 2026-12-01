@@ -30,7 +30,7 @@ from xml.etree import ElementTree as ET
 
 from .checkpoint import (
     FetchCheckpoint,
-    clear_checkpoint,
+    finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
@@ -714,10 +714,10 @@ def fetch_pmc(
 
         # Load or create checkpoint
         checkpoint: FetchCheckpoint | None = None
-        checkpoint_path = get_checkpoint_path(output_path)
+        checkpoint_path = get_checkpoint_path(output_path, "pmc")
 
         if resume:
-            checkpoint = load_checkpoint_if_exists(output_path)
+            checkpoint = load_checkpoint_if_exists(output_path, "pmc")
             if checkpoint:
                 # Validate config hasn't changed
                 if not checkpoint.validate_config(fetch_config):
@@ -750,8 +750,8 @@ def fetch_pmc(
             if progress_callback:
                 progress_callback(pmcid, i, total)
 
-            # Skip if already completed in checkpoint
-            if checkpoint.is_complete(pmcid):
+            # Skip papers completed earlier; failed ones are retried
+            if checkpoint.should_skip(pmcid):
                 stats["skipped"] += 1
                 continue
 
@@ -830,15 +830,10 @@ def fetch_pmc(
                 checkpoint.mark_failed(pmcid, str(e))
                 checkpoint.save_if_needed(checkpoint_path)
 
-    # Final checkpoint save and cleanup
-    checkpoint.save(checkpoint_path)
-
-    # Clear checkpoint on successful completion (all attempted)
-    attempted = stats["fetched"] + stats["errors"] + stats["duplicates_skipped"]
-    if attempted >= len(pmcid_map) - stats["resumed_from"]:
-        clear_checkpoint(output_path)
-        if verbose:
-            logger.info("Fetch complete, checkpoint cleared")
+    # Keep the checkpoint until every paper is complete, so --resume
+    # retries the failed and unfinished papers and skips the rest
+    if finish_checkpoint(checkpoint, output_path, pmcids) and verbose:
+        logger.info("Fetch complete, checkpoint cleared")
 
     # Write final manifest (only if not using workspace)
     if not workspace:

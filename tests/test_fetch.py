@@ -251,6 +251,27 @@ class TestDeduplication:
         # Filename is now prefixed with source and subdir
         assert (tmp_path / "_duplicates" / "europepmc_valid_PMC456.xml").exists()
 
+    @pytest.mark.usefixtures("windows_rename")
+    def test_rerun_replaces_an_earlier_duplicate(self, tmp_path: Path) -> None:
+        """A duplicate is moved even if _duplicates holds one from a past run."""
+        article = (
+            '<article><front><article-meta><article-id pub-id-type="doi">'
+            "10.1234/test</article-id></article-meta></front></article>"
+        )
+        for source in ("pmc", "europepmc"):
+            saved = tmp_path / source / "valid" / "PMC1.xml"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(article)
+        earlier = tmp_path / "_duplicates" / "europepmc_valid_PMC1.xml"
+        earlier.parent.mkdir()
+        earlier.write_text("<article/>")
+
+        result = deduplicate_by_doi(tmp_path)
+
+        assert result["removed"] == 1
+        assert not (tmp_path / "europepmc" / "valid" / "PMC1.xml").exists()
+        assert earlier.read_text() == article
+
     def test_keeps_pmc_over_others(self, tmp_path: Path) -> None:
         """PMC articles take priority over others."""
         # Create test structure with same DOI
@@ -1649,6 +1670,58 @@ class TestEuropepmcSourceDownloads:
         assert efetch.last_request.qs["api_key"] == ["test-key"]
         valid = tmp_path / "europepmc" / "valid"
         assert sorted(p.name for p in valid.iterdir()) == ["PMC1.xml", "PMC2.xml"]
+
+
+class TestResumeInSharedWorkspace:
+    """Each source resumes from its own checkpoint in a workspace (#19)."""
+
+    def test_pmc_resumes_after_europepmc_finished(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """PMC's unfinished paper is the only download when the run resumes."""
+        from text_fetch.workspace import Workspace
+
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={
+                "hitCount": 1,
+                "resultList": {
+                    "result": [
+                        {"id": "9", "source": "MED", "pmcid": "PMC9", "doi": "10.1/e9"}
+                    ]
+                },
+            },
+        )
+        unavailable = {"PMC2"}
+        downloads: list[str] = []
+
+        def fetch_pmc_xml(pmcid: str, **kwargs: Any) -> str | None:
+            downloads.append(pmcid)
+            return None if pmcid in unavailable else TestExpansionInvalidPmcid.JATS
+
+        ws = Workspace.init(tmp_path / "ws")
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["pmc", "europepmc"]}
+        )
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            # pmc uses the client as a context manager; europepmc doesn't
+            client = factory.return_value
+            client.__enter__.return_value = client
+            client.search_pubmed.return_value = (["1", "2"], 2)
+            client.get_pmcids.return_value = {"1": "PMC1", "2": "PMC2"}
+            client.fetch_pmc_xml.side_effect = fetch_pmc_xml
+
+            first = unified_fetch(config=config, workspace=ws, email="a@b.org")
+            unavailable.clear()
+            downloads.clear()
+            second = unified_fetch(
+                config=config, workspace=ws, email="a@b.org", resume=True
+            )
+
+        assert first["per_source"]["pmc"]["fetched"] == 1
+        assert first["per_source"]["europepmc"]["fetched"] == 1
+        assert downloads == ["PMC2"]
+        assert second["per_source"]["pmc"]["resumed_from"] == 1
 
 
 class TestDryRunScope:
