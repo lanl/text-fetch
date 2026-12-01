@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
+from xml.etree import ElementTree
 
+import pytest
+from click.testing import CliRunner
+from text_fetch.cli import cli
+from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pdf import (
     PDFProcessingResult,
     _parse_tei_metadata,
@@ -13,9 +17,7 @@ from text_fetch.pdf import (
     process_pdf_batch,
 )
 from text_fetch.pmc import ValidationStatus
-
-if TYPE_CHECKING:
-    pass
+from text_fetch.workspace import Workspace
 
 
 class TestFindPdfs:
@@ -105,12 +107,6 @@ class TestParseTeiMetadata:
 
         assert metadata == {}
 
-    def test_handles_invalid_xml(self) -> None:
-        """Returns empty dict for invalid XML."""
-        metadata = _parse_tei_metadata("not xml")
-
-        assert metadata == {}
-
     def test_extracts_pmid_pmcid(self) -> None:
         """Extracts PMID and PMCID when present."""
         tei = """<?xml version="1.0"?>
@@ -164,6 +160,7 @@ class TestPDFProcessingResult:
             validation=ValidationStatus.VALID,
             metadata={"DOI": "10.1234/test"},
             notes=["test_note"],
+            tei_xml="<TEI/>",
         )
 
         d = result.to_dict()
@@ -174,6 +171,7 @@ class TestPDFProcessingResult:
         assert d["validation"] == "valid"
         assert d["metadata"]["DOI"] == "10.1234/test"
         assert "test_note" in d["notes"]
+        assert "tei_xml" not in d
 
     def test_default_values(self) -> None:
         """Default values are set correctly."""
@@ -254,31 +252,174 @@ class TestProcessPdfBatch:
         assert calls[0][1] == 1
         assert calls[0][2] == 1
 
-    @patch("text_fetch.pdf.GROBIDClient")
-    def test_tei_caching(self, mock_grobid_class: MagicMock, tmp_path: Path) -> None:
-        """TEI files are cached when save_tei=True."""
+    def test_tei_caching(
+        self, tmp_path: Path, sample_tei_xml: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cold and a warm cache produce the same JATS with one submission."""
+        monkeypatch.chdir(tmp_path)
         pdf_dir = tmp_path / "pdfs"
         pdf_dir.mkdir()
         (pdf_dir / "test.pdf").write_bytes(b"%PDF-1.4")
 
         out_dir = tmp_path / "output"
 
-        mock_grobid = MagicMock()
-        mock_grobid_class.return_value = mock_grobid
-        mock_grobid.process_pdf.return_value = (
-            '<?xml version="1.0"?>' '<TEI xmlns="http://www.tei-c.org/ns/1.0"/>'
+        with patch.object(
+            GROBIDClient, "process_pdf", return_value=sample_tei_xml
+        ) as extract:
+            first = process_pdf_batch(pdf_dir, out_dir)["results"][0]
+            assert first["source"] == "grobid-fulltext"
+            assert first["validation"] == "valid"
+            assert Path(first["tei_path"]).read_text(encoding="utf-8") == sample_tei_xml
+            jats_path = Path(first["jats_path"])
+            original = jats_path.read_bytes()
+            jats_path.unlink()
+
+            second = process_pdf_batch(pdf_dir, out_dir)["results"][0]
+
+        extract.assert_called_once()
+        assert second["source"] == "cache"
+        assert second["metadata"]["title"] == "Sample Paper Title"
+        assert Path(second["jats_path"]).read_bytes() == original
+        assert "tei_xml" not in second
+
+    def test_local_stylesheet_still_overrides_bundled_default(
+        self,
+        tmp_path: Path,
+        sample_pdf_path: Path,
+        sample_tei_xml: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        Path("tei2jats.xsl").write_text(
+            """<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                <xsl:template match="/"><article stylesheet="local"/></xsl:template>
+            </xsl:stylesheet>""",
+            encoding="utf-8",
         )
-        mock_grobid.tei_to_jats.return_value = (
-            '<?xml version="1.0"?>' "<article><front><title/></front></article>"
+        with patch.object(GROBIDClient, "process_pdf", return_value=sample_tei_xml):
+            result = process_pdf_batch(sample_pdf_path.parent, tmp_path / "out")
+
+        article = ElementTree.parse(result["results"][0]["jats_path"]).getroot()
+        assert article.get("stylesheet") == "local"
+
+    def test_cache_write_failure_still_converts(
+        self, tmp_path: Path, sample_pdf_path: Path, sample_tei_xml: str
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        (out_dir / "tei_cache").touch()
+        with patch.object(
+            GROBIDClient, "process_pdf", return_value=sample_tei_xml
+        ) as extract:
+            stats = process_pdf_batch(
+                sample_pdf_path.parent,
+                out_dir,
+                xslt_path=get_default_xslt_path(),
+                ocr=True,
+            )
+
+        extract.assert_called_once_with(
+            sample_pdf_path.read_bytes(), full_text=True, ocr=True
+        )
+        assert stats["valid"] == 1
+        result = stats["results"][0]
+        assert result["tei_path"] is None
+        assert any(note.startswith("tei_save_error:") for note in result["notes"])
+        assert (
+            ElementTree.parse(result["jats_path"]).findtext(".//{*}body/{*}p")
+            == "This is the body text."
         )
 
-        process_pdf_batch(
-            pdf_dir=pdf_dir,
-            output_dir=out_dir,
-            save_tei=True,
+    def test_partial_cache_write_allows_retry(
+        self, tmp_path: Path, sample_pdf_path: Path, sample_tei_xml: str
+    ) -> None:
+        out_dir = tmp_path / "out"
+        write_text = Path.write_text
+
+        def interrupt_cache(path, data, **kwargs):
+            if data == sample_tei_xml:
+                write_text(path, data[:8], **kwargs)
+                raise OSError("disk full")
+            return write_text(path, data, **kwargs)
+
+        with patch.object(
+            GROBIDClient, "process_pdf", return_value=sample_tei_xml
+        ) as extract:
+            with patch.object(Path, "write_text", interrupt_cache):
+                first = process_pdf_batch(sample_pdf_path.parent, out_dir, ocr=True)
+            assert first["valid"] == 1
+            assert first["results"][0]["tei_path"] is None
+            assert list((out_dir / "tei_cache").iterdir()) == []
+            second = process_pdf_batch(sample_pdf_path.parent, out_dir, ocr=True)
+
+        assert second["valid"] == 1
+        assert extract.call_count == 2
+        cache = Path(second["results"][0]["tei_path"])
+        assert cache.read_text(encoding="utf-8") == sample_tei_xml
+
+    def test_replaces_truncated_legacy_cache(
+        self, tmp_path: Path, sample_pdf_path: Path, sample_tei_xml: str
+    ) -> None:
+        out_dir = tmp_path / "out"
+        with patch.object(
+            GROBIDClient, "process_pdf", return_value=sample_tei_xml
+        ) as extract:
+            first = process_pdf_batch(sample_pdf_path.parent, out_dir)
+            cache = Path(first["results"][0]["tei_path"])
+            cache.write_bytes(b"<TEI")
+            retry = process_pdf_batch(sample_pdf_path.parent, out_dir)
+
+        assert retry["valid"] == 1
+        assert extract.call_count == 2
+        assert cache.read_text(encoding="utf-8") == sample_tei_xml
+        assert any(
+            note.startswith("tei_cache_read_error:")
+            for note in retry["results"][0]["notes"]
         )
 
-        assert (out_dir / "tei_cache").is_dir()
+    def test_malformed_grobid_response_is_not_cached(
+        self, tmp_path: Path, sample_pdf_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        with patch.object(GROBIDClient, "process_pdf", return_value="<TEI") as extract:
+            stats = process_pdf_batch(sample_pdf_path.parent, out_dir)
+
+        extract.assert_called_once()
+        assert stats["errors"] == 1
+        result = stats["results"][0]
+        assert result["tei_path"] is None
+        assert result["jats_path"] is None
+        assert any(note.startswith("invalid_tei_xml:") for note in result["notes"])
+        assert not list(out_dir.rglob("*.xml"))
+
+    @pytest.mark.parametrize("in_workspace", [False, True], ids=["plain", "workspace"])
+    def test_interrupted_jats_write_preserves_previous_article(
+        self, tmp_path: Path, sample_pdf_path: Path, in_workspace: bool
+    ) -> None:
+        out_dir = tmp_path / "out"
+        ws = Workspace.init(out_dir) if in_workspace else None
+        tei = '<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><p>Passage.</p></body></text></TEI>'
+        write_text = Path.write_text
+
+        def interrupt_write(path, data, **kwargs):
+            write_text(path, data[:8], **kwargs)
+            raise OSError("disk full")
+
+        with patch.object(GROBIDClient, "process_pdf", return_value=tei):
+            first = process_pdf_batch(
+                sample_pdf_path.parent, out_dir, ws, save_tei=False
+            )
+            destination = Path(first["results"][0]["jats_path"])
+            original = destination.read_bytes()
+            with patch.object(Path, "write_text", interrupt_write):
+                stats = process_pdf_batch(
+                    sample_pdf_path.parent, out_dir, ws, save_tei=False
+                )
+
+        assert stats["errors"] == 1
+        assert stats["valid"] == stats["incomplete"] == 0
+        assert stats["results"][0]["jats_path"] is None
+        assert destination.read_bytes() == original
 
     @patch("text_fetch.pdf.GROBIDClient")
     def test_handles_grobid_failure(
@@ -307,11 +448,56 @@ class TestProcessPdfBatch:
 class TestCliPdfBatch:
     """Tests for text-fetch pdf batch CLI command."""
 
+    def test_no_tei_submits_each_scan_once_and_keeps_ocr_body(
+        self, tmp_path: Path, minimal_tei_xml: str
+    ) -> None:
+        pdf_dir = tmp_path / "pdfs"
+        pdf_dir.mkdir()
+        out_dir = tmp_path / "out"
+        names = ["first", "second"]
+        for name in names:
+            (pdf_dir / f"{name}.pdf").write_bytes(name.encode())
+
+        def scanned_tei(pdf: bytes, full_text: bool = True, ocr: bool = False) -> str:
+            if not ocr:
+                return minimal_tei_xml
+            name = pdf.decode()
+            return f"""<TEI xmlns="http://www.tei-c.org/ns/1.0">
+                <teiHeader><fileDesc><titleStmt><title>{name}</title></titleStmt></fileDesc></teiHeader>
+                <text><body><p>OCR passage from {name}.</p></body></text>
+            </TEI>"""
+
+        with patch.object(
+            GROBIDClient, "process_pdf", side_effect=scanned_tei
+        ) as extract:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "pdf",
+                    "batch",
+                    "--dir",
+                    str(pdf_dir),
+                    "--out",
+                    str(out_dir),
+                    "--no-tei",
+                    "--ocr",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert extract.call_args_list == [
+            call(name.encode(), full_text=True, ocr=True) for name in names
+        ]
+        assert not (out_dir / "tei_cache").exists()
+        articles = [
+            ElementTree.parse(path) for path in (out_dir / "valid").glob("*.xml")
+        ]
+        assert {article.findtext(".//{*}body/{*}p") for article in articles} == {
+            f"OCR passage from {name}." for name in names
+        }
+
     def test_pdf_batch_help(self) -> None:
         """pdf batch shows help."""
-        from click.testing import CliRunner
-        from text_fetch.cli import cli
-
         runner = CliRunner()
         result = runner.invoke(cli, ["pdf", "batch", "--help"])
 
@@ -322,9 +508,6 @@ class TestCliPdfBatch:
 
     def test_pdf_batch_requires_dir(self) -> None:
         """pdf batch requires --dir option."""
-        from click.testing import CliRunner
-        from text_fetch.cli import cli
-
         runner = CliRunner()
         result = runner.invoke(cli, ["pdf", "batch", "--out", "/tmp/out"])
 
@@ -333,9 +516,6 @@ class TestCliPdfBatch:
 
     def test_pdf_batch_requires_out(self) -> None:
         """pdf batch requires --out option."""
-        from click.testing import CliRunner
-        from text_fetch.cli import cli
-
         runner = CliRunner()
         result = runner.invoke(cli, ["pdf", "batch", "--dir", "."])
 
@@ -344,9 +524,6 @@ class TestCliPdfBatch:
 
     def test_pdf_batch_no_pdfs_found(self, tmp_path: Path) -> None:
         """pdf batch handles empty directory."""
-        from click.testing import CliRunner
-        from text_fetch.cli import cli
-
         pdf_dir = tmp_path / "empty"
         pdf_dir.mkdir()
         out_dir = tmp_path / "output"

@@ -13,16 +13,12 @@ __all__ = [
 
 import json
 import logging
-import os
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from shutil import copymode
-from tempfile import TemporaryDirectory
 from typing import Any
 
-from .common import iter_saved_articles
+from .common import iter_saved_articles, staged_file
 
 logger = logging.getLogger(__name__)
 
@@ -33,17 +29,8 @@ class WorkspaceError(Exception):
 
 def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
     """Publish a complete JSON file on the destination filesystem."""
-    path = path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as staging:
-        staged = Path(staging) / path.name
-        with staged.open("w", encoding="utf-8") as stream:
-            json.dump(data, stream, indent=2)
-        with suppress(FileNotFoundError):
-            # On POSIX, rename alone would let us overwrite a read-only file.
-            os.close(os.open(path, os.O_WRONLY))
-            copymode(path, staged)
-        staged.replace(path)
+    with staged_file(path) as staged, staged.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
 
 
 @dataclass
@@ -564,8 +551,8 @@ class Workspace:
 
         # Write file
         target_path = target_dir / filename
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(jats_content, encoding="utf-8")
+        with staged_file(target_path) as staged:
+            staged.write_text(jats_content, encoding="utf-8")
 
         # Update DOI index
         if doi:
