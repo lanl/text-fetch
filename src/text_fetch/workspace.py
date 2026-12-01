@@ -479,6 +479,20 @@ class Workspace:
     def _finish_publication(self, pending: dict[str, Any]) -> None:
         # The write lock covers the stage, article rename, old class, and journal.
         # Each step can run again after the process stops at any rename.
+        removed = pending.get("removed")
+        if removed is not None:
+            if not (
+                isinstance(removed, list)
+                and removed
+                and all(isinstance(name, str) for name in removed)
+            ):
+                raise WorkspaceError(
+                    f"Invalid article removal in {self._publication_path}"
+                )
+            for name in removed:
+                self._article_path(name).unlink(missing_ok=True)
+            self._publication_path.replace(self._pending_path)
+            return
         name = pending.get("article")
         if not isinstance(name, str) or not isinstance(
             pending.get("reclassified"), bool
@@ -576,7 +590,10 @@ class Workspace:
             self._pending_count = 0
 
     def _save_article_change(
-        self, target: Path | None = None, reclassified: bool = False
+        self,
+        target: Path | None = None,
+        reclassified: bool = False,
+        removed: list[Path] | None = None,
     ) -> None:
         self._pending_count += 1
         # Keep only this batch's DOI entries and absolute counters. Replay
@@ -587,7 +604,11 @@ class Workspace:
             "statistics": self.manifest.statistics,
             "updated": self.manifest.updated,
         }
-        if target is None:
+        if removed:
+            pending["removed"] = [p.relative_to(self.path).as_posix() for p in removed]
+            _write_json_atomically(self._publication_path, pending)
+            self._finish_publication(pending)
+        elif target is None:
             _write_json_atomically(self._pending_path, pending)
         else:
             pending["article"] = target.relative_to(self.path).as_posix()
@@ -778,6 +799,64 @@ class Workspace:
             # Older entries identify a PDF by its stem and eight hash digits.
             or entry.get("pdf_sha1", pdf_sha1) != pdf_sha1
         )
+
+    @_workspace_write
+    def remove_pdf_article(self, filename: str, pdf_sha1: str) -> list[Path]:
+        """Remove the article an earlier extraction of a local PDF saved.
+
+        Call this when the PDF's new extraction is skipped because another
+        article owns its DOI, so the workspace matches a fresh run. An article
+        whose DOI entry belongs to another source or PDF is left alone.
+
+        Args:
+            filename: The PDF's article filename in valid/ or incomplete/.
+            pdf_sha1: Full digest of the PDF.
+
+        Returns:
+            The removed article paths (empty if there was none).
+        """
+        found = []
+        for class_dir in (self.valid_dir, self.incomplete_dir):
+            path = self._existing_spelling(
+                self._article_path((Path(class_dir.name) / filename).as_posix())
+            )
+            if path.is_file():
+                found.append(path)
+        if not found:
+            return []
+        aliases = {
+            normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
+            for path in found
+        }
+        index = self.doi_index._index
+        keys = []
+        for key, record in index.items():
+            stored = _stored_article_name(record.get("file", ""))
+            if normalize("NFC", stored).casefold() in aliases and (
+                self._existing_spelling(self.path / stored) in found
+            ):
+                if (
+                    record.get("source") != "pdf"
+                    or record.get("pdf_sha1", pdf_sha1) != pdf_sha1
+                ):
+                    return []
+                keys.append(key)
+        for key in keys:
+            del index[key]
+            self._pending_dois[key] = None
+        stats = self.manifest.statistics
+        for path in found:
+            count = (
+                "total_valid"
+                if path.is_relative_to(self.valid_dir)
+                else "total_incomplete"
+            )
+            stats[count] = max(0, stats.get(count, 0) - 1)
+        stats["unique_dois"] = len(self.doi_index)
+        self.manifest.updated = datetime.now(UTC).isoformat()
+        self._save_article_change(removed=found)
+        logger.debug("Removed earlier PDF article: %s", found)
+        return found
 
     @_workspace_write
     def record_duplicate_skip(self, doi: str) -> None:

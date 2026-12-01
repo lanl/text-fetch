@@ -94,6 +94,11 @@ class TestRealSubprocess:
         assert original == b"%PDF scan"
         assert flags.split()[0] == b"--skip-text"
 
+    def test_reads_errors_that_are_not_utf8(self, install) -> None:
+        install("sys.stderr.buffer.write(b'ERROR - bad byte \\xff\\n')\nsys.exit(8)")
+        with pytest.raises(OCRFailedError, match="code 8: ERROR - bad byte"):
+            ocr_pdf(b"%PDF scan")
+
     def test_reports_the_last_line_of_its_errors(self, install) -> None:
         install(
             "print('   INFO - starting', file=sys.stderr)\n"

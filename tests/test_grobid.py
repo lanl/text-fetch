@@ -215,3 +215,9 @@ class TestGROBIDOCR:
         with pytest.raises(OCRFailedError, match="code 8"):
             GROBIDClient().process_pdf(b"%PDF locked", ocr=True)
         assert requests_mock.call_count == 0
+
+    def test_old_error_name_catches_every_ocr_failure(self, fake_ocrmypdf):
+        """Callers that caught GROBIDOCRError still catch per-file failures."""
+        fake_ocrmypdf.exit_codes[b"%PDF locked"] = [8]
+        with pytest.raises(GROBIDOCRError):
+            GROBIDClient().pdf_to_jats(b"%PDF locked", "unused.xsl", ocr=True)

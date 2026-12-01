@@ -779,8 +779,9 @@ class TestPdfBatchOCR:
         assert records["locked"]["notes"][0].startswith(
             "ocr_failed:OCRmyPDF exited with code 8"
         )
-        # Not cached as OCR output, so the next run tries OCR again.
-        assert records["locked"]["tei_path"] is None
+        # Cached as a plain extraction, not as OCR output, so the next run
+        # tries OCR again.
+        assert records["locked"]["tei_path"].endswith(".fulltext.tei.xml")
         assert records["scan"]["metadata"]["title"] == "scan ocr"
         assert records["scan"]["notes"] == []
 
@@ -801,6 +802,112 @@ class TestPdfBatchOCR:
             if path.parent.name in {"valid", "incomplete"}
         )
         assert titles == ["locked ocr", "scan ocr"]
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_file_that_never_ocrs_is_sent_to_grobid_once(
+        self, tmp_path, requests_mock, fake_ocrmypdf
+    ) -> None:
+        pdf_dir = self._pdfs(tmp_path, ["locked"])
+        fake_ocrmypdf.exit_codes[b"%PDF-1.4 locked"] = [8, 8, 8]
+        requests_mock.post(self.URL, text=self._tei)
+        for _ in range(3):
+            result = process_pdf_batch(pdf_dir, tmp_path / "out", ocr=True)
+            [record] = result["results"]
+            assert record["notes"][0].startswith("ocr_failed:")
+            assert record["metadata"]["title"] == "locked plain"
+        assert len(fake_ocrmypdf.inputs) == 3
+        assert requests_mock.call_count == 1
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("owner", ["pmc", "pdf"])
+    def test_rerun_removes_earlier_article_when_another_owns_the_doi(
+        self, tmp_path, requests_mock, fake_ocrmypdf, owner
+    ) -> None:
+        """After a failed OCR, a rerun gives the corpus of a fresh run.
+
+        The fallback extraction of the scan has no DOI; the OCR'd one has a
+        DOI that a PMC article, or another PDF, already owns.
+        """
+
+        def tei(request, context) -> str:
+            body = request.body.decode("latin-1")
+            name = body.split("%PDF-1.4 ")[1].split()[0]
+            ocrd = "OCR:%PDF-1.4" in body
+            doi = (
+                ""
+                if name == "scan" and not ocrd
+                else '<idno type="DOI">10.1234/shared</idno>'
+            )
+            return f"""<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader>
+                <fileDesc><titleStmt><title>{name}</title></titleStmt>
+                <sourceDesc>{doi}</sourceDesc></fileDesc></teiHeader></TEI>"""
+
+        requests_mock.post(self.URL, text=tei)
+        names = ["digital", "scan"] if owner == "pdf" else ["scan"]
+        pdf_dir = self._pdfs(tmp_path, names)
+
+        def workspace(path: Path) -> Workspace:
+            ws = Workspace.init(path)
+            if owner == "pmc":
+                ws.add_file(
+                    "<article/>", "10.1234/shared", "pmc", "s", True, "PMC1.xml"
+                )
+            return ws
+
+        def corpus(path: Path) -> tuple[list[str], dict[str, int]]:
+            files = sorted(
+                p.relative_to(path).as_posix()
+                for p in path.glob("*/*.xml")
+                if p.parent.name in {"valid", "incomplete"}
+            )
+            stats = Workspace.load(path).manifest.statistics
+            counts = {
+                k: stats[k] for k in ("total_valid", "total_incomplete", "unique_dois")
+            }
+            return files, counts
+
+        rerun = tmp_path / "rerun"
+        ws = workspace(rerun)
+        fake_ocrmypdf.exit_codes[b"%PDF-1.4 scan"] = [7]
+        first = process_pdf_batch(pdf_dir, rerun, ws, ocr=True)
+        assert first["results"][-1]["notes"][0].startswith("ocr_failed:")
+        second = process_pdf_batch(pdf_dir, rerun, ws, ocr=True)
+        scan = second["results"][-1]
+        assert "duplicate_doi_skipped" in scan["notes"]
+        assert any(n.startswith("removed_earlier_article:") for n in scan["notes"])
+
+        clean = tmp_path / "clean"
+        process_pdf_batch(pdf_dir, clean, workspace(clean), ocr=True)
+        files, counts = corpus(rerun)
+        assert (files, counts) == corpus(clean)
+        assert len(files) == 1
+        assert counts["total_valid"] + counts["total_incomplete"] == 1
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_legacy_ocr_mode_is_read_as_a_plain_extraction(
+        self, tmp_path, requests_mock, fake_ocrmypdf, sample_tei_xml
+    ) -> None:
+        """Old `--ocr` runs never did OCR, so their TEI is plain full text."""
+        pdf_dir = self._pdfs(tmp_path, ["scan"])
+        out = tmp_path / "out"
+        cache = out / "tei_cache"
+        cache.mkdir(parents=True)
+        sha1 = sha1_of_file(str(pdf_dir / "scan.pdf"))
+        (cache / f"scan.{sha1[:8]}.tei.xml").write_text(
+            sample_tei_xml, encoding="utf-8"
+        )
+        requests_mock.post(self.URL, text=self._tei)
+
+        ocr_run = process_pdf_batch(
+            pdf_dir, out, ocr=True, legacy_tei_mode="fulltext-ocr"
+        )
+        assert ocr_run["results"][0]["metadata"]["title"] == "scan ocr"
+        assert fake_ocrmypdf.inputs == [b"%PDF-1.4 scan"]
+
+        plain = process_pdf_batch(pdf_dir, out, legacy_tei_mode="fulltext-ocr")
+        assert plain["results"][0]["source"] == "cache"
+        assert plain["results"][0]["metadata"]["title"] == "Sample Paper Title"
+        assert requests_mock.call_count == 1
 
     def test_missing_ocrmypdf_stops_before_any_work(
         self, tmp_path, requests_mock, monkeypatch
@@ -934,6 +1041,40 @@ class TestCliPdfBatch:
         assert result.exit_code == 1
         assert "OCRmyPDF exited with code 3" in result.output
         assert "Processing complete" not in result.output
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_summary_counts_ocr_failures(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        requests_mock,
+        fake_ocrmypdf,
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        pdf_dir = tmp_path / "pdfs"
+        pdf_dir.mkdir()
+        for name in ["locked", "scan"]:
+            (pdf_dir / f"{name}.pdf").write_bytes(f"%PDF-1.4 {name}".encode())
+        fake_ocrmypdf.exit_codes[b"%PDF-1.4 locked"] = [8]
+        requests_mock.post(
+            "http://localhost:8070/api/processFulltextDocument",
+            text=TestPdfBatchOCR._tei,
+        )
+        result = CliRunner().invoke(
+            cli,
+            [
+                "pdf",
+                "batch",
+                "--dir",
+                str(pdf_dir),
+                "--out",
+                str(tmp_path / "out"),
+                "--ocr",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "OCR failed: 1 " in result.output
 
     def test_pdf_batch_help(self) -> None:
         """pdf batch shows help."""

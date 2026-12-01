@@ -61,7 +61,9 @@ def pdf(ctx: click.Context) -> None:
 @click.option(
     "--legacy-tei-mode",
     type=click.Choice(["fulltext", "fulltext-ocr", "header", "header-ocr"]),
-    help="Reuse older unmarked TEI caches created with this extraction mode.",
+    help="Reuse older unmarked TEI caches created with this extraction mode. "
+    "Earlier versions never did OCR, so fulltext-ocr and header-ocr are read "
+    "as fulltext and header.",
 )
 @click.option(
     "--resolve-ncbi",
@@ -235,6 +237,15 @@ def pdf_batch(
     if result.get("duplicates_skipped"):
         click.echo(f"  Duplicates skipped: {result['duplicates_skipped']}")
     click.echo(f"  Errors: {result['errors']}")
+    ocr_failed = sum(
+        any(note.startswith("ocr_failed:") for note in r.get("notes", []))
+        for r in result["results"]
+    )
+    if ocr_failed:
+        click.echo(
+            f"  OCR failed: {ocr_failed} (extracted from the original PDF; "
+            "see ocr_failed in the notes)"
+        )
     if ws:
         click.echo(f"\nWorkspace: {ws.path}")
 

@@ -583,24 +583,30 @@ uv run text-fetch pdf batch --dir ./Manuscripts --out ./output --ocr
 text-fetch runs `ocrmypdf --skip-text --rotate-pages --deskew --output-type pdf`.
 It turns sideways pages upright, straightens tilted scans, and writes a plain PDF
 rather than PDF/A, whose conversion can change pages that already had good text.
-If OCRmyPDF isn't installed, or reports a problem that would stop it on every
-file (such as a missing Tesseract), the batch stops with an error. If it fails on
-one file, such as an encrypted PDF, GROBID gets the original file, the file's
-notes (in `--csv` output) include `ocr_failed`, and the next run tries OCR again.
 `--ocr` adds time even for PDFs that already have text, so use it for folders
 that contain scans.
 
-Tesseract reads English by default. For another language, or for old scans whose
-existing OCR layer is poor (`--ocr` keeps it), run OCRmyPDF yourself, write the
-results to a folder outside the originals (`pdf batch` also reads subfolders),
-and process that folder without `--ocr`:
+If OCRmyPDF isn't on PATH, the command stops before it creates anything. If
+OCRmyPDF reports a problem that would stop it on every file, such as a missing
+Tesseract, the batch stops at that file with an error. If it fails on one file,
+such as an encrypted PDF, text-fetch extracts the original PDF instead and caches
+that as a plain extraction, so GROBID gets the file only once. The summary
+counts these files, their notes (in `--csv` output) include `ocr_failed`, and
+each run tries OCR again.
+
+OCRmyPDF skips every page that has any text, so a scanned page that carries a
+little real text, such as a "Downloaded from ..." stamp, isn't OCR'd, and an old
+scan keeps the OCR layer it came with, however poor. Tesseract also reads
+English by default. For these files, run OCRmyPDF yourself, write the results to
+a folder outside the originals (`pdf batch` also reads subfolders), and process
+that folder without `--ocr`:
 
 ```bash
 mkdir -p ./ocr
+# OCR every page again; only for files that are entirely scans
+ocrmypdf --force-ocr --output-type pdf ./scans/old.pdf ./ocr/old.pdf
 # German text: needs tesseract-lang (Homebrew) or tesseract-ocr-deu (apt)
-ocrmypdf -l deu --output-type pdf ./scans/paper.pdf ./ocr/paper.pdf
-# Replace a poor OCR layer
-ocrmypdf --redo-ocr --output-type pdf ./scans/old.pdf ./ocr/old.pdf
+ocrmypdf -l deu --skip-text --output-type pdf ./scans/paper.pdf ./ocr/paper.pdf
 uv run text-fetch pdf batch --dir ./ocr --out ./output
 ```
 
@@ -622,6 +628,8 @@ Older `<stem>.<hash>.tei.xml` files do not record how GROBID extracted them.
 If you know their original settings, add `--legacy-tei-mode fulltext`,
 `fulltext-ocr`, `header`, or `header-ocr` on the matching batch run. It can
 reuse those TEI files offline and saves mode-specific copies for future runs.
+Earlier versions never did OCR, so `fulltext-ocr` and `header-ocr` files are
+reused as the `fulltext` and `header` extractions they are.
 
 ## JATS Validation
 

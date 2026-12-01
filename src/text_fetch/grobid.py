@@ -13,14 +13,14 @@ import requests
 from lxml import etree
 
 from .common import RateLimiter
-from .ocr import OCRUnavailableError, ocr_pdf
+from .ocr import OCRError, ocr_pdf
 
 logger = logging.getLogger(__name__)
 
 
-# Older name for the error raised when OCR is requested and can't run. GROBID
-# itself does no OCR; text-fetch runs OCRmyPDF before sending the PDF.
-GROBIDOCRError = OCRUnavailableError
+# Older name for the errors raised when OCR is requested and can't be done.
+# GROBID itself does no OCR; text-fetch runs OCRmyPDF before sending the PDF.
+GROBIDOCRError = OCRError
 
 
 def get_default_xslt_path() -> Path:
@@ -82,9 +82,10 @@ class GROBIDClient:
 
         Raises:
             OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or
-                can't run (also importable as GROBIDOCRError).
+                can't run.
             OCRFailedError: If `ocr` is set and OCRmyPDF could not process
-                this PDF.
+                this PDF. Both are `OCRError`s, also importable as
+                `GROBIDOCRError`.
         """
         if ocr:
             pdf_content = ocr_pdf(pdf_content)
@@ -171,6 +172,9 @@ class GROBIDClient:
 
         Returns:
             JATS XML string or None on failure.
+
+        Raises:
+            OCRError: If `ocr` is set and OCR can't be done (see `process_pdf`).
         """
         tei = self.process_pdf(pdf_content, ocr=ocr)
         if not tei:

@@ -179,6 +179,37 @@ def _parse_tei_metadata(
 ProgressCallback = Callable[[str, int, int], None]
 
 
+def plain_legacy_mode(mode: str | None) -> str | None:
+    """Read an OCR legacy TEI mode as the extraction it really was.
+
+    Versions before OCRmyPDF support never did OCR: GROBID ignored their `ocr`
+    field. TEI they cached under `fulltext-ocr` or `header-ocr` is a plain
+    `fulltext` or `header` extraction.
+    """
+    if mode is not None and mode.endswith("-ocr"):
+        return mode.removesuffix("-ocr")
+    return mode
+
+
+def _read_cached_tei(
+    result: PDFProcessingResult, path: Path, normalize_unicode: bool
+) -> bool:
+    """Load TEI cached at `path` into `result`; False if it can't be used."""
+    try:
+        cached_tei = path.read_text(encoding="utf-8")
+        metadata = _parse_tei_metadata(cached_tei, normalize_unicode)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, ET.XMLSyntaxError) as e:
+        result.notes.append(f"tei_cache_read_error:{e}")
+        return False
+    result.tei_xml = cached_tei
+    result.metadata = metadata
+    result.source = "cache"
+    result.tei_path = str(path)
+    return True
+
+
 def _save_tei(result: PDFProcessingResult, path: Path, tei: str) -> None:
     try:
         with staged_file(path) as staged:
@@ -212,10 +243,13 @@ def process_pdf(
         prefer_fulltext: If True, use processFulltextDocument first.
         normalize_unicode: If True, convert Unicode to ASCII.
         ocr: If True, run OCRmyPDF on the PDF before GROBID. If OCRmyPDF
-            can't process this file, GROBID gets the original, the result
-            carries an `ocr_failed` note, and the TEI isn't cached, so the next
-            run tries OCR again.
+            can't process this file, the result carries an `ocr_failed` note
+            and uses the plain extraction: the cached one for this mode, or
+            GROBID's extraction of the original, cached under the plain mode.
+            The next run tries OCR again.
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
+            `fulltext-ocr` and `header-ocr` are read as `fulltext` and
+            `header` (see `plain_legacy_mode`).
 
     Returns:
         PDFProcessingResult with the extracted or cached TEI in `tei_xml`.
@@ -223,6 +257,7 @@ def process_pdf(
     Raises:
         OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or can't run.
     """
+    legacy_tei_mode = plain_legacy_mode(legacy_tei_mode)
     sha1 = sha1_of_file(str(pdf_path))
     result = PDFProcessingResult(
         pdf_path=str(pdf_path),
@@ -231,8 +266,9 @@ def process_pdf(
 
     tei_cache_path = None
     candidates = []
+    plain_mode = "fulltext" if prefer_fulltext else "header"
     if tei_cache_dir:
-        mode = "fulltext" if prefer_fulltext else "header"
+        mode = plain_mode
         if ocr:
             mode += "-ocr"
         tei_cache_path = tei_cache_dir / f"{sha1}.{mode}.tei.xml"
@@ -265,16 +301,19 @@ def process_pdf(
             return result
 
     pdf_content = pdf_path.read_bytes()
-    cache_tei = True
     try:
         tei_xml = grobid_client.process_pdf(
             pdf_content, full_text=prefer_fulltext, ocr=ocr
         )
     except OCRFailedError as exc:
-        logger.warning("OCR failed for %s; sending the original PDF: %s", pdf_path, exc)
+        logger.warning("OCR failed for %s; using the original PDF: %s", pdf_path, exc)
         result.notes.append(f"ocr_failed:{exc}")
-        # The TEI didn't come from an OCR'd PDF, so don't cache it as one.
-        cache_tei = False
+        # This extraction isn't OCR output: cache it under the plain mode, and
+        # reuse one cached there, so a file that never OCRs is sent once.
+        if tei_cache_dir:
+            tei_cache_path = tei_cache_dir / f"{sha1}.{plain_mode}.tei.xml"
+            if _read_cached_tei(result, tei_cache_path, normalize_unicode):
+                return result
         tei_xml = grobid_client.process_pdf(
             pdf_content, full_text=prefer_fulltext, ocr=False
         )
@@ -289,7 +328,7 @@ def process_pdf(
         return result
     result.tei_xml = tei_xml
 
-    if tei_cache_path and cache_tei:
+    if tei_cache_path:
         _save_tei(result, tei_cache_path, tei_xml)
     return result
 
@@ -462,6 +501,12 @@ def process_pdf_batch(
                     and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
                 ):
                     logger.debug("Skipping duplicate: %s", doi)
+                    # An earlier run may have saved this PDF's article under a
+                    # different DOI or none; a fresh run wouldn't have it.
+                    for stale in workspace.remove_pdf_article(
+                        jats_filename, result.sha1
+                    ):
+                        result.notes.append(f"removed_earlier_article:{stale.name}")
                     workspace.record_duplicate_skip(doi)
                     duplicates_skipped += 1
                     result.notes.append("duplicate_doi_skipped")
