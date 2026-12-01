@@ -137,8 +137,8 @@ def tarball_create(
         build_provenance,
         create_tarball_from_files,
         embed_provenance,
-        embed_validation_summary,
         find_jats_files,
+        staged_tarball,
         validate_and_collect_stats,
     )
 
@@ -198,16 +198,6 @@ def tarball_create(
         _report_empty_selection("No files to include in tarball.", output_path)
         return
 
-    # Create tarball
-    click.echo(f"Creating tarball: {output_path}")
-    tarball_stats = create_tarball_from_files(
-        files=included_files,
-        output_path=output_path,
-        csv_path=csv_file,
-        compression=compression,
-    )
-
-    # Build and embed provenance
     args = ["text-fetch", "tarball", "create"]
     for directory in xml_dirs:
         args.extend(["--xml-dir", directory])
@@ -220,15 +210,6 @@ def tarball_create(
         args.append("--include-incomplete")
     if not validate:
         args.append("--no-validate")
-    provenance = build_provenance(
-        stats=tarball_stats,
-        command=shlex.join(args),
-        sources_queried=None,
-    )
-    provenance["argv"] = args
-    embed_provenance(output_path, None, provenance)
-
-    # Create and embed validation summary
     validation_summary = {
         "source_directories": [str(d) for d in directories],
         "total_files_scanned": stats["total_files"],
@@ -244,7 +225,20 @@ def tarball_create(
     if validate:
         for status in ("valid_count", "incomplete_count", "invalid_count"):
             validation_summary[status] = stats[status]
-    embed_validation_summary(output_path, validation_summary)
+    click.echo(f"Creating tarball: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with staged_tarball(output_path) as staged:
+        tarball_stats = create_tarball_from_files(
+            files=included_files,
+            output_path=staged,
+            csv_path=csv_file,
+            compression=compression,
+        )
+        provenance = build_provenance(stats=tarball_stats, command=shlex.join(args))
+        provenance["argv"] = args
+        embed_provenance(
+            staged, None, provenance, validation_summary=validation_summary
+        )
 
     # Summary
     click.echo("\nTarball created successfully!")

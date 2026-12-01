@@ -379,7 +379,11 @@ def save_pmc_article(
     content_hash = compute_sha256(xml_content)
 
     # Check for duplicate
-    if existing_entry and existing_entry.sha256 == content_hash:
+    if (
+        existing_entry
+        and existing_entry.sha256 == content_hash
+        and (output_dir / existing_entry.filename).is_file()
+    ):
         logger.debug("Skipping %s: already in manifest with same hash", article_id)
         # Return existing info without re-saving
         result = ValidationResult(

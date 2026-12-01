@@ -24,19 +24,26 @@ __all__ = [
     "validate_and_collect_stats",
 ]
 
+import bz2
+import errno
+import gzip
 import hashlib
 import io
 import json
+import lzma
+import os
 import re
 import tarfile
 import tempfile
 import time
 import unicodedata
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from unidecode import unidecode
 
@@ -246,7 +253,7 @@ def create_jats_tarball(
     output_dir = Path(output_dir)
     tarball_path = Path(tarball_path)
 
-    # Determine compression mode
+    mode: Literal["w:gz", "w:bz2", "w"]
     if compression == "gz":
         mode = "w:gz"
     elif compression == "bz2":
@@ -262,7 +269,7 @@ def create_jats_tarball(
         "incomplete_count": 0,
     }
 
-    with tarfile.open(tarball_path, mode) as tar:
+    with tarfile.open(tarball_path, mode, dereference=True) as tar:
         # Add manifest.json if it exists at root
         manifest_path = output_dir / "manifest.json"
         if manifest_path.exists():
@@ -294,11 +301,196 @@ def create_jats_tarball(
     return stats
 
 
+def verify_tarball_articles(
+    archive_path: Path,
+    output_dir: Path,
+    source_dirs: list[Path],
+    expected_count: int,
+    previous_articles: set[str],
+) -> dict[Path, os.stat_result]:
+    """Verify the finished archive against the raw XML eligible for removal."""
+    pending = {
+        path.relative_to(output_dir).as_posix(): path
+        for source in source_dirs
+        for status in ("valid", "incomplete")
+        for path in iter_saved_articles(source / status)
+        if path.resolve() == path  # Never clean through a file or directory link.
+    }
+    verified = {}
+    count = 0
+    with tarfile.open(archive_path, "r:*") as archive:
+        for member in archive:
+            if member.isfile() and member.name.lower().endswith(".xml"):
+                count += 1
+                previous_articles.discard(member.name)
+            path = pending.pop(member.name, None)
+            if path is None:
+                continue
+            if not member.isfile():
+                raise ValueError(f"Archive member is not a regular file: {member.name}")
+            archived = archive.extractfile(member)
+            assert archived is not None
+            with archived, path.open("rb") as raw:
+                stat = os.fstat(raw.fileno())
+                if stat.st_size != member.size or any(
+                    raw.read(len(block)) != block
+                    for block in iter(partial(archived.read, 1024 * 1024), b"")
+                ):
+                    raise ValueError(f"Archived XML differs from {path}")
+            verified[path] = stat
+        if pending or count != expected_count:
+            raise ValueError(
+                f"Archive verification failed: expected {expected_count} XML files, found {count}; "
+                f"{len(pending)} raw files missing from the archive"
+            )
+        if previous_articles:
+            raise ValueError(
+                f"The existing archive would lose {len(previous_articles)} XML files "
+                f"(including {min(previous_articles)}). Choose a different --tarball-name."
+            )
+        _read_tar_trailer(archive)
+    return verified
+
+
+def _same_file_version(current: os.stat_result, original: os.stat_result) -> bool:
+    return (
+        os.path.samestat(current, original)
+        and current.st_size == original.st_size
+        and current.st_mtime_ns == original.st_mtime_ns
+    )
+
+
+def remove_verified_articles(
+    verified: dict[Path, os.stat_result],
+    output_dir: Path,
+    source_dirs: list[Path],
+) -> int:
+    """Remove only verified XML and prune the empty output directories it used."""
+    directories = {
+        directory
+        for source in source_dirs
+        for directory in (
+            source,
+            source / "valid",
+            source / "incomplete",
+            source / ".text-fetch",
+        )
+    }
+    removed = 0
+    for path, original in verified.items():
+        current = path.lstat()
+        if path.resolve() != path or not _same_file_version(current, original):
+            raise OSError(f"Raw XML changed after archive verification: {path}")
+        path.unlink()
+        removed += 1
+        directories.update(
+            parent for parent in path.parents if parent.is_relative_to(output_dir)
+        )
+    for directory in sorted(directories, key=lambda d: len(d.parts), reverse=True):
+        if output_dir in directory.parents and directory.resolve() == directory:
+            try:
+                directory.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    raise
+    return removed
+
+
+def existing_archive_articles(destination: Path, *, check_members: bool) -> set[str]:
+    """Protect existing fetch inputs and the sole copies left by --tarball-only."""
+    if not destination.exists():
+        return set()
+    try:
+        with tarfile.open(destination, "r:*") as archive:
+            if check_members:
+                return {
+                    m.name
+                    for m in archive
+                    if not m.isdir() and m.name.lower().endswith(".xml")
+                }
+    except tarfile.ReadError as exc:
+        raise ValueError(
+            f"Destination is not a readable tarball: {destination}"
+        ) from exc
+    return set()
+
+
+def _read_tar_trailer(archive: tarfile.TarFile) -> None:
+    # tarfile stops at the tar end marker. Finish decoding to check for a
+    # truncated stream or a bad compression checksum before replacing anything.
+    assert archive.fileobj is not None
+    while archive.fileobj.read(1024 * 1024):
+        pass
+
+
+@contextmanager
+def staged_tarball(destination: Path) -> Iterator[Path]:
+    """Publish a finished archive with one rename on the destination filesystem."""
+    original = destination.stat() if destination.exists() else None
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        yield staged
+        if original is None:
+            if destination.exists():
+                raise FileExistsError(
+                    f"Archive destination appeared while writing: {destination}"
+                )
+        else:
+            current = destination.stat()
+            if not _same_file_version(current, original):
+                raise OSError(
+                    f"Archive destination changed while writing: {destination}"
+                )
+            staged.chmod(current.st_mode & 0o777)
+        staged.replace(destination)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _replace_tarball_metadata(
+    tarball_path: Path, entries: dict[str, bytes | None]
+) -> None:
+    """Replace the named entries, removing any whose new value is None."""
+    with (
+        staged_tarball(tarball_path) as staged,
+        tarfile.open(tarball_path, "r:*") as old,
+    ):
+        # tarfile wraps its input in the decoder it selected. Reuse that format
+        # even when an existing archive has a misleading or absent extension.
+        mode: Literal["w:gz", "w:bz2", "w:xz", "w:"]
+        if isinstance(old.fileobj, gzip.GzipFile):
+            mode = "w:gz"
+        elif isinstance(old.fileobj, bz2.BZ2File):
+            mode = "w:bz2"
+        elif isinstance(old.fileobj, lzma.LZMAFile):
+            mode = "w:xz"
+        elif isinstance(old.fileobj, io.BufferedReader):
+            mode = "w:"
+        else:
+            raise tarfile.CompressionError("Unsupported tarball compression")
+        with tarfile.open(staged, mode) as new:
+            for member in old:
+                if member.name not in entries:
+                    new.addfile(
+                        member, old.extractfile(member) if member.isfile() else None
+                    )
+            _read_tar_trailer(old)
+            for name, data in entries.items():
+                if data is not None:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    info.mtime = int(time.time())
+                    new.addfile(info, io.BytesIO(data))
+
+
 def embed_provenance(
     tarball_path: Path | str,
     search_config: dict[str, Any] | None,
     provenance: dict[str, Any],
     fetch_log: list[str] | None = None,
+    *,
+    validation_summary: dict[str, Any] | None = None,
 ) -> None:
     """Embed provenance data in existing tarball.
 
@@ -312,75 +504,24 @@ def embed_provenance(
         search_config: Search configuration dict (optional).
         provenance: Provenance metadata dict.
         fetch_log: List of log lines (optional).
+        validation_summary: Optional summary to write in the same archive pass.
     """
-    tarball_path = Path(tarball_path)
-
-    # Determine compression from filename
-    name_str = str(tarball_path)
-    is_gz = tarball_path.suffix == ".gz" or name_str.endswith(".tar.gz")
-    is_bz2 = tarball_path.suffix == ".bz2" or name_str.endswith(".tar.bz2")
-    if is_gz:
-        read_mode = "r:gz"
-        write_mode = "w:gz"
-    elif is_bz2:
-        read_mode = "r:bz2"
-        write_mode = "w:bz2"
-    else:
-        read_mode = "r"
-        write_mode = "w"
-
-    # Create a temporary file for the new tarball
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".tar") as tmp:
-        tmp_path = Path(tmp.name)
-
-    try:
-        # Copy existing content and add provenance
-        with (
-            tarfile.open(tarball_path, read_mode) as old_tar,
-            tarfile.open(tmp_path, write_mode) as new_tar,
-        ):
-            # Copy all existing members
-            for member in old_tar.getmembers():
-                # Skip any existing .text-fetch/ content
-                if member.name.startswith(".text-fetch/"):
-                    continue
-                if member.isfile():
-                    f = old_tar.extractfile(member)
-                    if f:
-                        new_tar.addfile(member, f)
-                else:
-                    new_tar.addfile(member)
-
-            # Add provenance.json
-            prov_json = json.dumps(provenance, indent=2).encode("utf-8")
-            prov_info = tarfile.TarInfo(name=".text-fetch/provenance.json")
-            prov_info.size = len(prov_json)
-            prov_info.mtime = int(time.time())
-            new_tar.addfile(prov_info, io.BytesIO(prov_json))
-
-            # Add search_config.json if provided
-            if search_config is not None:
-                cfg_json = json.dumps(search_config, indent=2).encode("utf-8")
-                cfg_info = tarfile.TarInfo(name=".text-fetch/search_config.json")
-                cfg_info.size = len(cfg_json)
-                cfg_info.mtime = int(time.time())
-                new_tar.addfile(cfg_info, io.BytesIO(cfg_json))
-
-            # Add fetch_log.txt if provided
-            if fetch_log:
-                log_content = "\n".join(fetch_log).encode("utf-8")
-                log_info = tarfile.TarInfo(name=".text-fetch/fetch_log.txt")
-                log_info.size = len(log_content)
-                log_info.mtime = int(time.time())
-                new_tar.addfile(log_info, io.BytesIO(log_content))
-
-        # Replace original with new tarball
-        tmp_path.replace(tarball_path)
-    except Exception:
-        # Clean up temp file on error
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    entries = {
+        ".text-fetch/provenance.json": json.dumps(provenance, indent=2).encode(),
+        ".text-fetch/search_config.json": (
+            json.dumps(search_config, indent=2).encode()
+            if search_config is not None
+            else None
+        ),
+        ".text-fetch/fetch_log.txt": "\n".join(fetch_log).encode()
+        if fetch_log
+        else None,
+    }
+    if validation_summary is not None:
+        entries[".text-fetch/validation_summary.json"] = json.dumps(
+            validation_summary, indent=2
+        ).encode()
+    _replace_tarball_metadata(Path(tarball_path), entries)
 
 
 def read_tarball_provenance(
@@ -396,19 +537,10 @@ def read_tarball_provenance(
     """
     tarball_path = Path(tarball_path)
 
-    # Determine compression from filename
-    name_str = str(tarball_path)
-    if tarball_path.suffix == ".gz" or name_str.endswith(".tar.gz"):
-        mode = "r:gz"
-    elif tarball_path.suffix == ".bz2" or name_str.endswith(".tar.bz2"):
-        mode = "r:bz2"
-    else:
-        mode = "r"
-
     search_config: dict[str, Any] | None = None
     provenance: dict[str, Any] | None = None
 
-    with tarfile.open(tarball_path, mode) as tar:
+    with tarfile.open(tarball_path, "r:*") as tar:
         # Try to read search_config.json
         try:
             cfg_member = tar.getmember(".text-fetch/search_config.json")
@@ -604,7 +736,7 @@ def create_tarball_from_files(
             - uncompressed_bytes: Total uncompressed size
     """
     # Determine compression mode
-    mode_map = {
+    mode_map: dict[str, Literal["w:gz", "w:bz2", "w"]] = {
         "gz": "w:gz",
         "bz2": "w:bz2",
         "none": "w",
@@ -644,54 +776,7 @@ def embed_validation_summary(
         tarball_path: Path to the tarball to modify.
         summary: Validation summary dict to embed.
     """
-    tarball_path = Path(tarball_path)
-
-    # Determine compression from filename
-    name_str = str(tarball_path)
-    is_gz = tarball_path.suffix == ".gz" or name_str.endswith(".tar.gz")
-    is_bz2 = tarball_path.suffix == ".bz2" or name_str.endswith(".tar.bz2")
-    if is_gz:
-        read_mode = "r:gz"
-        write_mode = "w:gz"
-    elif is_bz2:
-        read_mode = "r:bz2"
-        write_mode = "w:bz2"
-    else:
-        read_mode = "r"
-        write_mode = "w"
-
-    # Create a temporary file for the new tarball
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".tar") as tmp:
-        tmp_path = Path(tmp.name)
-
-    try:
-        with (
-            tarfile.open(tarball_path, read_mode) as old_tar,
-            tarfile.open(tmp_path, write_mode) as new_tar,
-        ):
-            # Copy all existing members
-            for member in old_tar.getmembers():
-                # Skip existing validation_summary.json
-                if member.name == ".text-fetch/validation_summary.json":
-                    continue
-                if member.isfile():
-                    f = old_tar.extractfile(member)
-                    if f:
-                        new_tar.addfile(member, f)
-                else:
-                    new_tar.addfile(member)
-
-            # Add validation_summary.json
-            summary_json = json.dumps(summary, indent=2).encode("utf-8")
-            summary_info = tarfile.TarInfo(name=".text-fetch/validation_summary.json")
-            summary_info.size = len(summary_json)
-            summary_info.mtime = int(time.time())
-            new_tar.addfile(summary_info, io.BytesIO(summary_json))
-
-        # Replace original with new tarball
-        tmp_path.replace(tarball_path)
-    except Exception:
-        # Clean up temp file on error
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    _replace_tarball_metadata(
+        Path(tarball_path),
+        {".text-fetch/validation_summary.json": json.dumps(summary, indent=2).encode()},
+    )

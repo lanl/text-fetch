@@ -731,6 +731,35 @@ class TestUnifiedFetchCommand:
             assert "pmc/valid/PMC1.xml" in archive.getnames()
         assert article.is_file()
 
+    @pytest.mark.parametrize("flag", ["--tarball", "--tarball-only"])
+    def test_archive_write_failure_fails_fetch_and_keeps_xml(
+        self, runner, tmp_path, expansion_apis, flag
+    ):
+        expansion_apis(0)
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "x", "sources": ["europepmc"]}))
+        output = tmp_path / "out"
+        result = runner.invoke(
+            cli,
+            [
+                "fetch",
+                "--config-file",
+                str(config),
+                "--expand-references",
+                "--out",
+                str(output),
+                "--email",
+                "a@b.org",
+                flag,
+                "--tarball-name",
+                "missing/corpus.tar.gz",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "Failed to create tarball" in result.output
+        assert (output / "europepmc/valid/PMC1.xml").is_file()
+        assert not (output / "missing/corpus.tar.gz").exists()
+
     def test_failed_search_preserves_previous_archive(
         self, runner, tmp_path, mock_config_file, requests_mock
     ):
@@ -1088,6 +1117,20 @@ def _write_plan(path: Path) -> Path:
     return path
 
 
+def _plan_fetch_args(plan: Path, output: Path, *options: str) -> list[str]:
+    return [
+        "fetch",
+        "--from-plan",
+        str(plan),
+        "--yes",
+        "--email",
+        "a@b.org",
+        "--out",
+        str(output),
+        *options,
+    ]
+
+
 class TestFetchDryRunScope:
     """fetch --dry-run is refused when it can't preview the whole fetch (#9)."""
 
@@ -1153,6 +1196,183 @@ class TestUnifiedFetchExpansion:
         monkeypatch.chdir(tmp_path)
         config = {"author": "x", "sources": ["europepmc"]}
         (tmp_path / "search.json").write_text(json.dumps(config))
+
+    def test_from_plan_tarball_only_removes_verified_xml(
+        self, runner, tmp_path, expansion_apis
+    ):
+        import tarfile
+
+        expansion_apis(0)
+        plan = _write_plan(tmp_path / "plan.json")
+        output = tmp_path / "out"
+        kept = output / "europepmc" / "notes.txt"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"field notes")
+        incomplete = kept.parent / "incomplete" / "old.xml"
+        incomplete.parent.mkdir()
+        incomplete.write_bytes(b"<article/>")
+        legacy = output / "valid" / "legacy.xml"
+        legacy.parent.mkdir()
+        legacy.write_bytes(b"<article>legacy</article>")
+        other = output / "pmc" / "valid" / "from-another-run.xml"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"<article>other</article>")
+        archive = kept.parent / "result.tar.gz"
+        result = runner.invoke(
+            cli,
+            _plan_fetch_args(
+                plan,
+                output,
+                "--tarball-only",
+                "--tarball-name",
+                "europepmc/result.tar.gz",
+            ),
+        )
+        assert result.exit_code == 0, result.output
+        with tarfile.open(archive) as tar:
+            assert (
+                tar.extractfile("europepmc/incomplete/old.xml").read() == b"<article/>"
+            )
+            assert b"<article" in tar.extractfile("europepmc/valid/PMC1.xml").read()
+            assert (
+                tar.extractfile("valid/legacy.xml").read()
+                == b"<article>legacy</article>"
+            )
+        assert not legacy.parent.exists()
+        assert other.read_bytes() == b"<article>other</article>"
+        assert not (kept.parent / "valid").exists()
+        assert not incomplete.parent.exists()
+        assert kept.read_bytes() == b"field notes"
+        assert plan.is_file()
+
+    @pytest.mark.parametrize("damage", ["write-error", "missing-member", "wrong-bytes"])
+    def test_failed_final_archive_keeps_all_inputs_and_old_destination(
+        self, runner, tmp_path, expansion_apis, monkeypatch, damage
+    ):
+        import io
+        import tarfile
+
+        from text_fetch.cli import _common
+
+        expansion_apis(1)
+        output = tmp_path / "o"
+        output.mkdir()
+        destination = output / "unified_corpus.tar.gz"
+        with tarfile.open(destination, "w:gz") as old:
+            old.addfile(tarfile.TarInfo("europepmc/valid/PMC1.xml"))
+        previous = destination.read_bytes()
+        embed = _common.embed_provenance
+
+        def damaged_embed(path, config, provenance):
+            if damage == "write-error":
+                raise OSError("disk full")
+            embed(path, config, provenance)
+            with tarfile.open(path, "w:gz") as tar:
+                raw = output / "europepmc/valid/PMC1.xml"
+                tar.add(raw, arcname="europepmc/valid/PMC1.xml")
+                if damage == "wrong-bytes":
+                    changed = raw.read_bytes().replace(b"article", b"ARTICLE")
+                    member = tarfile.TarInfo("europepmc/valid/PMC11.xml")
+                    member.size = len(changed)
+                    tar.addfile(member, io.BytesIO(changed))
+
+        monkeypatch.setattr(_common, "embed_provenance", damaged_embed)
+        result = runner.invoke(
+            cli,
+            [
+                "fetch",
+                "--config-file",
+                "search.json",
+                "--expand-references",
+                "--out",
+                str(output),
+                "--email",
+                "a@b.org",
+                "--tarball-only",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "Failed to create tarball" in result.output
+        assert destination.read_bytes() == previous
+        assert (output / "europepmc/valid/PMC1.xml").is_file()
+        assert (output / "europepmc/valid/PMC11.xml").is_file()
+
+    def test_partial_from_plan_retry_preserves_previous_tarball(
+        self, runner, tmp_path, expansion_apis
+    ):
+        apis = expansion_apis(1)
+        plan = _write_plan(tmp_path / "plan.json")
+        data = json.loads(plan.read_text())
+        data["expanded_pmcids"] = ["PMC11"]
+        plan.write_text(json.dumps(data))
+        output = tmp_path / "out"
+        args = _plan_fetch_args(plan, output, "--tarball-only")
+        first = runner.invoke(cli, args)
+        assert first.exit_code == 0, first.output
+        archive = output / "europepmc_corpus.tar.gz"
+        previous = archive.read_bytes()
+        assert not list(output.rglob("*.xml"))
+
+        apis.fail_lookup.add("PMC1")
+        retry = runner.invoke(cli, [*args, "--resume"])
+        assert retry.exit_code == 1, retry.output
+        assert "would lose 1 XML" in retry.output
+        assert archive.read_bytes() == previous
+        assert (output / "europepmc/valid/PMC11.xml").is_file()
+
+    @pytest.mark.parametrize("target", ["plan.json", "europepmc/valid/PMC1.xml"])
+    def test_custom_tarball_name_cannot_replace_a_fetch_input(
+        self, runner, tmp_path, expansion_apis, target
+    ):
+        expansion_apis(0)
+        plan = _write_plan(tmp_path / "plan.json")
+        result = runner.invoke(
+            cli,
+            _plan_fetch_args(plan, tmp_path, "--tarball", "--tarball-name", target),
+        )
+        assert result.exit_code == 1, result.output
+        assert "Destination is not a readable tarball" in result.output
+        assert json.loads(plan.read_text())["seed_pmcids"] == ["PMC1"]
+        assert b"<article" in (tmp_path / "europepmc/valid/PMC1.xml").read_bytes()
+
+    def test_retry_after_cleanup_error_keeps_the_complete_archive(
+        self, runner, tmp_path, expansion_apis, monkeypatch
+    ):
+        import tarfile
+
+        expansion_apis(0)
+        plan = _write_plan(tmp_path / "plan.json")
+        output = tmp_path / "out"
+        valid = output / "europepmc" / "valid"
+        valid.mkdir(parents=True)
+        (valid / "older.xml").write_bytes(b"<article>previous run</article>")
+        (valid / "second.xml").write_bytes(b"<article>second</article>")
+        args = _plan_fetch_args(plan, output, "--tarball-only")
+        unlink = Path.unlink
+        removed = []
+
+        def fail_second_unlink(path, *args, **kwargs):
+            if path.parent == valid and path.name in {"older.xml", "second.xml"}:
+                if removed:
+                    raise PermissionError("injected cleanup failure")
+                removed.append(path)
+            return unlink(path, *args, **kwargs)
+
+        # Interrupt after deleting a member that the next fetch will not download.
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", fail_second_unlink)
+            first = runner.invoke(cli, args)
+        assert first.exit_code == 1, first.output
+        assert "could not finish XML cleanup" in first.output
+        assert len(removed) == 1 and not removed[0].exists()
+        archive = output / "europepmc_corpus.tar.gz"
+        previous = archive.read_bytes()
+        with tarfile.open(archive) as tar:
+            assert len([m for m in tar if m.name.endswith(".xml")]) == 3
+        retry = runner.invoke(cli, args)
+        assert retry.exit_code == 1, retry.output
+        assert "would lose 1 XML" in retry.output
+        assert archive.read_bytes() == previous
 
     def test_dry_run_then_yes_with_tarball_only(
         self, runner: CliRunner, tmp_path: Path, requests_mock

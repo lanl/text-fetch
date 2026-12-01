@@ -779,6 +779,13 @@ uv run text-fetch fetch --from-tarball ./output/unified_corpus.tar.gz \
   --out ./updated --tarball
 ```
 
+Use `--tarball-only` to save disk space on a fetch or a saved-plan run.
+It archives both valid and incomplete XML and checks each file against its
+archived copy before removing it. Notes, manifests, and checkpoints stay
+on disk. An incomplete fetch keeps its raw XML for `--resume`. If a retry
+would drop articles from an existing archive, use `--tarball-name` to write
+the new selection to a different file.
+
 This is useful for:
 - **Reproducing previous fetches** - Run the same search criteria again
 - **Updating corpora** - Re-fetch with the same config to get new articles
@@ -985,7 +992,7 @@ uv run text-fetch tarball create \
 - `--pattern` - Glob pattern for XML files (default: `*.xml`)
 - `--include-incomplete` - Include well-formed articles classified as incomplete and search any `incomplete/` directories in scope. Validation still excludes malformed XML.
 - `--validate/--no-validate` - Toggle JATS validation (default: validate)
-- `--compression` - Compression type: gz, bz2, none (default: gz)
+- `--compression` - Write gzip, bzip2, or uncompressed tar (`gz`, `bz2`, or `none`). The default is `gz`. An explicit compression setting takes effect even when the output filename has a different tar extension.
 
 **Output structure:**
 ```
