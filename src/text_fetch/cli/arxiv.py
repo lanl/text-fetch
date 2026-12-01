@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -45,7 +46,8 @@ def arxiv(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers since last fetch (requires workspace)",
+    help="Only fetch papers submitted since the last complete arXiv fetch "
+    "(requires workspace)",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
@@ -176,12 +178,15 @@ def arxiv_fetch(
     # Record search in workspace
     if ws:
         cmd = " ".join(sys.argv)
-        ws_search_config = {
+        ws_search_config: dict[str, Any] = {
             "source": "arxiv",
             "query": query,
             "categories": list(categories) if categories else None,
             "max_results": max_results,
         }
+        if search_config:
+            # So `workspace update` can repeat the search without the file
+            ws_search_config["search_config"] = search_config.to_dict()
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
     if "search_error" in stats:

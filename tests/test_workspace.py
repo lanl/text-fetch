@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from text_fetch.query import SearchConfig
 from text_fetch.workspace import (
     DOIIndex,
     SearchRecord,
@@ -532,6 +534,39 @@ class TestWorkspace:
         assert stats["total_searches"] == 1  # History preserved
         assert stats["unique_dois"] == 0
 
+    @pytest.mark.parametrize("keep_history", [False, True])
+    def test_clear_forgets_update_dates_and_unfinished_fetches(
+        self, tmp_path: Path, keep_history: bool
+    ) -> None:
+        """A cleared workspace refills in full with --update or --resume (#23).
+
+        The update dates, checkpoints and expansion plan describe files that
+        are gone, so they go too, even when the search history is kept.
+        """
+        from text_fetch.checkpoint import FetchCheckpoint, get_checkpoint_path
+
+        ws = Workspace.init(tmp_path / "corpus")
+        ws.add_file("<article/>", "10.1234/test", "pmc", "s1", True)
+        ws.record_search({"source": "pmc", "query": "x"}, "cmd", {"fetched": 1})
+        ws.update_source_record("pmc", 1)
+        ws.update_source_record("europepmc", 1)
+        for name in ("pmc", "europepmc-seeds", "europepmc-expanded"):
+            checkpoint = FetchCheckpoint.create({"query": "x"}, name, 2, ws.path)
+            checkpoint.save(get_checkpoint_path(ws.path, name))
+        # Written by versions before each source had its own checkpoint
+        (ws.meta_dir / "checkpoint.json").write_text("{}")
+        (ws.path / ".expansion_plan.json").write_text("{}")
+
+        ws.clear(keep_history=keep_history)
+
+        reloaded = Workspace.load(ws.path)
+        assert reloaded.manifest.source_records == {}
+        assert reloaded.get_last_fetch_date("pmc") is None
+        assert not list(ws.meta_dir.glob("checkpoint*.json"))
+        assert not (ws.path / ".expansion_plan.json").exists()
+        assert len(reloaded.get_searches()) == (1 if keep_history else 0)
+        assert (ws.meta_dir / "workspace.json").exists()
+
     def test_build_tarball(self, tmp_path: Path) -> None:
         """Test building tarball from workspace."""
         ws_path = tmp_path / "corpus"
@@ -852,6 +887,400 @@ class TestWorkspaceCLI:
         ws_reloaded = Workspace.load(ws_path)
         assert ws_reloaded.get_statistics()["total_valid"] == 0
         assert ws_reloaded.get_statistics()["total_searches"] == 1
+
+
+_EPMC_SEARCH = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+_JATS = (
+    "<pmc-articleset><article><front><article-meta><title-group>"
+    "<article-title>T</article-title></title-group></article-meta>"
+    "</front></article></pmc-articleset>"
+)
+
+
+class _EuropePMC:
+    """Mocked Europe PMC search and NCBI download.
+
+    A search finds the papers listed in ``found``.
+    """
+
+    def __init__(self, requests_mock) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        self.found = ["PMC1"]
+        self.fail: set[str] = set()  # PMCIDs whose download fails
+        self.queries: list[str] = []
+        self.downloads: list[str] = []
+
+        def search(request, context):
+            self.queries.append(parse_qs(urlsplit(request.url).query)["query"][0])
+            hits = [
+                {"id": p[3:], "source": "MED", "pmcid": p, "doi": f"10.1/{p}"}
+                for p in self.found
+            ]
+            return {"hitCount": len(hits), "resultList": {"result": hits}}
+
+        def efetch(request, context):
+            pmcid = "PMC" + request.qs["id"][0]
+            if pmcid in self.fail:
+                context.status_code = 403
+                return ""
+            self.downloads.append(pmcid)
+            return _JATS
+
+        requests_mock.get(_EPMC_SEARCH, json=search)
+        requests_mock.get(_EFETCH, text=efetch)
+
+
+class TestWorkspaceUpdateCLI:
+    """`text-fetch workspace update` re-runs each source's last search (#14)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path: Path, monkeypatch, no_rate_limit) -> None:
+        """Keep the user's text-fetch.toml and working directory out of it."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+
+    @staticmethod
+    def _invoke(*args: str):
+        from click.testing import CliRunner
+        from text_fetch.cli import cli
+
+        return CliRunner().invoke(cli, list(args))
+
+    def _update(self, ws_path: Path, *options: str):
+        return self._invoke("workspace", "update", str(ws_path), *options)
+
+    def test_updates_a_workspace_built_by_fetch(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """The unified search is re-run from its record, with the update date."""
+        epmc = _EuropePMC(requests_mock)
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "smith j", "sources": ["europepmc"]}))
+        ws_path = tmp_path / "ws"
+        first = self._invoke(
+            "fetch",
+            "--config-file",
+            str(config),
+            "--workspace",
+            str(ws_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--email",
+            "a@b.org",
+        )
+        assert first.exit_code == 0, first.output
+        since = Workspace.load(ws_path).get_last_fetch_date("europepmc")
+        query = SearchConfig.from_json(config).to_europepmc_query()
+        # The record holds the search, so the file isn't needed
+        config.unlink()
+        epmc.found = ["PMC1", "PMC2"]
+
+        result = self._update(ws_path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert epmc.queries[-1] == f"({query}) AND FT_CDATE:[{since} TO *]"
+        assert epmc.downloads == ["PMC1", "PMC2"]
+        assert "europepmc: 1 new" in result.output
+
+    def test_update_after_clear_repeats_the_whole_search(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """A cleared workspace keeps its searches but not their dates (#23)."""
+        epmc = _EuropePMC(requests_mock)
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "smith j", "sources": ["europepmc"]}))
+        ws_path = tmp_path / "ws"
+        first = self._invoke(
+            "fetch",
+            "--config-file",
+            str(config),
+            "--workspace",
+            str(ws_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--email",
+            "a@b.org",
+        )
+        assert first.exit_code == 0, first.output
+        cleared = self._invoke(
+            "workspace", "clear", str(ws_path), "--force", "--keep-history"
+        )
+        assert cleared.exit_code == 0, cleared.output
+
+        result = self._update(ws_path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        query = SearchConfig.from_json(config).to_europepmc_query()
+        assert epmc.queries == [query, query]
+        assert epmc.downloads == ["PMC1", "PMC1"]
+        assert (ws_path / "valid" / "PMC1.xml").exists()
+
+    def test_older_fetch_record_uses_its_config_file(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """A record written before the search was saved in it names the file."""
+        epmc = _EuropePMC(requests_mock)
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "smith j", "sources": ["europepmc"]}))
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        ws.record_search(
+            {"source": "unified", "config_file": str(config), "sources": ["europepmc"]},
+            "text-fetch fetch",
+            {},
+        )
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        query = SearchConfig.from_json(config).to_europepmc_query()
+        assert epmc.queries == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert epmc.downloads == ["PMC1"]
+
+    def test_europepmc_search_downloads_with_the_email(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """Europe PMC full text comes from NCBI, which needs the email."""
+        epmc = _EuropePMC(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        search = {
+            "source": "europepmc",
+            "query": None,
+            "author": "smith j",
+            "keywords": None,
+            "date_from": "2020-01-01",
+            "date_to": None,
+            "pmcids": None,
+            "max_results": 100,
+            "open_access_only": True,
+        }
+        ws.record_search(search, "text-fetch europepmc fetch", {})
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert epmc.queries == [
+            '(AUTH:"smith j" AND FIRST_PDATE:[2020-01-01 TO *] AND OPEN_ACCESS:Y '
+            "AND HAS_FT:Y) AND FT_CDATE:[2025-06-01 TO *]"
+        ]
+        assert epmc.downloads == ["PMC1"]
+
+    def test_a_fetch_by_id_is_not_the_search_to_update(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """A later fetch of a PMC ID list doesn't replace the search.
+
+        Re-running it without its IDs would search all of Europe PMC.
+        """
+        epmc = _EuropePMC(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
+        ws.record_search(
+            {"source": "europepmc", "query": None, "pmcids": ["PMC5"]}, "cmd", {}
+        )
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert epmc.queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"]
+
+    def test_expansion_search_keeps_the_update_date(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """The expansion of `europepmc fetch --expand` isn't repeated here.
+
+        So the date stays, and a later `europepmc fetch --expand --update`
+        still expands the seeds this update fetched.
+        """
+        epmc = _EuropePMC(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        search = {"source": "europepmc", "query": "x", "expand_citations": True}
+        ws.record_search(search, "text-fetch europepmc fetch", {})
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert epmc.downloads == ["PMC1"]
+        assert "expansion isn't repeated" in result.output
+        workspace = Workspace.load(ws.path)
+        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+
+    def test_fetch_record_without_its_search_is_skipped(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """A record of `fetch --from-tarball` by an older version can't be
+        repeated, so an older search for the source is used instead."""
+        epmc = _EuropePMC(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
+        ws.record_search(
+            {"source": "unified", "config_file": None, "sources": ["europepmc"]},
+            "text-fetch fetch --from-tarball corpus.tar.gz",
+            {},
+        )
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert epmc.queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"]
+
+    def test_pmc_search_from_a_config_file(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """`text-fetch pmc fetch --config-file` records the file, not a query."""
+        from urllib.parse import parse_qs, urlsplit
+
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "smith j"}))
+        esearch = requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+            json={"esearchresult": {"count": "0", "idlist": []}},
+        )
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "pmc", "2025-06-01")
+        ws.record_search(
+            {"source": "pmc", "query": None, "config_file": str(config)}, "cmd", {}
+        )
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        term = parse_qs(urlsplit(esearch.last_request.url).query)["term"]
+        assert term == [SearchConfig.from_json(config).to_pubmed_query()]
+
+    @pytest.mark.parametrize("by", ["config-file", "categories"])
+    def test_arxiv_search_from_a_config_file_or_categories(
+        self, tmp_path: Path, requests_mock, by: str
+    ) -> None:
+        """The arXiv search is re-run as `text-fetch arxiv fetch` ran it."""
+        from urllib.parse import parse_qs, urlsplit
+
+        from text_fetch.arxiv import ArxivClient
+
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        search = requests_mock.get(
+            ArxivClient.BASE_URL, text='<feed xmlns="http://www.w3.org/2005/Atom"/>'
+        )
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"arxiv_categories": ["q-bio.MN"]}))
+        options = (
+            ["--config-file", str(config)]
+            if by == "config-file"
+            else ["--categories", "q-bio.MN"]
+        )
+        ws_path = tmp_path / "ws"
+        grobid = ["--grobid-url", "http://grobid.test"]
+        first = self._invoke(
+            "arxiv",
+            "fetch",
+            *options,
+            "--out",
+            str(tmp_path / "out"),
+            "--workspace",
+            str(ws_path),
+            *grobid,
+        )
+        assert first.exit_code == 0, first.output
+        since = Workspace.load(ws_path).get_last_fetch_date("arxiv")
+        query = SearchConfig.from_json(config).to_arxiv_query()
+        # The record holds the search, so the file isn't needed
+        config.unlink()
+
+        result = self._update(ws_path, *grobid)
+
+        assert result.exit_code == 0, result.output
+        sent = parse_qs(urlsplit(search.last_request.url).query)["search_query"]
+        assert since is not None
+        date = since.replace("-", "")
+        assert sent == [f"({query}) AND submittedDate:[{date}0000 TO 300012312359]"]
+
+    def test_fails_when_no_source_is_updated(
+        self, tmp_path: Path, set_update_date
+    ) -> None:
+        """Skipping every source is not a successful update."""
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 1, result.output
+        assert "europepmc: skipped" in result.output
+        assert "No source was updated" in result.output
+
+    def test_fails_when_a_source_fails(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """A failed search fails the update and keeps the update date."""
+        requests_mock.get(_EPMC_SEARCH, status_code=500)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 1, result.output
+        assert "europepmc: error" in result.output
+        assert Workspace.load(ws.path).get_last_fetch_date("europepmc") == (
+            "2025-06-01"
+        )
+
+
+class TestClearThenRefill:
+    """After `workspace clear`, --resume doesn't skip the removed papers (#23).
+
+    The checkpoint of the unfinished fetch lists papers whose files are gone.
+    """
+
+    def test_resumed_update_after_clear_fetches_everything_again(
+        self, tmp_path: Path, requests_mock, monkeypatch, no_rate_limit
+    ) -> None:
+        from click.testing import CliRunner
+        from text_fetch.cli import cli
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        epmc = _EuropePMC(requests_mock)
+        epmc.found = ["PMC1", "PMC2"]
+        epmc.fail = {"PMC2"}
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "smith j", "sources": ["europepmc"]}))
+        ws_path = tmp_path / "ws"
+        fetch = [
+            "fetch",
+            "--config-file",
+            str(config),
+            "--workspace",
+            str(ws_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--email",
+            "a@b.org",
+            "--update",
+            "--resume",
+        ]
+        runner = CliRunner()
+        runner.invoke(cli, fetch)
+        # PMC2 failed, so its checkpoint lists PMC1 as done
+        assert list((ws_path / ".text-fetch").glob("checkpoint-*.json"))
+        cleared = runner.invoke(cli, ["workspace", "clear", str(ws_path), "--force"])
+        assert cleared.exit_code == 0, cleared.output
+        epmc.fail.clear()
+        epmc.downloads.clear()
+
+        result = runner.invoke(cli, fetch)
+
+        assert result.exit_code == 0, result.output
+        query = SearchConfig.from_json(config).to_europepmc_query()
+        assert epmc.queries == [query, query]
+        assert epmc.downloads == ["PMC1", "PMC2"]
+        valid = sorted(p.name for p in (ws_path / "valid").iterdir())
+        assert valid == ["PMC1.xml", "PMC2.xml"]
 
 
 # =============================================================================

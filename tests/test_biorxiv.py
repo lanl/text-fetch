@@ -716,6 +716,36 @@ class TestFetchBiorxiv:
         assert len(calls) == 1
         assert calls[0][0] == "10.1101/test"
 
+    @patch("text_fetch.biorxiv.BiorxivClient")
+    def test_doi_list_leaves_the_update_date_alone(
+        self,
+        mock_client_class: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A list of DOIs isn't a search, so it sets no update date (#22)."""
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        mock_client = mock_client_class.return_value
+        mock_client.normalize_doi.side_effect = lambda doi: doi
+        mock_client.get_by_dois.return_value = [
+            BiorxivArticle(
+                doi="10.1101/2024.01.15.123456",
+                title="Test",
+                authors=[],
+                abstract="",
+                category="",
+                date=datetime.now(),
+                jatsxml_url="https://example.com/jats.xml",
+            )
+        ]
+        mock_client.download_jats.return_value = "<article>Test</article>"
+
+        stats = fetch_biorxiv(dois=["10.1101/2024.01.15.123456"], workspace=ws)
+
+        assert stats["fetched"] == 1
+        assert Workspace.load(ws.path).get_source_record("biorxiv") is None
+
 
 class TestFetchMedrxiv:
     """Tests for fetch_medrxiv orchestrator."""

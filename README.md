@@ -793,9 +793,9 @@ uv run text-fetch europepmc fetch --author "hlavacek ws" --out ./output --resume
 # "Resumed from: 127 completed, continuing..."
 
 # Scenario 2: Update existing workspace
-# You built a corpus 3 months ago, now want only new papers since then
+# You built a corpus 3 months ago, now want only the papers whose full text
+# Europe PMC received since then
 uv run text-fetch europepmc fetch --author "hlavacek ws" --workspace ./my-corpus --update
-# "Checking for papers since 2025-10-23..."
 
 # Scenario 3: Update all sources in workspace
 uv run text-fetch workspace update ./my-corpus
@@ -813,9 +813,10 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
 - **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. With citation expansion, `text-fetch fetch --resume` also reuses the saved expansion plan instead of expanding again.
-- **Per-source tracking** - Each source tracks its last fetch date independently
+- **Per-source tracking** - Each source keeps the date of its last complete fetch: the search succeeded and every paper it found was saved. A failed or partly failed fetch keeps the earlier date, so the next update tries again.
+- **Selection by availability** - `--update` fetches what became available since that date, not what was published since then: Europe PMC goes by when it received the full text, and arXiv, bioRxiv, medRxiv and ChemRxiv by posting date. No PubMed date says when PMC received the full text, so PMC repeats the whole search and skips the papers already in the workspace. With citation expansion, an update expands only from the new seeds, so it doesn't find new papers that cite seeds fetched earlier; a fetch without `--update` does.
 - **Config validation** - Changing search criteria resets the checkpoint
-- **Workspace integration** - `--update` requires `--workspace` for date tracking
+- **Workspace integration** - `--update` requires `--workspace` for date tracking. `workspace update` repeats each source's most recent search, including searches made with `text-fetch fetch`. `workspace clear` forgets the dates, so the next update repeats each search in full.
 
 ### Workflow 8: Citation Expansion from Seed Papers (v0.3.0)
 

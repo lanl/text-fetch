@@ -356,3 +356,36 @@ class TestArxivClient:
         assert client.limiter is not None
         # arXiv wants 3 second delay, so 1/3 requests per second
         assert client.limiter.min_interval >= 3.0
+
+
+class TestFetchArxivUpdate:
+    """--update asks for the papers posted since the last complete fetch."""
+
+    def test_update_sends_a_date_range_the_api_accepts(
+        self, tmp_path, requests_mock, no_rate_limit, set_update_date
+    ):
+        """The API rejects an open range, ``[20250601 TO *]``, with HTTP 500 (#21)."""
+        from urllib.parse import parse_qs, urlsplit
+
+        from text_fetch.arxiv import fetch_arxiv
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "arxiv", "2025-06-01")
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        search = requests_mock.get(
+            ArxivClient.BASE_URL, text='<feed xmlns="http://www.w3.org/2005/Atom"/>'
+        )
+
+        stats = fetch_arxiv(
+            query="cat:q-bio.MN",
+            workspace=ws,
+            grobid_url="http://grobid.test",
+            update=True,
+        )
+
+        sent = parse_qs(urlsplit(search.last_request.url).query)["search_query"]
+        assert sent == [
+            "(cat:q-bio.MN) AND submittedDate:[202506010000 TO 300012312359]"
+        ]
+        assert stats["errors"] == 0

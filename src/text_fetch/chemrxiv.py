@@ -14,7 +14,7 @@ __all__ = [
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -461,7 +461,10 @@ def fetch_chemrxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(item_id, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers posted since the workspace's last complete
+            ChemRxiv fetch (requires workspace). A list of ``item_ids``
+            isn't a search, so it is fetched in full and doesn't set the
+            date.
 
     Returns:
         Statistics dict.
@@ -483,8 +486,8 @@ def fetch_chemrxiv(
     if update and workspace:
         last_fetch = workspace.get_last_fetch_date("chemrxiv")
         if last_fetch:
-            # Use last fetch date as start date
-            effective_date_from = last_fetch
+            # Start at the later of the requested date and the last fetch
+            effective_date_from = max(date_from or last_fetch, last_fetch)
             if verbose:
                 logger.info("Update mode: fetching papers since %s", last_fetch)
         else:
@@ -510,7 +513,8 @@ def fetch_chemrxiv(
     # Initialize clients
     client = ChemrxivClient()
 
-    # Get articles
+    # Get articles. The next update starts from when this search runs.
+    searched_at = datetime.now(UTC).isoformat()
     if item_ids:
         articles = []
         for item_id in item_ids:
@@ -540,9 +544,9 @@ def fetch_chemrxiv(
         logger.info("Found %d articles", len(articles))
 
     if not articles:
-        # Update workspace source record even if no results
-        if workspace:
-            workspace.update_source_record("chemrxiv", 0)
+        # A search that found nothing is complete
+        if workspace and not item_ids:
+            workspace.update_source_record("chemrxiv", 0, searched_at=searched_at)
         return stats
 
     # Build config for checkpoint
@@ -668,8 +672,10 @@ def fetch_chemrxiv(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0:
-        workspace.update_source_record("chemrxiv", stats["converted"])
+    if workspace and not item_ids and stats["errors"] == 0:
+        workspace.update_source_record(
+            "chemrxiv", stats["converted"], searched_at=searched_at
+        )
 
     if verbose:
         logger.info(

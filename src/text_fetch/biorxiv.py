@@ -14,7 +14,7 @@ __all__ = [
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -632,7 +632,9 @@ def _fetch_preprints(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers posted since the workspace's last complete
+            fetch from this server (requires workspace). A list of ``dois``
+            isn't a search, so it is fetched in full and doesn't set the date.
         search_query: Europe PMC author/keyword clauses for preprint discovery.
 
     Returns:
@@ -685,6 +687,8 @@ def _fetch_preprints(
     client = BiorxivClient(server=server)
     grobid_client = None
 
+    # The next update starts from when this search runs
+    searched_at = datetime.now(UTC).isoformat()
     try:
         if dois:
             articles = client.get_by_dois([client.normalize_doi(d) for d in dois])
@@ -719,9 +723,9 @@ def _fetch_preprints(
         logger.info("Found %d articles", len(articles))
 
     if not articles:
-        # Update workspace source record even if no results
-        if workspace:
-            workspace.update_source_record(server, 0)
+        # A search that found nothing is complete
+        if workspace and not dois:
+            workspace.update_source_record(server, 0, searched_at=searched_at)
         return stats
 
     # Build config for checkpoint
@@ -859,8 +863,8 @@ def _fetch_preprints(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0:
-        workspace.update_source_record(server, fetched)
+    if workspace and not dois and stats["errors"] == 0:
+        workspace.update_source_record(server, fetched, searched_at=searched_at)
 
     if verbose:
         logger.info(
@@ -913,7 +917,9 @@ def fetch_biorxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers posted since the workspace's last complete
+            fetch from this server (requires workspace). A list of ``dois``
+            isn't a search, so it is fetched in full and doesn't set the date.
         search_query: Europe PMC author/keyword clauses for preprint discovery.
 
     Returns:

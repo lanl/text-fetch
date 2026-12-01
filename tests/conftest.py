@@ -175,6 +175,21 @@ _JATS = (
 
 
 @pytest.fixture
+def set_update_date():
+    """Set the date ``--update`` starts from for one source of a workspace.
+
+    ``set_update_date(ws, "europepmc", "2025-06-01")``
+    """
+
+    def set_date(ws, source: str, date: str) -> None:
+        ws.update_source_record(source, 0)
+        ws.manifest.source_records[source].last_fetch = f"{date}T12:00:00+00:00"
+        ws._save_manifest()
+
+    return set_date
+
+
+@pytest.fixture
 def no_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip the API rate limits' waits; the APIs are mocked."""
     from text_fetch.common import RateLimiter
@@ -203,6 +218,9 @@ class ExpansionApis:
         self.downloads: list[str] = []
         self.fail_at: str | None = None  # PMCID whose download is interrupted
         self.fail_lookup: set[str] = set()  # PMCIDs whose metadata lookup fails
+        self.fail_pmid_lookup = False  # PMID-to-PMCID lookups fail
+        self.fail_seed_searches: set[int] = set()  # Seed searches that fail (1 = first)
+        self.seed_searches = 0
         seed = {
             "id": "1",
             "source": "MED",
@@ -214,6 +232,9 @@ class ExpansionApis:
         def search(request, context):
             query = parse_qs(urlsplit(request.url).query)["query"][0]
             if query.startswith("EXT_ID:"):
+                if self.fail_pmid_lookup:
+                    context.status_code = 500
+                    return {}
                 ids = query.split("(", 1)[1].split(")", 1)[0].split(" OR ")
                 hits = [
                     {"id": i, "source": "MED", "pmid": i, "pmcid": self.pmcids.get(i)}
@@ -227,6 +248,10 @@ class ExpansionApis:
                     return {}
                 hits = [{"id": wanted, "source": "PMC", "pmcid": wanted}]
             else:
+                self.seed_searches += 1
+                if self.seed_searches in self.fail_seed_searches:
+                    context.status_code = 500
+                    return {}
                 hits = [seed]
             return {"hitCount": len(hits), "resultList": {"result": hits}}
 

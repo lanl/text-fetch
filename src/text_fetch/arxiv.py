@@ -9,7 +9,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -375,7 +375,8 @@ def fetch_arxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(arxiv_id, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers submitted since the workspace's last
+            complete arXiv fetch (requires workspace).
 
     Returns:
         Statistics dict with search/fetch/conversion results.
@@ -408,15 +409,15 @@ def fetch_arxiv(
     if update and workspace:
         last_fetch = workspace.get_last_fetch_date("arxiv")
         if last_fetch:
-            # arXiv uses submittedDate:[YYYYMMDD TO *] format
-            # Convert YYYY-MM-DD to YYYYMMDD
-            date_filter = last_fetch.replace("-", "")
+            # The API answers an open range, [YYYYMMDD TO *], with HTTP 500.
+            # It takes YYYYMMDDHHMM bounds. A fixed upper bound keeps the
+            # query, and so a resumed fetch's checkpoint, the same each day.
+            start = last_fetch.replace("-", "")
+            date_filter = f"submittedDate:[{start}0000 TO 300012312359]"
             if effective_query:
-                effective_query = (
-                    f"({effective_query}) AND submittedDate:[{date_filter} TO *]"
-                )
+                effective_query = f"({effective_query}) AND {date_filter}"
             else:
-                effective_query = f"submittedDate:[{date_filter} TO *]"
+                effective_query = date_filter
             if verbose:
                 logger.info("Update mode: fetching papers since %s", last_fetch)
         else:
@@ -458,7 +459,8 @@ def fetch_arxiv(
         logger.info("Query: %s", effective_query)
         logger.info("GROBID: %s", grobid_client.url)
 
-    # Search arXiv
+    # Search arXiv. The next update starts from when this search runs.
+    searched_at = datetime.now(UTC).isoformat()
     try:
         articles = arxiv_client.search(effective_query, max_results=max_results)
     except (requests.RequestException, ET.ParseError) as e:
@@ -474,7 +476,7 @@ def fetch_arxiv(
     if not articles:
         # Update workspace source record even if no results
         if workspace:
-            workspace.update_source_record("arxiv", 0)
+            workspace.update_source_record("arxiv", 0, searched_at=searched_at)
         return stats
 
     # Build config for checkpoint
@@ -585,7 +587,9 @@ def fetch_arxiv(
 
     # Update workspace source record only if no errors
     if workspace and stats["errors"] == 0:
-        workspace.update_source_record("arxiv", stats["converted"])
+        workspace.update_source_record(
+            "arxiv", stats["converted"], searched_at=searched_at
+        )
 
     if verbose:
         logger.info(

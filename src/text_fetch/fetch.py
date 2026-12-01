@@ -175,8 +175,10 @@ def unified_fetch(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(source, id, current, total).
         resume: Resume from checkpoints for interrupted fetches.
-        update: Only fetch papers since last fetch (requires workspace). It
-            doesn't change which papers an expansion plan lists.
+        update: Only fetch papers that became available since each source's
+            last complete fetch (requires workspace). An expansion searches
+            only for seeds whose full text arrived since then; a given
+            expansion plan is fetched as it is.
         expand_references: Expand by following references (europepmc only).
             None uses the config's ``expand_references``.
         expand_citations: Expand by following citations (europepmc only).
@@ -306,6 +308,7 @@ def unified_fetch(
             verbose=verbose,
             progress_callback=progress_callback,
             resume=resume,
+            update=update,
         )
         return {
             "dry_run": True,
@@ -335,6 +338,7 @@ def unified_fetch(
                     verbose=verbose,
                     progress_callback=progress_callback,
                     resume=resume,
+                    update=update,
                     expansion_plan=expansion_plan,
                 )
                 pmcid_lookup = expansion_result.get("pmcid_lookup", {})
@@ -562,6 +566,7 @@ def _handle_europepmc_expansion(
     progress_callback: Callable[[str, str, int, int], None] | None,
     resume: bool = False,
     expansion_plan: ExpansionPlan | None = None,
+    update: bool = False,
 ) -> dict[str, Any]:
     """Handle Europe PMC fetch with citation/reference expansion.
 
@@ -571,7 +576,8 @@ def _handle_europepmc_expansion(
     searched for and expanded via citations and references, and the new
     plan is saved in ``plan_dir`` before anything is downloaded. Then the
     plan's seed papers and expanded papers are fetched. Once every paper is
-    done, the saved plan is marked as fetched.
+    done, the saved plan is marked as fetched, and in a workspace, the
+    plan's search sets the date the next ``update`` starts from.
 
     Args:
         config: Search configuration.
@@ -590,6 +596,8 @@ def _handle_europepmc_expansion(
         resume: Reuse a matching saved plan, and resume each download step
             from its checkpoint.
         expansion_plan: Plan to fetch instead of searching and expanding.
+        update: Search only for seeds whose full text Europe PMC received
+            since the workspace's last complete Europe PMC fetch.
 
     Returns:
         Dictionary with expansion statistics.
@@ -602,7 +610,12 @@ def _handle_europepmc_expansion(
     if not dry_run:
         _require_ncbi_email(email)
 
-    query = config.to_europepmc_query()
+    from .europepmc import filter_full_text_since
+
+    update_since = None
+    if update and workspace:
+        update_since = workspace.get_last_fetch_date("europepmc")
+    query = filter_full_text_since(config.to_europepmc_query(), update_since)
     expansion_config = {
         "expand_references": expand_references,
         "expand_citations": expand_citations,
@@ -683,6 +696,9 @@ def _build_expansion_plan(
 
     client = EuropePMCClient()
     max_results = expansion_config["max_results"]
+    # The plan is dated when its search runs, so the update after it is
+    # fetched includes full text that arrived while it was being made
+    created_at = datetime.now(UTC).isoformat()
 
     def search_page(
         cursor: str = "*",
@@ -810,7 +826,7 @@ def _build_expansion_plan(
         )
 
     return ExpansionPlan(
-        created_at=datetime.now(UTC).isoformat(),
+        created_at=created_at,
         text_fetch_version=__version__,
         config_file=str(config.source_path or ""),
         query=query,
@@ -945,7 +961,10 @@ def _fetch_plan_papers(
 
     Each step has its own checkpoint. Both are kept until every paper in
     the plan is done, so ``resume`` skips the papers already saved in
-    either step and retries the rest.
+    either step and retries the rest. Once every paper is done, a workspace
+    records the plan's search as its last complete Europe PMC fetch, unless
+    the plan may be missing papers because a citation list or PMID lookup
+    failed while it was made.
 
     Args:
         plan: Expansion plan to fetch.
@@ -1012,6 +1031,19 @@ def _fetch_plan_papers(
         checkpoint_dir = workspace.path if workspace else output_dir
         clear_checkpoint(checkpoint_dir, _SEEDS_CHECKPOINT)
         clear_checkpoint(checkpoint_dir, _EXPANDED_CHECKPOINT)
+        # The steps fetch lists of PMC IDs, which don't set the update date.
+        # The plan's search does, now that all it found is fetched. A plan
+        # missing papers keeps the old date, so an update expands again.
+        plan_stats = _dict(plan.stats)
+        missing = _count(
+            _dict(plan_stats.get("expansion_stats")).get("lookup_failed")
+        ) + _count(_dict(plan_stats.get("pmcid_lookup")).get("lookup_failed"))
+        if workspace and not missing:
+            workspace.update_source_record(
+                "europepmc",
+                seed_stats.get("fetched", 0) + expanded_stats.get("fetched", 0),
+                searched_at=plan.created_at,
+            )
 
     # Seeds whose PMCID was malformed were left out of the plan; each one
     # is a paper that couldn't be fetched

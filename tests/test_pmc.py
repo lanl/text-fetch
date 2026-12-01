@@ -1300,3 +1300,45 @@ class TestFetchPmcResume:
         assert europepmc["fetched"] == 1
         assert stats["resumed_from"] == 2
         assert self._downloads(client) == ["PMC3"]
+
+
+class TestFetchPmcUpdate:
+    """--update doesn't filter PubMed by date (#21).
+
+    Full text often reaches PMC months after the publication date, which is
+    all PubMed can filter on. The update searches without a date instead,
+    and skips the papers already in the workspace before downloading.
+    """
+
+    VALID_JATS = TestFetchPmc.VALID_JATS
+
+    def test_update_skips_saved_papers_instead_of_filtering_by_date(
+        self, tmp_path: Path, set_update_date
+    ) -> None:
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "pmc", "2025-06-01")
+        # One saved as valid, one as incomplete
+        ws.add_file(self.VALID_JATS, None, "pmc", "search_001", True, "PMC1.xml")
+        ws.add_file(self.VALID_JATS, None, "pmc", "search_001", False, "PMC2.xml")
+
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.search_pubmed.return_value = (["1", "2", "3"], 3)
+            client.get_pmcids.return_value = {n: f"PMC{n}" for n in "123"}
+            client.fetch_pmc_xml.return_value = self.VALID_JATS
+            stats = fetch_pmc(
+                query="smith j[au]",
+                email="a@b.org",
+                workspace=ws,
+                update=True,
+            )
+
+        client.search_pubmed.assert_called_once_with("smith j[au]", 0)
+        assert stats["query"] == "smith j[au]"
+        downloads = [c.args[0] for c in client.fetch_pmc_xml.call_args_list]
+        assert downloads == ["PMC3"]
+        assert (stats["fetched"], stats["skipped"]) == (1, 2)
+        assert stats["errors"] == 0
+        assert (ws.path / "valid" / "PMC3.xml").exists()

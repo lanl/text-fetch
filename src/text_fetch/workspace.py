@@ -48,14 +48,20 @@ def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
 
 @dataclass
 class SourceFetchRecord:
-    """Record of last fetch from a specific source.
+    """Record of the last complete fetch from a specific source.
 
-    Tracks when a source was last fetched, enabling incremental
-    updates that only fetch papers published since the last fetch.
+    ``--update`` starts from the date of ``last_fetch``. Europe PMC then
+    selects the papers whose full text it received since that date (its
+    ``FT_CDATE``), and the preprint servers the papers posted since then.
+    PMC repeats the whole search and skips the papers already in the
+    workspace, because no PubMed date says when PMC received a paper's full
+    text, which is often months after the paper was published.
 
     Attributes:
         source: Source name (e.g., "europepmc", "biorxiv").
-        last_fetch: ISO timestamp of last fetch.
+        last_fetch: ISO timestamp of when the search of the last complete
+            fetch ran. A fetch is complete when its search succeeded and
+            every paper it found was saved or already in the workspace.
         last_config_hash: Hash of config used for change detection.
         papers_fetched: Total papers fetched from this source.
     """
@@ -683,13 +689,33 @@ class Workspace:
             "duplicates_skipped": self.manifest.statistics.get("duplicates_skipped", 0),
         }
 
+    def has_file(self, filename: str) -> bool:
+        """Check if a file of this name is in ``valid/`` or ``incomplete/``.
+
+        Args:
+            filename: File name, such as ``PMC123.xml``.
+
+        Returns:
+            True if either folder has the file.
+        """
+        return (self.valid_dir / filename).is_file() or (
+            self.incomplete_dir / filename
+        ).is_file()
+
     def clear(self, keep_history: bool = False) -> None:
         """Clear workspace contents.
+
+        Removes the files, the DOI index and everything that describes
+        them: the update dates of ``--update``, the checkpoints of
+        unfinished fetches, and the saved expansion plan. A later
+        ``--update`` or ``--resume`` then fetches everything again.
 
         Args:
             keep_history: If True, keep search history but clear files.
         """
         import shutil
+
+        from .fetch import _PLAN_FILENAME
 
         # Clear files
         if self.valid_dir.exists():
@@ -706,6 +732,13 @@ class Workspace:
 
         (self.meta_dir / NAME_DATABASE).unlink(missing_ok=True)
         self.doi_index.clear()
+
+        # Each source's checkpoint, and the one file older versions shared
+        for checkpoint in self.meta_dir.glob("checkpoint*.json"):
+            checkpoint.unlink(missing_ok=True)
+        (self.path / _PLAN_FILENAME).unlink(missing_ok=True)
+        # The update dates describe the files just removed
+        self.manifest.source_records = {}
 
         if not keep_history:
             # Clear search history
@@ -739,23 +772,28 @@ class Workspace:
         source: str,
         papers_fetched: int,
         config_hash: str | None = None,
+        searched_at: str | None = None,
     ) -> None:
         """Update or create a source fetch record.
 
-        Call this after successfully fetching from a source to track
-        the last fetch time for incremental updates.
+        Call this after a complete fetch from a source: its search
+        succeeded and every paper it found was saved or already in the
+        workspace. ``--update`` starts from the date of its search.
 
         Args:
             source: Source name (e.g., "europepmc", "biorxiv").
             papers_fetched: Number of papers fetched in this operation.
             config_hash: Optional config hash for change detection.
+            searched_at: ISO timestamp of when the fetch's search ran.
+                Defaults to now.
         """
         now = datetime.now(UTC).isoformat()
+        last_fetch = searched_at or now
 
         if source in self.manifest.source_records:
             # Update existing record
             record = self.manifest.source_records[source]
-            record.last_fetch = now
+            record.last_fetch = last_fetch
             record.papers_fetched += papers_fetched
             if config_hash:
                 record.last_config_hash = config_hash
@@ -763,7 +801,7 @@ class Workspace:
             # Create new record
             self.manifest.source_records[source] = SourceFetchRecord(
                 source=source,
-                last_fetch=now,
+                last_fetch=last_fetch,
                 last_config_hash=config_hash or "",
                 papers_fetched=papers_fetched,
             )

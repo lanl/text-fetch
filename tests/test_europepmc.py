@@ -2604,3 +2604,144 @@ class TestFetchEuropepmcCheckpointName:
             "checkpoint-europepmc-seeds.json"
         ]
         assert stats["unfinished"] == 0
+
+
+class TestFetchEuropepmcUpdate:
+    """--update selects papers by when their full text arrived (#21, #22)."""
+
+    EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    JATS = (
+        "<pmc-articleset><article><front><article-meta><title-group>"
+        "<article-title>T</article-title></title-group></article-meta>"
+        "</front></article></pmc-articleset>"
+    )
+
+    @staticmethod
+    def _results(*pmcids: str) -> dict:
+        hits = [{"id": p[3:], "source": "MED", "pmcid": p} for p in pmcids]
+        return {"hitCount": len(hits), "resultList": {"result": hits}}
+
+    @pytest.mark.parametrize(
+        ("kwargs", "query"),
+        [
+            (
+                {"query": 'AUTH:"smith j" AND OPEN_ACCESS:Y AND HAS_FT:Y'},
+                'AUTH:"smith j" AND OPEN_ACCESS:Y AND HAS_FT:Y',
+            ),
+            (
+                {"author": "smith j", "date_from": "2020-01-01"},
+                'AUTH:"smith j" AND FIRST_PDATE:[2020-01-01 TO *] '
+                "AND OPEN_ACCESS:Y AND HAS_FT:Y",
+            ),
+        ],
+        ids=["given-query", "built-query"],
+    )
+    def test_update_filters_on_full_text_date(
+        self, tmp_path: Path, requests_mock, set_update_date, kwargs, query
+    ) -> None:
+        """The update date filters FT_CDATE; a requested date range stays."""
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        search = requests_mock.get(SEARCH_URL, json=self._results())
+
+        stats = fetch_europepmc(
+            workspace=ws, update=True, email="user@example.com", **kwargs
+        )
+
+        sent = parse_qs(urlsplit(search.last_request.url).query)["query"]
+        assert sent == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert stats["errors"] == 0
+
+    def test_skipped_papers_keep_the_update_date(
+        self, tmp_path: Path, requests_mock, set_update_date
+    ) -> None:
+        """Papers skipped for want of an email are fetched by the next update."""
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        requests_mock.get(SEARCH_URL, json=self._results("PMC1", "PMC2"))
+
+        stats = fetch_europepmc(query="x", workspace=ws, update=True)
+
+        assert stats["skipped"] == 2
+        assert stats["errors"] == 0
+        workspace = Workspace.load(ws.path)
+        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+
+    def test_pmcid_list_leaves_the_update_date_alone(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """A list of PMC IDs isn't a search, so it sets no update date."""
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        requests_mock.get(SEARCH_URL, json=self._results("PMC1"))
+        requests_mock.get(self.EFETCH, text=self.JATS)
+
+        stats = fetch_europepmc(pmcids=["PMC1"], workspace=ws, email="a@b.org")
+
+        assert stats["fetched"] == 1
+        assert Workspace.load(ws.path).get_source_record("europepmc") is None
+
+    def test_update_date_is_when_the_search_ran(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """Full text that arrives during a long fetch is in the next update."""
+        from datetime import UTC
+
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        searched: list[datetime] = []
+
+        def search(request, context):
+            searched.append(datetime.now(UTC))
+            return self._results("PMC1")
+
+        requests_mock.get(SEARCH_URL, json=search)
+        requests_mock.get(self.EFETCH, text=self.JATS)
+
+        stats = fetch_europepmc(query="x", workspace=ws, email="a@b.org")
+
+        assert stats["fetched"] == 1
+        record = Workspace.load(ws.path).get_source_record("europepmc")
+        assert record is not None
+        assert datetime.fromisoformat(record.last_fetch) <= searched[0]
+
+    def test_interrupted_update_resumes_its_checkpoint(
+        self, tmp_path: Path, requests_mock, set_update_date, monkeypatch
+    ) -> None:
+        """The date stays until the fetch is done, so the query is the same."""
+        from text_fetch.checkpoint import FetchCheckpoint
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        requests_mock.get(SEARCH_URL, json=self._results("PMC1", "PMC2"))
+        downloads: list[str] = []
+        interrupt = ["PMC2"]
+
+        def efetch(request, context):
+            pmcid = "PMC" + request.qs["id"][0]
+            if pmcid in interrupt:
+                raise KeyboardInterrupt
+            downloads.append(pmcid)
+            return self.JATS
+
+        requests_mock.get(self.EFETCH, text=efetch)
+        with pytest.raises(KeyboardInterrupt):
+            fetch_europepmc(query="x", workspace=ws, update=True, email="a@b.org")
+        interrupt.clear()
+
+        stats = fetch_europepmc(
+            query="x", workspace=ws, update=True, email="a@b.org", resume=True
+        )
+
+        assert stats["resumed_from"] == 1
+        assert downloads == ["PMC1", "PMC2"]
+        since = Workspace.load(ws.path).get_last_fetch_date("europepmc")
+        assert since is not None and since > "2025-06-01"
