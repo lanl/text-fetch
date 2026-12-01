@@ -306,8 +306,11 @@ def test_empty_author_search_uses_workspace_update_date(
     assert f"FIRST_PDATE:[{last_fetch} TO *]" in query
 
 
+@pytest.mark.parametrize(
+    "message", [{"status": "ok", "total": "0"}, {"status": "no posts found"}]
+)
 def test_category_listing_goes_directly_to_server(
-    tmp_path: Path, requests_mock: Mocker
+    tmp_path: Path, requests_mock: Mocker, message
 ) -> None:
     config = SearchConfig.from_dict(
         {
@@ -317,9 +320,7 @@ def test_category_listing_goes_directly_to_server(
         }
     )
     url = f"{BiorxivClient.BASE_URL}/details/medrxiv/2024-01-01/2024-01-31/0?category=geriatric_medicine"
-    requests_mock.get(
-        url, json={"collection": [], "messages": [{"status": "ok", "total": "0"}]}
-    )
+    requests_mock.get(url, json={"collection": [], "messages": [message]})
     stats = unified_fetch(config, output_dir=tmp_path)
     assert stats["total_errors"] == 0
     assert [r.url for r in requests_mock.request_history] == [url]

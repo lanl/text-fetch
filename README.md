@@ -461,7 +461,8 @@ uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpu
 - `keyword_groups` - Groups of alternative terms, such as `[["sleep", "circadian rhythm"], ["memory"]]`. A JSON object can also name each group.
 - `sources` - Array of sources: `pmc`, `europepmc`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`
 - `source_options` - Per-source configuration (categories, etc.)
-- `max_results_per_source` - Limit per source (default: 100)
+- `max_results_per_source` - Maximum search results per source. Omit it or use `0` for unlimited. Set `source_options.<source>.max_results` to override the limit for one source. An explicit `--max-results N` or `--max-results all` overrides both settings for the run.
+- PMC applies the limit to matching PubMed IDs before looking up full text. Its summary reports how many IDs were selected out of all matches. arXiv serves the first 10,000 results per query. For a broader search, split the query by date.
 - `open_access_only` - Only fetch open access articles (default: true)
 - `deduplicate_by_doi` - Remove duplicates across sources (default: true)
 
@@ -1091,7 +1092,7 @@ cat > ebola.json << 'EOF'
 EOF
 
 # Step 1: Run dry-run to preview expansion and save the plan
-# Defaults: --max-results all (unlimited seeds), --max-expansion all (unlimited expanded)
+# Seeds use the configured Europe PMC limit (unlimited by default). Expansion defaults to all.
 uv run text-fetch fetch --config-file ebola.json --sources europepmc \
     --expand --dry-run --out ./output
 

@@ -16,7 +16,7 @@ from text_fetch.fetch import (
     deduplicate_by_doi,
     unified_fetch,
 )
-from text_fetch.query import SearchConfig, SourceOptions
+from text_fetch.query import SearchConfig, SearchConfigError, SourceOptions
 
 
 class TestSearchConfigMultiSource:
@@ -59,9 +59,18 @@ class TestSearchConfigMultiSource:
 
         assert config.sources == []
         assert config.source_options == {}
-        assert config.max_results_per_source == 100
+        assert config.max_results_per_source == 0
         assert config.open_access_only is True
         assert config.deduplicate_by_doi is True
+
+    @pytest.mark.parametrize("value", [-1, True, "10", 1.5])
+    @pytest.mark.parametrize("field", ["max_results_per_source", "max_results"])
+    def test_invalid_config_limit(self, value, field) -> None:
+        data = {field: value}
+        if field == "max_results":
+            data = {"source_options": {"arxiv": data}}
+        with pytest.raises(SearchConfigError, match=field):
+            SearchConfig.from_dict(data)
 
     def test_to_europepmc_query(self) -> None:
         """Generates Europe PMC query."""
@@ -123,6 +132,7 @@ class TestSearchConfigMultiSource:
         data = config.to_dict()
         restored = SearchConfig.from_dict(data)
 
+        assert restored.max_results_per_source == 100
         assert restored.name == config.name
         assert restored.sources == config.sources
 
@@ -1020,7 +1030,12 @@ class TestExpansionInvalidPmcid:
     def test_dry_run_plan_is_loadable(self, tmp_path: Path, requests_mock) -> None:
         """The saved plan holds only valid, normalized PMCIDs and loads back."""
         self._mock(requests_mock)
-        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+        config = SearchConfig(
+            author="x",
+            sources=["europepmc"],
+            max_results_per_source=1,
+            source_options={"europepmc": SourceOptions(max_results=0)},
+        )
 
         unified_fetch(
             config=config,
@@ -1105,9 +1120,9 @@ class TestExpansionInvalidPmcid:
         self, tmp_path: Path, requests_mock, capsys
     ) -> None:
         """PMC1 and pmc1 are one seed: one plan entry, one expansion."""
-        from text_fetch.cli.fetch import _display_dry_run_report
-
         import re
+
+        from text_fetch.cli.fetch import _display_dry_run_report
 
         requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search",

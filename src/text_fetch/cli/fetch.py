@@ -37,8 +37,8 @@ from ._common import handle_tarball_creation
 @click.option("--no-dedupe", is_flag=True, help="Disable DOI deduplication")
 @click.option(
     "--max-results",
-    default="all",
-    help="Max results per source (number or 'all' for unlimited, default: all)",
+    help="Override all configured source limits (nonnegative integer or 'all', "
+    "0 means unlimited). Without a configured limit, fetch all matches.",
 )
 @click.option(
     "--resume",
@@ -256,17 +256,18 @@ def unified_fetch_cmd(
 
     # Override max_results if specified
     if max_results is not None:
-        if max_results.lower() == "all":
-            # None means unlimited in the fetch functions
-            search_config.max_results_per_source = 0  # 0 = unlimited
-        else:
-            try:
-                search_config.max_results_per_source = int(max_results)
-            except ValueError:
-                raise click.UsageError(
-                    f"Invalid --max-results value: {max_results}. "
-                    "Use a number or 'all' for unlimited."
-                ) from None
+        try:
+            limit = 0 if max_results.lower() == "all" else int(max_results)
+            if limit < 0:
+                raise ValueError
+        except ValueError:
+            raise click.BadParameter(
+                "use a nonnegative integer or 'all' for unlimited",
+                param_hint="--max-results",
+            ) from None
+        search_config.max_results_per_source = limit
+        for options in search_config.source_options.values():
+            options.max_results = None
 
     # Override deduplication (when using workspace, deduplication is automatic)
     if no_dedupe and not ws:
@@ -303,7 +304,13 @@ def unified_fetch_cmd(
     # Show config summary
     click.echo(f"Config: {config_source}")
     click.echo(f"Sources: {', '.join(effective_sources)}")
-    max_display = search_config.max_results_per_source or "unlimited"
+    limits = {
+        source: search_config.result_limit(source) or "unlimited"
+        for source in effective_sources
+    }
+    max_display = ", ".join(f"{source}={limit}" for source, limit in limits.items())
+    if len(set(limits.values())) == 1:
+        max_display = str(next(iter(limits.values())))
     click.echo(f"Max per source: {max_display}")
     if ws:
         click.echo(f"Workspace: {ws.path} (auto-deduplication)")
@@ -471,6 +478,11 @@ def unified_fetch_cmd(
                 f"  {source}: {source_stats.get('fetched', 0)} fetched, "
                 f"{source_stats.get('valid', 0)} valid"
             )
+            if "pmids_matched" in source_stats:
+                click.echo(
+                    f"    PubMed: {source_stats['pmids_found']:,} of "
+                    f"{source_stats['pmids_matched']:,} matching PMIDs selected"
+                )
     click.echo()
     click.echo(f"Total fetched: {stats['total_fetched']:,}")
     click.echo(f"Total valid: {stats['total_valid']:,}")

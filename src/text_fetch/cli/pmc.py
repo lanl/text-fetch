@@ -187,6 +187,8 @@ def pmc_fetch(
             progress_bar.__exit__(None, None, None)
 
     # Record search in workspace
+    if stats.get("search_error"):
+        raise click.ClickException(stats["search_error"])
     if ws:
         cmd = " ".join(sys.argv)
         ws_search_config = {
@@ -199,7 +201,10 @@ def pmc_fetch(
     # Print summary
     click.echo("\n" + "=" * 50)
     click.echo("Fetch complete!")
-    click.echo(f"  PMIDs found: {stats['pmids_found']:,}")
+    click.echo(
+        f"  PMIDs selected: {stats['pmids_found']:,} of "
+        f"{stats['pmids_matched']:,} matches"
+    )
     click.echo(f"  With PMCIDs: {stats['pmcids_available']:,}")
     click.echo(f"  Downloaded: {stats['fetched']:,}")
     click.echo(f"    Valid: {stats['valid']:,}")

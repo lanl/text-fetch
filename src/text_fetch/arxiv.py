@@ -111,6 +111,9 @@ class ArxivClient:
     # arXiv requests 3-second delay between requests
     RATE_LIMIT = 3.0
     MAX_RETRIES = 3
+    PAGE_SIZE = 1000
+    # The live API rejects offsets at and above 10,000.
+    RESULT_WINDOW = 10_000
 
     def __init__(self) -> None:
         """Initialize arXiv client."""
@@ -127,7 +130,7 @@ class ArxivClient:
 
         Args:
             query: arXiv query string (see build_query for syntax).
-            max_results: Maximum number of results.
+            max_results: Maximum results, or 0 for the full API result window.
             start: Starting index for pagination.
 
         Returns:
@@ -137,10 +140,42 @@ class ArxivClient:
             requests.RequestException: If the search request fails. HTTP 429
                 and 5xx responses are retried before raising.
         """
+        if start < 0 or max_results < 0:
+            raise ValueError("start and max_results must be nonnegative")
+        articles: list[ArxivArticle] = []
+        while start < self.RESULT_WINDOW:
+            size = min(self.PAGE_SIZE, self.RESULT_WINDOW - start)
+            if max_results:
+                size = min(size, max_results - len(articles))
+            page, count, total = self._search_page(query, start, size)
+            articles.extend(
+                page[: max_results - len(articles)] if max_results else page
+            )
+            start += count
+            if (max_results and len(articles) >= max_results) or (
+                total is not None and start >= total
+            ):
+                return articles
+            if count == 0 or (total is None and count < size):
+                if total is not None and start < total:
+                    raise ET.ParseError(
+                        f"arXiv search ended at {start} of {total} results"
+                    )
+                return articles
+
+        logger.warning(
+            "arXiv limits each query to %d results. Narrow the query to retrieve more.",
+            self.RESULT_WINDOW,
+        )
+        return articles
+
+    def _search_page(
+        self, query: str, start: int, size: int
+    ) -> tuple[list[ArxivArticle], int, int | None]:
         params: dict[str, str | int] = {
             "search_query": query,
             "start": start,
-            "max_results": max_results,
+            "max_results": size,
             "sortBy": "submittedDate",
             "sortOrder": "descending",
         }
@@ -164,8 +199,10 @@ class ArxivClient:
         resp.raise_for_status()
         return self._parse_atom_feed(resp.text)
 
-    def _parse_atom_feed(self, xml_content: str) -> list[ArxivArticle]:
-        """Parse arXiv Atom feed into article list."""
+    def _parse_atom_feed(
+        self, xml_content: str
+    ) -> tuple[list[ArxivArticle], int, int | None]:
+        """Return parsed articles, raw entry count, and OpenSearch total."""
         # arXiv uses Atom namespace
         ns = {
             "atom": "http://www.w3.org/2005/Atom",
@@ -177,7 +214,8 @@ class ArxivClient:
         if root.tag != f"{{{ns['atom']}}}feed":
             raise ET.ParseError("Expected an arXiv Atom feed")
 
-        for entry in root.findall("atom:entry", ns):
+        entries = root.findall("atom:entry", ns)
+        for entry in entries:
             entry_id = entry.findtext("atom:id", "", ns)
             if entry_id.startswith(
                 ("http://arxiv.org/api/errors", "https://arxiv.org/api/errors")
@@ -192,7 +230,11 @@ class ArxivClient:
             except Exception as e:
                 logger.warning("Failed to parse entry: %s", e)
 
-        return articles
+        total = root.findtext("{http://a9.com/-/spec/opensearch/1.1/}totalResults")
+        try:
+            return articles, len(entries), int(total) if total is not None else None
+        except ValueError as exc:
+            raise ET.ParseError(f"Invalid arXiv result count: {total}") from exc
 
     def _parse_entry(
         self, entry: ET.Element, ns: dict[str, str]

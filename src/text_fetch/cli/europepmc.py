@@ -296,6 +296,8 @@ def europepmc_fetch(
             progress_bar.__exit__(None, None, None)
 
     # Show seed papers summary with clear breakdown
+    if stats.get("search_error"):
+        raise click.ClickException(stats["search_error"])
     articles_found = stats["articles_found"]
     with_pmcid = stats["full_text_available"]
     without_pmcid = articles_found - with_pmcid

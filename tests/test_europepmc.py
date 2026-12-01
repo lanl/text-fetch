@@ -458,7 +458,10 @@ class TestEuropePMCClient:
         assert article is not None
         assert article.doi == "10.1234/test.2024"
 
-    def test_iter_search(self, requests_mock) -> None:
+    @pytest.mark.parametrize(
+        ("limit", "expected"), [(0, ["1", "2", "3"]), (1, ["1"]), (3, ["1", "2", "3"])]
+    )
+    def test_iter_search(self, requests_mock, limit, expected) -> None:
         """iter_search iterates through pages."""
         # First page
         response1 = {
@@ -505,11 +508,9 @@ class TestEuropePMCClient:
         )
 
         client = EuropePMCClient()
-        articles = list(client.iter_search("test"))
-
-        assert len(articles) == 3
-        assert articles[0].id == "1"
-        assert articles[2].id == "3"
+        articles = list(client.iter_search("test", page_size=2, max_results=limit))
+        assert [article.id for article in articles] == expected
+        assert requests_mock.call_count == (1 if limit == 1 else 2)
 
     def test_iter_search_max_results(self, requests_mock) -> None:
         """iter_search respects max_results."""

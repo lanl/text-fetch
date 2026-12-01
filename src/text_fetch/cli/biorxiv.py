@@ -150,6 +150,9 @@ def biorxiv_fetch(
         if progress_bar is not None:
             progress_bar.__exit__(None, None, None)
 
+    if stats.get("search_error"):
+        raise click.ClickException(stats["search_error"])
+
     # Record search in workspace
     if ws:
         cmd = " ".join(sys.argv)

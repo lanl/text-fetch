@@ -510,8 +510,10 @@ class TestBiorxivClientIteration:
 
         assert len(articles) == 5
 
-    def test_search_with_days(self, requests_mock: Mocker) -> None:
-        """Search using days parameter."""
+    def test_get_recent_uses_pageable_date_interval(
+        self, requests_mock: Mocker
+    ) -> None:
+        """A single recent day uses one inclusive calendar date."""
         response = {
             "collection": [
                 {
@@ -527,14 +529,39 @@ class TestBiorxivClientIteration:
             "messages": [{"status": "ok", "count": "1", "cursor": "0", "total": "1"}],
         }
         requests_mock.get(
-            "https://api.biorxiv.org/details/biorxiv/d30/0",
+            "https://api.biorxiv.org/details/biorxiv/2024-01-15/2024-01-15/0",
             json=response,
         )
 
         client = BiorxivClient()
-        articles = client.search(days=30, max_results=10)
+        with patch("text_fetch.biorxiv.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2024, 1, 15)
+            articles, _ = client.get_recent(days=1)
 
         assert len(articles) == 1
+
+    @pytest.mark.parametrize("server", ["biorxiv", "medrxiv"])
+    @pytest.mark.parametrize(("limit", "expected"), [(0, 4), (1, 1), (3, 3)])
+    def test_recent_search_uses_cursor_and_limit(
+        self, requests_mock, monkeypatch, server, limit, expected
+    ):
+        client = BiorxivClient(server)
+        monkeypatch.setattr(client.limiter, "wait", lambda: None)
+        for cursor in (0, 2):
+            requests_mock.get(
+                f"{client.BASE_URL}/details/{server}/2023-12-28/2024-01-03/{cursor}?category=cell_biology",
+                json={
+                    "messages": [{"cursor": cursor, "count": 2, "total": 4}],
+                    "collection": [
+                        {"doi": f"10.1101/{i}"} for i in range(cursor, cursor + 2)
+                    ],
+                },
+            )
+        with patch("text_fetch.biorxiv.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2024, 1, 3)
+            articles = client.search(days=7, category="cell biology", max_results=limit)
+        assert [a.doi for a in articles] == [f"10.1101/{i}" for i in range(expected)]
+        assert requests_mock.call_count == (1 if limit == 1 else 2)
 
     @patch.object(BiorxivClient, "iter_by_date_range")
     def test_search_default_date_range(self, mock_iter: MagicMock) -> None:

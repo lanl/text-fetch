@@ -320,6 +320,27 @@ class TestIterSearch:
         assert articles[0].item_id == "item_2024-001"
         assert articles[1].item_id == "item_2024-002"
 
+    @pytest.mark.parametrize(("limit", "expected"), [(0, 53), (1, 1), (51, 51)])
+    def test_iter_search_pages_by_raw_hits(
+        self, requests_mock, monkeypatch, limit, expected
+    ):
+        client = ChemrxivClient()
+        monkeypatch.setattr(client.limiter, "wait", lambda: None)
+        hits = [{"item": {"id": f"item_{i}"}} for i in range(53)]
+        hits.insert(1, {"item": {}})  # Counts toward the offset, but cannot be yielded.
+        offsets = []
+
+        def response(request, context):
+            skip = int(request.qs["skip"][0])
+            size = min(40, int(request.qs["limit"][0]))
+            offsets.append(skip)
+            return {"totalCount": len(hits), "itemHits": hits[skip : skip + size]}
+
+        requests_mock.get(f"{client.BASE_URL}/items", json=response)
+        articles = list(client.iter_search(term="optics", max_results=limit))
+        assert [a.item_id for a in articles] == [f"item_{i}" for i in range(expected)]
+        assert offsets == ([0] if limit == 1 else [0, 40])
+
     def test_iter_search_respects_max_results(
         self, requests_mock: pytest.fixture
     ) -> None:

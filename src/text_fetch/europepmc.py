@@ -1338,7 +1338,15 @@ def fetch_europepmc(
         if verbose:
             logger.info("Query: %s", query)
 
-        articles = list(client.iter_search(query, max_results=max_results))
+        try:
+            articles = list(
+                client.iter_search(query, max_results=max_results, raise_on_error=True)
+            )
+        except requests.RequestException as exc:
+            stats["errors"] = 1
+            stats["search_error"] = f"Europe PMC search failed: {exc}"
+            logger.error(stats["search_error"])
+            return stats
         stats["articles_found"] = len(articles)
 
     if verbose:
