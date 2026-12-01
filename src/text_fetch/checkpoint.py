@@ -39,25 +39,8 @@ def _compute_config_hash(config: dict[str, Any]) -> str:
 
 
 @dataclass
-class FetchCheckpoint:
-    """Checkpoint for resuming interrupted fetches.
-
-    Tracks progress of a fetch operation, allowing resumption after
-    interruption. Stores completed/failed paper IDs and the original
-    config for change detection.
-
-    Attributes:
-        checkpoint_id: UUID for this fetch operation.
-        config_hash: SHA256 hash of search config (for change detection).
-        source: Current source being fetched (e.g., "europepmc").
-        total_expected: Total papers expected from this source.
-        completed: List of completed paper IDs (DOIs/PMCIDs).
-        failed: List of failed paper IDs with error messages.
-        started: ISO timestamp when fetch started.
-        last_update: ISO timestamp of last progress update.
-        config: Full search config snapshot for reproducibility.
-        output_path: Output directory path (for validation).
-    """
+class _CheckpointFields:
+    """Constructor and serialized checkpoint fields shared with older callers."""
 
     checkpoint_id: str
     config_hash: str
@@ -77,6 +60,67 @@ class FetchCheckpoint:
     # Save every N completions or M seconds
     SAVE_INTERVAL_COUNT: int = 10
     SAVE_INTERVAL_SECONDS: float = 30.0
+
+
+class FetchCheckpoint(_CheckpointFields):
+    """Checkpoint for resuming interrupted fetches.
+
+    Tracks progress of a fetch operation, allowing resumption after
+    interruption. Stores completed/failed paper IDs and the original
+    config for change detection.
+
+    Attributes:
+        checkpoint_id: UUID for this fetch operation.
+        config_hash: SHA256 hash of search config (for change detection).
+        source: Current source being fetched (e.g., "europepmc").
+        total_expected: Total papers expected from this source.
+        completed: List of completed paper IDs (DOIs/PMCIDs).
+        failed: List of failed paper IDs with error messages.
+        started: ISO timestamp when fetch started.
+        last_update: ISO timestamp of last progress update.
+        config: Full search config snapshot for reproducibility.
+        output_path: Output directory path (for validation).
+    """
+
+    # Fetches own their progress and use insertion-ordered dictionaries. A
+    # Python caller can also supply or edit public lists. Once a list escapes,
+    # keep using that very list, including edits to individual failure records.
+    _completed: list[str] | dict[str, None]
+    _failed: list[dict[str, str]] | dict[str, dict[str, str]]
+
+    @property
+    def completed(self) -> list[str]:
+        if isinstance(self._completed, dict):
+            self._completed = list(self._completed)
+        return self._completed
+
+    @completed.setter
+    def completed(self, ids: list[str]) -> None:
+        self._completed = ids
+
+    @property
+    def failed(self) -> list[dict[str, str]]:
+        if isinstance(self._failed, dict):
+            self._failed = list(self._failed.values())
+        return self._failed
+
+    @failed.setter
+    def failed(self, failures: list[dict[str, str]]) -> None:
+        self._failed = failures
+
+    def _index_progress(self) -> FetchCheckpoint:
+        completed = dict.fromkeys(self.completed)
+        failed = {row["id"]: row for row in self.failed}
+        # Older callers could save duplicates. Preserve those lists verbatim.
+        if len(completed) == len(self._completed):
+            self._completed = completed
+        if len(failed) == len(self._failed):
+            self._failed = failed
+        return self
+
+    @property
+    def completed_count(self) -> int:
+        return len(self._completed)
 
     @classmethod
     def create(
@@ -109,7 +153,7 @@ class FetchCheckpoint:
             last_update=now,
             config=config,
             output_path=str(output_path) if output_path else "",
-        )
+        )._index_progress()
 
     @classmethod
     def load(cls, path: Path) -> FetchCheckpoint:
@@ -147,6 +191,16 @@ class FetchCheckpoint:
                 msg = f"Checkpoint missing required field: {field_name}"
                 raise CheckpointError(msg)
 
+        if not isinstance(data["completed"], list) or not all(
+            isinstance(key, str) for key in data["completed"]
+        ):
+            raise CheckpointError("Checkpoint completed IDs must be a list of strings")
+        if not isinstance(data["failed"], list) or not all(
+            isinstance(row, dict) and isinstance(row.get("id"), str)
+            for row in data["failed"]
+        ):
+            raise CheckpointError("Checkpoint failures must contain string IDs")
+
         return cls(
             checkpoint_id=data["checkpoint_id"],
             config_hash=data["config_hash"],
@@ -158,7 +212,7 @@ class FetchCheckpoint:
             last_update=data["last_update"],
             config=data["config"],
             output_path=data.get("output_path", ""),
-        )
+        )._index_progress()
 
     def save(self, path: Path) -> None:
         """Save checkpoint to disk.
@@ -173,8 +227,10 @@ class FetchCheckpoint:
             "config_hash": self.config_hash,
             "source": self.source,
             "total_expected": self.total_expected,
-            "completed": self.completed,
-            "failed": self.failed,
+            "completed": list(self._completed),
+            "failed": list(self._failed.values())
+            if isinstance(self._failed, dict)
+            else self._failed,
             "started": self.started,
             "last_update": self.last_update,
             "config": self.config,
@@ -190,7 +246,7 @@ class FetchCheckpoint:
 
         logger.debug(
             "Saved checkpoint: %d/%d completed",
-            len(self.completed),
+            len(self._completed),
             self.total_expected,
         )
 
@@ -203,9 +259,15 @@ class FetchCheckpoint:
         Args:
             paper_id: Paper identifier (DOI, PMCID, etc.).
         """
-        self.failed = [entry for entry in self.failed if entry["id"] != paper_id]
-        if paper_id not in self.completed:
-            self.completed.append(paper_id)
+        if isinstance(self._failed, dict):
+            self._failed.pop(paper_id, None)
+        else:
+            self._failed = [row for row in self._failed if row["id"] != paper_id]
+        if paper_id not in self._completed:
+            if isinstance(self._completed, dict):
+                self._completed[paper_id] = None
+            else:
+                self._completed.append(paper_id)
             self.last_update = datetime.now(UTC).isoformat()
             self._save_counter += 1
 
@@ -216,13 +278,19 @@ class FetchCheckpoint:
             paper_id: Paper identifier.
             error: Error message describing the failure.
         """
-        # Check if already in failed list
-        for entry in self.failed:
-            if entry["id"] == paper_id:
-                entry["error"] = error  # Update error message
+        row = {"id": paper_id, "error": error}
+        if isinstance(self._failed, dict):
+            existing = self._failed.get(paper_id)
+            if existing is not None:
+                existing["error"] = error
                 return
-
-        self.failed.append({"id": paper_id, "error": error})
+            self._failed[paper_id] = row
+        else:
+            for entry in self._failed:
+                if entry["id"] == paper_id:
+                    entry["error"] = error
+                    return
+            self._failed.append(row)
         self.last_update = datetime.now(UTC).isoformat()
         self._save_counter += 1
 
@@ -235,7 +303,7 @@ class FetchCheckpoint:
         Returns:
             True if paper was successfully completed.
         """
-        return paper_id in self.completed
+        return paper_id in self._completed
 
     def is_failed(self, paper_id: str) -> bool:
         """Check if a paper has failed.
@@ -246,7 +314,9 @@ class FetchCheckpoint:
         Returns:
             True if paper failed previously.
         """
-        return any(entry["id"] == paper_id for entry in self.failed)
+        if isinstance(self._failed, dict):
+            return paper_id in self._failed
+        return any(row["id"] == paper_id for row in self._failed)
 
     def should_skip(self, paper_id: str) -> bool:
         """Check if a paper should be skipped on resume.
@@ -276,10 +346,7 @@ class FetchCheckpoint:
 
         # Check time interval
         current_time = time.time()
-        if current_time - self._last_save_time >= self.SAVE_INTERVAL_SECONDS:
-            return True
-
-        return False
+        return current_time - self._last_save_time >= self.SAVE_INTERVAL_SECONDS
 
     def save_if_needed(self, path: Path) -> bool:
         """Save checkpoint if interval has been reached.
@@ -329,8 +396,8 @@ class FetchCheckpoint:
             - total: Total expected
             - percent: Completion percentage
         """
-        completed = len(self.completed)
-        failed = len(self.failed)
+        completed = len(self._completed)
+        failed = len(self._failed)
         remaining = max(0, self.total_expected - completed - failed)
         if self.total_expected > 0:
             percent = completed / self.total_expected * 100
@@ -438,8 +505,7 @@ def finish_checkpoint(
     Returns:
         True if the checkpoint was removed, False if it was saved.
     """
-    completed = set(checkpoint.completed)
-    if all(paper_id in completed for paper_id in paper_ids):
+    if all(checkpoint.is_complete(paper_id) for paper_id in paper_ids):
         clear_checkpoint(output_dir, checkpoint.source)
         return True
     checkpoint.save(get_checkpoint_path(output_dir, checkpoint.source))

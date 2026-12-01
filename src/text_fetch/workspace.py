@@ -13,10 +13,16 @@ __all__ = [
 
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any
+
+from filelock import FileLock
 
 from .common import iter_saved_articles, staged_file
 
@@ -156,14 +162,32 @@ class DOIIndex:
     cross-search deduplication.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, workspace: Workspace | None = None) -> None:
         """Initialize DOI index.
 
         Args:
             path: Path to the doi_index.json file.
         """
         self.path = path
-        self._index = self._load()
+        self._index: dict[str, dict[str, Any]]
+        if (
+            workspace is None
+            and path.name == Workspace.DOI_INDEX_FILE
+            and path.parent.name == Workspace.META_DIR
+            and (path.parent / Workspace.MANIFEST_FILE).is_file()
+        ):
+            # Opening the documented workspace index path directly must also
+            # see additions made since the last full snapshot.
+            workspace = Workspace.load(path.parent.parent)
+            self._index = workspace.doi_index._index
+        else:
+            self._index = self._load()
+        self._workspace = workspace
+
+    def _records(self) -> dict[str, dict[str, Any]]:
+        if self._workspace is not None:
+            return self._workspace.doi_index._index
+        return self._index
 
     def _load(self) -> dict[str, dict[str, Any]]:
         """Load index from disk."""
@@ -188,6 +212,15 @@ class DOIIndex:
         _write_json_atomically(self.path, index)
         self._index = index
 
+    @contextmanager
+    def _writing(self) -> Iterator[DOIIndex]:
+        if self._workspace is None:
+            yield self
+        else:
+            with self._workspace._writing():
+                self._workspace._flush_articles()
+                yield self._workspace.doi_index
+
     def _normalize_doi(self, doi: str) -> str:
         """Normalize DOI for case-insensitive comparison.
 
@@ -208,7 +241,7 @@ class DOIIndex:
         Returns:
             True if DOI exists (case-insensitive).
         """
-        return self._normalize_doi(doi) in self._index
+        return self._normalize_doi(doi) in self._records()
 
     def add(
         self,
@@ -225,14 +258,18 @@ class DOIIndex:
             source: Source that provided the DOI (e.g., "pmc", "biorxiv").
             search_id: ID of the search that fetched this DOI.
         """
-        normalized = self._normalize_doi(doi)
-        entry = {
+        entry = self._entry(file_path, source, search_id)
+        with self._writing() as index:
+            index._save(index._index | {self._normalize_doi(doi): entry})
+
+    @staticmethod
+    def _entry(file_path: str, source: str, search_id: str) -> dict[str, str]:
+        return {
             "file": file_path,
             "source": source,
             "search_id": search_id,
             "added": datetime.now(UTC).isoformat(),
         }
-        self._save(self._index | {normalized: entry})
 
     def get(self, doi: str) -> dict[str, Any] | None:
         """Get metadata for a DOI.
@@ -243,7 +280,7 @@ class DOIIndex:
         Returns:
             Metadata dict or None if not found.
         """
-        return self._index.get(self._normalize_doi(doi))
+        return self._records().get(self._normalize_doi(doi))
 
     def remove(self, doi: str) -> bool:
         """Remove DOI from index.
@@ -255,24 +292,37 @@ class DOIIndex:
             True if DOI was removed, False if not found.
         """
         normalized = self._normalize_doi(doi)
-        if normalized in self._index:
-            updated = self._index.copy()
-            del updated[normalized]
-            self._save(updated)
-            return True
+        with self._writing() as index:
+            if normalized in index._index:
+                updated = index._index.copy()
+                del updated[normalized]
+                index._save(updated)
+                return True
         return False
 
     def clear(self) -> None:
         """Clear all DOIs from index."""
-        self._save({})
+        with self._writing() as index:
+            index._save({})
 
     def __len__(self) -> int:
         """Return number of DOIs in index."""
-        return len(self._index)
+        return len(self._records())
 
     def __iter__(self):
         """Iterate over DOIs."""
-        return iter(self._index)
+        return iter(self._records())
+
+
+def _workspace_write(method):
+    """Serialize workspace mutations and refresh snapshots left by other writers."""
+
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._writing():
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 class Workspace:
@@ -302,6 +352,7 @@ class Workspace:
     MANIFEST_FILE = "workspace.json"
     DOI_INDEX_FILE = "doi_index.json"
     SEARCHES_DIR = "searches"
+    BATCH_SIZE = 32
 
     def __init__(self, path: Path | str) -> None:
         """Initialize workspace instance.
@@ -316,35 +367,165 @@ class Workspace:
 
         self._manifest: WorkspaceManifest | None = None
         self._doi_index: DOIIndex | None = None
-        # Validate at startup. Take the working snapshot on first use so an
-        # intervening fetch can finish adding papers before this one starts.
-        DOIIndex(self.meta_dir / self.DOI_INDEX_FILE)
-        self._search_counter: int = 0
+        self._state_lock = RLock()
+        self._write_lock = FileLock(self.meta_dir / "workspace.lock", mode=0o666)
+        self._pending_path = self.meta_dir / "pending-articles.json"
+        self._pending_dois: dict[str, dict[str, Any]] = {}
+        self._pending_count = 0
+        self._batch_depth = 0
+        self._versions: tuple | None = None
+        self._refresh_metadata()
+
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        with self._state_lock, self._write_lock:
+            try:
+                self._refresh_metadata()
+                yield
+                self._versions = self._metadata_versions()
+            except BaseException:
+                self._versions = None
+                self._manifest = None
+                raise
+
+    def _metadata_versions(self) -> tuple:
+        versions: list[tuple[int, int, int] | None] = []
+        for path in (
+            self.meta_dir / self.DOI_INDEX_FILE,
+            self.meta_dir / self.MANIFEST_FILE,
+            self._pending_path,
+        ):
+            try:
+                stat = path.stat()
+                versions.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                versions.append(None)
+        return tuple(versions)
+
+    def _read_pending(self) -> dict[str, Any]:
+        try:
+            with self._pending_path.open(encoding="utf-8") as stream:
+                pending = json.load(stream)
+            if not (
+                isinstance(pending, dict)
+                and isinstance(pending.get("count"), int)
+                and pending["count"] > 0
+                and isinstance(pending.get("dois"), dict)
+                and all(isinstance(record, dict) for record in pending["dois"].values())
+                and isinstance(pending.get("statistics"), dict)
+                and all(isinstance(n, int) for n in pending["statistics"].values())
+                and isinstance(pending.get("updated"), str)
+            ):
+                raise ValueError("invalid pending article metadata")
+            return pending
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, RecursionError) as exc:
+            raise WorkspaceError(
+                f"Cannot load pending article changes {self._pending_path}: {exc}"
+            ) from exc
+
+    def _refresh_metadata(self) -> None:
+        versions = self._metadata_versions()
+        while versions != self._versions:
+            # The pending file changes on every add. Retain the much larger
+            # base index until a writer publishes a new snapshot.
+            index = self._doi_index
+            if index is None:
+                index = DOIIndex(self.meta_dir / self.DOI_INDEX_FILE, workspace=self)
+            elif self._versions is None or versions[0] != self._versions[0]:
+                index._index = index._load()
+            manifest = self._read_manifest()
+            try:
+                pending = self._read_pending() if versions[2] is not None else {}
+            except FileNotFoundError:
+                # A writer finished publishing this batch after the stat.
+                versions = self._metadata_versions()
+                continue
+            current = self._metadata_versions()
+            if current != versions:
+                versions = current
+                continue
+
+            self._pending_dois = pending.get("dois", {})
+            self._pending_count = pending.get("count", 0)
+            if pending:
+                index._index.update(self._pending_dois)
+                manifest.statistics.update(pending["statistics"])
+                manifest.updated = pending["updated"]
+            self._doi_index = index
+            self._manifest = manifest
+            self._versions = versions
+
+    @contextmanager
+    def batch_articles(self) -> Iterator[None]:
+        """Publish full metadata every BATCH_SIZE changes and when the fetch exits."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if not self._batch_depth:
+                self.flush()
+
+    @_workspace_write
+    def flush(self) -> None:
+        """Fold the durable article changes into both JSON snapshots."""
+        self._flush_articles()
+
+    def _flush_articles(self) -> None:
+        if self._pending_count:
+            if self._pending_dois:
+                self.doi_index._save(self.doi_index._index)
+            self._save_manifest()
+            self._pending_path.unlink(missing_ok=True)
+            self._pending_dois = {}
+            self._pending_count = 0
+
+    def _save_article_change(self) -> None:
+        self._pending_count += 1
+        # Keep only this batch's DOI entries and absolute counters. Replay
+        # is safe even after a stop between publishing the two snapshots.
+        _write_json_atomically(
+            self._pending_path,
+            {
+                "count": self._pending_count,
+                "dois": self._pending_dois,
+                "statistics": self.manifest.statistics,
+                "updated": self.manifest.updated,
+            },
+        )
+        if self._batch_depth and self._pending_count < self.BATCH_SIZE:
+            return
+        self._flush_articles()
 
     @property
     def manifest(self) -> WorkspaceManifest:
         """Get workspace manifest, loading if needed."""
-        if self._manifest is None:
-            self._load_manifest()
+        self._refresh_for_read()
         assert self._manifest is not None
         return self._manifest
 
     @property
     def doi_index(self) -> DOIIndex:
         """Get DOI index, loading if needed."""
-        if self._doi_index is None:
-            self._doi_index = DOIIndex(self.meta_dir / self.DOI_INDEX_FILE)
+        self._refresh_for_read()
+        assert self._doi_index is not None
         return self._doi_index
 
-    def _load_manifest(self) -> None:
+    def _refresh_for_read(self) -> None:
+        with self._state_lock:
+            if not self._write_lock.is_locked:
+                self._refresh_metadata()
+
+    def _read_manifest(self) -> WorkspaceManifest:
         """Load manifest from disk."""
         manifest_path = self.meta_dir / self.MANIFEST_FILE
         if manifest_path.exists():
             with open(manifest_path, encoding="utf-8") as f:
                 data = json.load(f)
-                self._manifest = WorkspaceManifest.from_dict(data)
-        else:
-            self._manifest = WorkspaceManifest()
+                return WorkspaceManifest.from_dict(data)
+        return WorkspaceManifest()
 
     def _save_manifest(self) -> None:
         """Save manifest to disk."""
@@ -446,9 +627,7 @@ class Workspace:
         if not meta_dir.exists():
             raise WorkspaceError(f"Not a workspace: {path}")
 
-        ws = cls(path)
-        ws._load_manifest()
-        return ws
+        return cls(path)
 
     @classmethod
     def load_or_init(
@@ -489,6 +668,7 @@ class Workspace:
         """
         return self.doi_index.contains(doi)
 
+    @_workspace_write
     def record_duplicate_skip(self, doi: str) -> None:
         """Record that a duplicate DOI was skipped.
 
@@ -498,12 +678,16 @@ class Workspace:
         Args:
             doi: The DOI that was skipped.
         """
+        self._record_duplicate_skip(doi)
+
+    def _record_duplicate_skip(self, doi: str) -> None:
         self.manifest.statistics["duplicates_skipped"] = (
             self.manifest.statistics.get("duplicates_skipped", 0) + 1
         )
-        self._save_manifest()
+        self._save_article_change()
         logger.debug("Recorded duplicate skip for DOI: %s", doi)
 
+    @_workspace_write
     def add_file(
         self,
         jats_content: str,
@@ -529,10 +713,7 @@ class Workspace:
         # Check for duplicate DOI
         if doi and self.has_doi(doi):
             logger.debug("Skipping duplicate DOI: %s", doi)
-            self.manifest.statistics["duplicates_skipped"] = (
-                self.manifest.statistics.get("duplicates_skipped", 0) + 1
-            )
-            self._save_manifest()
+            self._record_duplicate_skip(doi)
             return None
 
         # Determine target directory
@@ -557,7 +738,9 @@ class Workspace:
         # Update DOI index
         if doi:
             rel_path = target_path.relative_to(self.path)
-            self.doi_index.add(doi, str(rel_path), source, search_id)
+            key = self.doi_index._normalize_doi(doi)
+            entry = self.doi_index._entry(str(rel_path), source, search_id)
+            self._pending_dois[key] = self.doi_index._index[key] = entry
 
         # Update statistics
         if is_valid:
@@ -573,11 +756,12 @@ class Workspace:
             self.manifest.statistics["unique_dois"] = len(self.doi_index)
 
         self.manifest.updated = datetime.now(UTC).isoformat()
-        self._save_manifest()
+        self._save_article_change()
 
         logger.debug("Added file to workspace: %s", target_path)
         return target_path
 
+    @_workspace_write
     def record_search(
         self,
         config: dict[str, Any],
@@ -594,6 +778,7 @@ class Workspace:
         Returns:
             Search ID for this search.
         """
+        self._flush_articles()
         search_id = self._get_next_search_id()
 
         record = SearchRecord(
@@ -689,6 +874,7 @@ class Workspace:
             self.incomplete_dir / filename
         ).is_file()
 
+    @_workspace_write
     def clear(self, keep_history: bool = False) -> None:
         """Clear workspace contents.
 
@@ -704,6 +890,7 @@ class Workspace:
 
         from .fetch import _PLAN_FILENAME
 
+        self._flush_articles()
         # Clear files
         if self.valid_dir.exists():
             shutil.rmtree(self.valid_dir)
@@ -718,7 +905,7 @@ class Workspace:
         from .preprint_files import NAME_DATABASE
 
         (self.meta_dir / NAME_DATABASE).unlink(missing_ok=True)
-        self.doi_index.clear()
+        self.doi_index._save({})
 
         # Each source's checkpoint, and the one file older versions shared
         for checkpoint in self.meta_dir.glob("checkpoint*.json"):
@@ -754,6 +941,7 @@ class Workspace:
 
         logger.info("Cleared workspace: %s (keep_history=%s)", self.path, keep_history)
 
+    @_workspace_write
     def update_source_record(
         self,
         source: str,
@@ -774,6 +962,7 @@ class Workspace:
             searched_at: ISO timestamp of when the fetch's search ran.
                 Defaults to now.
         """
+        self._flush_articles()
         now = datetime.now(UTC).isoformat()
         last_fetch = searched_at or now
 

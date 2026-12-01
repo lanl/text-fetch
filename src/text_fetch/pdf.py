@@ -16,6 +16,7 @@ __all__ = [
 import logging
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -153,16 +154,15 @@ def _parse_tei_metadata(
     # Journal
     metadata["journal"] = first_match(
         [
-            "//tei:teiHeader//tei:biblStruct/tei:monogr/"
-            "tei:title[@level='j']/text()",
+            "//tei:teiHeader//tei:biblStruct/tei:monogr/tei:title[@level='j']/text()",
         ]
     )
 
     # Year
     yraw = first_match(
         [
-            "//tei:teiHeader//tei:biblStruct/tei:monogr/" "tei:imprint/tei:date/@when",
-            "//tei:teiHeader//tei:biblStruct/tei:monogr/" "tei:imprint/tei:date/text()",
+            "//tei:teiHeader//tei:biblStruct/tei:monogr/tei:imprint/tei:date/@when",
+            "//tei:teiHeader//tei:biblStruct/tei:monogr/tei:imprint/tei:date/text()",
         ]
     )
     if yraw:
@@ -347,100 +347,101 @@ def process_pdf_batch(
 
     validator = JATSValidator()
 
-    for i, pdf_path in enumerate(pdfs, 1):
-        if progress_callback:
-            progress_callback(pdf_path.name, i, total)
+    with workspace.batch_articles() if workspace else nullcontext():
+        for i, pdf_path in enumerate(pdfs, 1):
+            if progress_callback:
+                progress_callback(pdf_path.name, i, total)
 
-        try:
-            # Process PDF to get TEI
-            result = process_pdf(
-                pdf_path,
-                grobid,
-                xslt,
-                tei_cache_dir=tei_cache_dir,
-                jats_output_dir=None,  # We handle JATS saving manually
-                prefer_fulltext=prefer_fulltext,
-                normalize_unicode=normalize_unicode,
-                ocr=ocr,
-            )
+            try:
+                # Process PDF to get TEI
+                result = process_pdf(
+                    pdf_path,
+                    grobid,
+                    xslt,
+                    tei_cache_dir=tei_cache_dir,
+                    jats_output_dir=None,  # We handle JATS saving manually
+                    prefer_fulltext=prefer_fulltext,
+                    normalize_unicode=normalize_unicode,
+                    ocr=ocr,
+                )
 
-            # NCBI ID resolution (DOI -> PMID/PMCID)
-            if ncbi and result.metadata.get("DOI"):
-                try:
-                    result_doi = result.metadata["DOI"]
-                    mapping = ncbi.convert_doi_to_ids([result_doi])
-                    ids = mapping.get(result_doi, {})
-                    pmid = ids.get("pmid")
-                    pmcid = ids.get("pmcid")
-                    if pmid:
-                        result.metadata["PMID"] = pmid
-                    if pmcid:
-                        result.metadata["PMCID"] = pmcid
-                except Exception as e:
-                    result.notes.append(f"ncbi_error:{e}")
+                # NCBI ID resolution (DOI -> PMID/PMCID)
+                if ncbi and result.metadata.get("DOI"):
+                    try:
+                        result_doi = result.metadata["DOI"]
+                        mapping = ncbi.convert_doi_to_ids([result_doi])
+                        ids = mapping.get(result_doi, {})
+                        pmid = ids.get("pmid")
+                        pmcid = ids.get("pmcid")
+                        if pmid:
+                            result.metadata["PMID"] = pmid
+                        if pmcid:
+                            result.metadata["PMCID"] = pmcid
+                    except Exception as e:
+                        result.notes.append(f"ncbi_error:{e}")
 
-            # Check for duplicate DOI in workspace
-            doi = result.metadata.get("DOI")
-            if workspace and doi and workspace.has_doi(doi):
-                logger.debug("Skipping duplicate: %s", doi)
-                workspace.record_duplicate_skip(doi)
-                duplicates_skipped += 1
-                result.notes.append("duplicate_doi_skipped")
-                results.append(result.to_dict())
-                continue
+                # Check for duplicate DOI in workspace
+                doi = result.metadata.get("DOI")
+                if workspace and doi and workspace.has_doi(doi):
+                    logger.debug("Skipping duplicate: %s", doi)
+                    workspace.record_duplicate_skip(doi)
+                    duplicates_skipped += 1
+                    result.notes.append("duplicate_doi_skipped")
+                    results.append(result.to_dict())
+                    continue
 
-            # Convert TEI to JATS
-            if result.tei_xml:
-                jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
+                # Convert TEI to JATS
+                if result.tei_xml:
+                    jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
 
-                if jats_xml:
-                    # Validate
-                    validation = validator.validate(jats_xml)
-                    result.validation = validation.status
-                    is_valid = validation.status == ValidationStatus.VALID
+                    if jats_xml:
+                        # Validate
+                        validation = validator.validate(jats_xml)
+                        result.validation = validation.status
+                        is_valid = validation.status == ValidationStatus.VALID
 
-                    jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
-                    if workspace:
-                        file_path = workspace.add_file(
-                            jats_content=jats_xml,
-                            doi=doi,
-                            source="pdf",
-                            search_id=search_id or "search_001",
-                            is_valid=is_valid,
-                            filename=jats_filename,
-                        )
-                    else:
-                        dest_dir = valid_dir if is_valid else incomplete_dir
-                        file_path = dest_dir / jats_filename
-                        with staged_file(file_path) as staged:
-                            staged.write_text(jats_xml, encoding="utf-8")
-
-                    if file_path is None:
-                        duplicates_skipped += 1
-                    else:
-                        result.jats_path = str(file_path)
-                        if is_valid:
-                            valid_count += 1
+                        jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
+                        if workspace:
+                            file_path = workspace.add_file(
+                                jats_content=jats_xml,
+                                doi=doi,
+                                source="pdf",
+                                search_id=search_id or "search_001",
+                                is_valid=is_valid,
+                                filename=jats_filename,
+                            )
                         else:
-                            incomplete_count += 1
+                            dest_dir = valid_dir if is_valid else incomplete_dir
+                            file_path = dest_dir / jats_filename
+                            with staged_file(file_path) as staged:
+                                staged.write_text(jats_xml, encoding="utf-8")
+
+                        if file_path is None:
+                            duplicates_skipped += 1
+                        else:
+                            result.jats_path = str(file_path)
+                            if is_valid:
+                                valid_count += 1
+                            else:
+                                incomplete_count += 1
+                    else:
+                        result.notes.append("jats_conversion_failed")
+                        error_count += 1
                 else:
-                    result.notes.append("jats_conversion_failed")
                     error_count += 1
-            else:
+
+                results.append(result.to_dict())
+
+            except Exception as e:
+                logger.error("Failed to process %s: %s", pdf_path, e)
                 error_count += 1
-
-            results.append(result.to_dict())
-
-        except Exception as e:
-            logger.error("Failed to process %s: %s", pdf_path, e)
-            error_count += 1
-            results.append(
-                PDFProcessingResult(
-                    pdf_path=str(pdf_path),
-                    sha1="",
-                    notes=[f"processing_error:{e}"],
-                ).to_dict()
-            )
+                results.append(
+                    PDFProcessingResult(
+                        pdf_path=str(pdf_path),
+                        sha1="",
+                        notes=[f"processing_error:{e}"],
+                    ).to_dict()
+                )
 
     # Clean up
     if ncbi:

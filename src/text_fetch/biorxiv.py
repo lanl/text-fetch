@@ -13,6 +13,7 @@ __all__ = [
 
 import logging
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -754,11 +755,11 @@ def _fetch_preprints(
                 logger.warning("Config changed since checkpoint. Starting fresh.")
                 checkpoint = None
             else:
-                stats["resumed_from"] = len(checkpoint.completed)
+                stats["resumed_from"] = checkpoint.completed_count
                 if verbose:
                     logger.info(
                         "Resuming from checkpoint: %d completed",
-                        len(checkpoint.completed),
+                        checkpoint.completed_count,
                     )
 
     if checkpoint is None:
@@ -780,80 +781,84 @@ def _fetch_preprints(
     validator = JATSValidator()
     total = len(articles)
 
-    for i, article in enumerate(articles):
-        if progress_callback:
-            progress_callback(article.doi, i, total)
+    with workspace.batch_articles() if workspace else nullcontext():
+        for i, article in enumerate(articles):
+            if progress_callback:
+                progress_callback(article.doi, i, total)
 
-        # Skip papers completed earlier; failed ones are retried
-        if checkpoint.should_skip(article.doi):
-            stats["skipped"] += 1
-            continue
-
-        # Check for duplicate DOI in workspace
-        if workspace and workspace.has_doi(article.doi):
-            logger.debug("Skipping duplicate DOI: %s", article.doi)
-            workspace.record_duplicate_skip(article.doi)
-            stats["duplicates_skipped"] += 1
-            # Mark as complete in checkpoint to avoid retry
-            checkpoint.mark_complete(article.doi)
-            continue
-
-        try:
-            jats = None
-
-            # Try direct JATS download first
-            if article.jatsxml_url:
-                jats = client.download_jats(article)
-                if jats:
-                    stats["jats_direct"] += 1
-
-            # Fall back to PDF→GROBID
-            if jats is None and xslt_path:
-                if grobid_client is None:
-                    grobid_client = GROBIDClient(url=grobid_url)
-                    if not grobid_client.is_available():
-                        logger.warning("GROBID not available, skipping PDF fallback")
-                        grobid_client = None
-
-                if grobid_client:
-                    pdf_bytes = client.download_pdf(article)
-                    if pdf_bytes:
-                        jats = grobid_client.pdf_to_jats(pdf_bytes, xslt_path)
-                        if jats:
-                            stats["pdf_converted"] += 1
-
-            if jats is None:
-                stats["errors"] += 1
-                checkpoint.mark_failed(article.doi, "Failed to fetch JATS or PDF")
-                checkpoint.save_if_needed(checkpoint_path)
+            # Skip papers completed earlier; failed ones are retried
+            if checkpoint.should_skip(article.doi):
+                stats["skipped"] += 1
                 continue
 
-            result = save_preprint_article(
-                jats,
-                source=server,
-                identifier=article.doi,
-                doi=article.doi,
-                output_dir=output_path,
-                validator=validator,
-                workspace=workspace,
-                search_id=search_id,
-            )
-            if result.status == ValidationStatus.VALID:
-                stats["valid"] += 1
-            else:
-                stats["incomplete"] += 1
+            # Check for duplicate DOI in workspace
+            if workspace and workspace.has_doi(article.doi):
+                logger.debug("Skipping duplicate DOI: %s", article.doi)
+                workspace.record_duplicate_skip(article.doi)
+                stats["duplicates_skipped"] += 1
+                # Mark as complete in checkpoint to avoid retry
+                checkpoint.mark_complete(article.doi)
+                continue
 
-            # Mark complete and save checkpoint periodically
-            checkpoint.mark_complete(article.doi)
-            checkpoint.save_if_needed(checkpoint_path)
+            try:
+                jats = None
 
-        except Exception as e:
-            logger.error("Error processing %s: %s", article.doi, e)
-            stats["errors"] += 1
-            checkpoint.mark_failed(article.doi, str(e))
-            checkpoint.save_if_needed(checkpoint_path)
+                # Try direct JATS download first
+                if article.jatsxml_url:
+                    jats = client.download_jats(article)
+                    if jats:
+                        stats["jats_direct"] += 1
 
-    fetched = stats["jats_direct"] + stats["pdf_converted"]
+                # Fall back to PDF→GROBID
+                if jats is None and xslt_path:
+                    if grobid_client is None:
+                        grobid_client = GROBIDClient(url=grobid_url)
+                        if not grobid_client.is_available():
+                            logger.warning(
+                                "GROBID not available, skipping PDF fallback"
+                            )
+                            grobid_client = None
+
+                    if grobid_client:
+                        pdf_bytes = client.download_pdf(article)
+                        if pdf_bytes:
+                            jats = grobid_client.pdf_to_jats(pdf_bytes, xslt_path)
+                            if jats:
+                                stats["pdf_converted"] += 1
+
+                if jats is None:
+                    stats["errors"] += 1
+                    checkpoint.mark_failed(article.doi, "Failed to fetch JATS or PDF")
+                    checkpoint.save_if_needed(checkpoint_path)
+                    continue
+
+                result = save_preprint_article(
+                    jats,
+                    source=server,
+                    identifier=article.doi,
+                    doi=article.doi,
+                    output_dir=output_path,
+                    validator=validator,
+                    workspace=workspace,
+                    search_id=search_id,
+                )
+                if result.duplicate_skipped:
+                    stats["duplicates_skipped"] += 1
+                elif result.status == ValidationStatus.VALID:
+                    stats["valid"] += 1
+                else:
+                    stats["incomplete"] += 1
+
+                # Mark complete and save checkpoint periodically
+                checkpoint.mark_complete(article.doi)
+                checkpoint.save_if_needed(checkpoint_path)
+
+            except Exception as e:
+                logger.error("Error processing %s: %s", article.doi, e)
+                stats["errors"] += 1
+                checkpoint.mark_failed(article.doi, str(e))
+                checkpoint.save_if_needed(checkpoint_path)
+
     stats["fetched"] = stats["valid"] + stats["incomplete"]
 
     # Keep the checkpoint until every paper is complete, so --resume
@@ -864,7 +869,9 @@ def _fetch_preprints(
 
     # Update workspace source record only if no errors
     if workspace and not dois and stats["errors"] == 0:
-        workspace.update_source_record(server, fetched, searched_at=searched_at)
+        workspace.update_source_record(
+            server, stats["fetched"], searched_at=searched_at
+        )
 
     if verbose:
         logger.info(

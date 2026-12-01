@@ -242,11 +242,22 @@ class ExpansionApis:
                     if i in self.pmcids or i == "99"
                 ]
             elif query.upper().startswith("PMCID:"):
-                wanted = query.split(":", 1)[1].upper()
-                if wanted in self.fail_lookup:
-                    context.status_code = 500
-                    return {}
-                hits = [{"id": wanted, "source": "PMC", "pmcid": wanted}]
+                wanted = query.removeprefix("PMCID:(").removesuffix(")").split(" OR ")
+                hits = [
+                    {"id": pmcid, "source": "PMC", "pmcid": pmcid}
+                    for pmcid in wanted
+                    if pmcid not in self.fail_lookup
+                ]
+                if self.fail_lookup.intersection(wanted):
+                    # The first page returns known matches; its continuation fails.
+                    if request.qs["cursormark"] != ["*"]:
+                        context.status_code = 500
+                        return {}
+                    return {
+                        "hitCount": len(wanted),
+                        "nextCursorMark": "more",
+                        "resultList": {"result": hits},
+                    }
             else:
                 self.seed_searches += 1
                 if self.seed_searches in self.fail_seed_searches:

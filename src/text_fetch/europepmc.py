@@ -27,10 +27,11 @@ __all__ = [
 import contextlib
 import logging
 from collections.abc import Callable, Collection, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import requests
 
@@ -53,9 +54,12 @@ class IncompleteListError(RuntimeError):
         items: The items read before the failure.
     """
 
-    def __init__(self, message: str, items: list[dict]) -> None:
+    def __init__(
+        self, message: str, items: list[dict], total: int | None = None
+    ) -> None:
         super().__init__(message)
         self.items = items
+        self.total = total
 
 
 @dataclass
@@ -84,6 +88,22 @@ class EuropePMCArticle:
         if self.pmid:
             return f"PMID{self.pmid}"
         return f"EPMC{self.id}"
+
+
+class _PartialSearchPage(requests.RequestException):
+    """A valid cursor page containing one or more unreadable records."""
+
+    def __init__(
+        self,
+        cursor: str,
+        articles: list[EuropePMCArticle],
+        next_cursor: str | None,
+        total: int,
+        received: int,
+    ) -> None:
+        super().__init__(f"Invalid search records for cursor {cursor}")
+        self.page = articles, next_cursor, total
+        self.received = received
 
 
 @dataclass
@@ -282,8 +302,12 @@ class EuropePMCClient:
             if not isinstance(total, int) or total < 0 or not isinstance(records, list):
                 raise ValueError("invalid hitCount or result list")
             articles, next_cursor, _ = self._parse_search_response(data, cursor)
-            if len(articles) != len(records) or len(records) > total:
+            if len(records) > total:
                 raise ValueError("invalid search records")
+            if len(records) != len(articles):
+                raise _PartialSearchPage(
+                    cursor, articles, next_cursor, total, len(records)
+                )
             return articles, next_cursor, total
         except (KeyError, TypeError, ValueError) as exc:
             raise requests.RequestException(
@@ -315,33 +339,47 @@ class EuropePMCClient:
         """
         cursor = "*"
         count = 0
-
+        received = 0
+        incomplete = False
         while True:
-            articles, next_cursor, total = self.search(
-                query=query,
-                page_size=page_size,
-                cursor=cursor,
-                result_type=result_type,
-                raise_on_error=raise_on_error,
-            )
-
+            try:
+                articles, next_cursor, total = self.search(
+                    query=query,
+                    page_size=page_size,
+                    cursor=cursor,
+                    result_type=result_type,
+                    raise_on_error=raise_on_error,
+                )
+                rows = len(articles)
+            except _PartialSearchPage as exc:
+                # Retain usable records across pages and report the shortfall
+                # after consumers have had a chance to match their requested IDs.
+                articles, next_cursor, total = exc.page
+                rows = exc.received
+                incomplete = True
+            received += rows
             for article in articles:
                 yield article
                 count += 1
                 if max_results and count >= max_results:
-                    return
-
-            # Cursor unchanged means no more results
+                    break
+            if max_results and count >= max_results:
+                break
             if raise_on_error:
-                if count >= total:
-                    return
-                if not articles or next_cursor is None:
+                if received >= total:
+                    break
+                if not rows or next_cursor is None:
                     raise requests.RequestException(
-                        f"Europe PMC search ended after {count} of {total} records"
+                        f"Europe PMC search ended after {received} of {total} records"
                     )
             if next_cursor is None or next_cursor == cursor:
                 break
             cursor = next_cursor
+
+        if raise_on_error and incomplete:
+            raise requests.RequestException(
+                "Invalid search records in Europe PMC response"
+            )
 
     def _parse_search_response(
         self,
@@ -377,6 +415,11 @@ class EuropePMCClient:
         article_id = item.get("id")
         if not article_id:
             return None
+        if any(
+            item.get(key) is not None and not isinstance(item[key], str | int)
+            for key in ("pmid", "pmcid")
+        ):
+            raise ValueError("expected string PMID and PMCID fields")
 
         # Parse authors from authorString or authorList
         authors = []
@@ -420,7 +463,7 @@ class EuropePMCClient:
         return EuropePMCArticle(
             id=article_id,
             source=source,
-            pmid=item.get("pmid"),
+            pmid=str(item["pmid"]) if item.get("pmid") is not None else None,
             pmcid=pmcid,
             doi=item.get("doi"),
             title=item.get("title", ""),
@@ -519,28 +562,37 @@ class EuropePMCClient:
             ``(found, failed)``: a dict mapping each PMID found to its
             article, and the PMIDs whose lookup request failed.
         """
+        return self._lookup_ids(pmids, "PMID", batch_size)
+
+    def _lookup_ids(
+        self, ids: list[str], kind: Literal["PMID", "PMCID"], batch_size: int = 50
+    ) -> tuple[dict[str, EuropePMCArticle], list[str]]:
+        """Search for normalized identifiers, retaining matches from partial pages."""
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         found: dict[str, EuropePMCArticle] = {}
         failed: list[str] = []
-
-        # Remove duplicates while preserving order
-        unique_pmids = list(dict.fromkeys(pmids))
-
-        for i in range(0, len(unique_pmids), batch_size):
-            batch = unique_pmids[i : i + batch_size]
-
-            # Build query: EXT_ID:(pmid1 OR pmid2 OR ...) AND SRC:MED
-            id_clause = " OR ".join(batch)
-            query = f"EXT_ID:({id_clause}) AND SRC:MED"
-
+        unique = list(dict.fromkeys(ids))
+        for i in range(0, len(unique), batch_size):
+            batch = unique[i : i + batch_size]
+            wanted = set(batch)
+            clause = " OR ".join(batch)
+            query = (
+                f"EXT_ID:({clause}) AND SRC:MED"
+                if kind == "PMID"
+                else f"PMCID:({clause})"
+            )
             try:
-                for article in self.iter_search(
-                    query, max_results=len(batch), raise_on_error=True
-                ):
-                    if article.pmid:
-                        found[article.pmid] = article
+                for article in self.iter_search(query, raise_on_error=True):
+                    key = article.pmid if kind == "PMID" else article.pmcid
+                    if key and key in wanted:
+                        found[key] = article
+                        wanted.remove(key)
+                        if not wanted:
+                            break
             except requests.RequestException as exc:
-                logger.warning("Lookup of %d PMIDs failed: %s", len(batch), exc)
-                failed.extend(pmid for pmid in batch if pmid not in found)
+                logger.warning("Lookup of %d %ss failed: %s", len(batch), kind, exc)
+                failed.extend(key for key in batch if key not in found)
 
         return found, failed
 
@@ -738,7 +790,7 @@ class EuropePMCClient:
         """
         all_items: list[dict] = []
         page = 1
-        page_size = 1000
+        page_size = min(max_results or 1000, 1000)
 
         while True:
             data = self._get_linked_page(kind, source, identifier, page, page_size)
@@ -756,6 +808,7 @@ class EuropePMCClient:
                         f"{kind} of {source}/{identifier}: page {page} was empty "
                         f"after {len(all_items)} of {total} items",
                         all_items,
+                        total,
                     )
                 break
 
@@ -1070,27 +1123,7 @@ def expand_papers(
         if progress_callback and current_depth == 0:
             progress_callback("expanding", processed_at_depth[0], total_seeds)
 
-        # Track seed coverage
-        if current_depth == 0:
-            has_cites = False
-            has_refs = False
-
-            if "citations" in directions:
-                cites, _ = client.get_citations(source, identifier, page_size=1)
-                has_cites = len(cites) > 0
-
-            if "references" in directions:
-                refs, _ = client.get_references(source, identifier, page_size=1)
-                has_refs = len(refs) > 0
-
-            if has_cites:
-                seeds_with_citations += 1
-            if has_refs:
-                seeds_with_references += 1
-            if has_cites and has_refs:
-                seeds_with_both += 1
-            if not has_cites and not has_refs:
-                seeds_with_neither += 1
+        covered: set[str] = set()
 
         # Get related papers
         next_depth = current_depth + 1
@@ -1098,22 +1131,36 @@ def expand_papers(
             expanded_papers[next_depth] = []
 
         for direction in directions:
-            # Don't download another list once the budget is used up
+            # If the other direction filled the budget, fetch at most one row
+            # to retain coverage for this seed. The list never gets fetched twice.
             total_so_far = sum(len(p) for p in expanded_papers.values())
-            if max_expansion and total_so_far >= max_expansion:
+            coverage_only = bool(max_expansion and total_so_far >= max_expansion)
+            if coverage_only and current_depth:
                 break
-
             try:
                 try:
-                    if direction == "citations":
-                        related = client.get_all_citations(source, identifier)
-                    else:
-                        related = client.get_all_references(source, identifier)
+                    get_all = (
+                        client.get_all_citations
+                        if direction == "citations"
+                        else client.get_all_references
+                    )
+                    related = (
+                        get_all(source, identifier, max_results=1)
+                        if coverage_only
+                        else get_all(source, identifier)
+                    )
                 except IncompleteListError as e:
                     # Use what arrived, and report the shortfall
                     logger.warning("Incomplete expansion list: %s", e)
                     id_issues["lookup_failed"].append(f"{source}/{identifier}")
                     related = e.items
+                    if e.total is not None and e.total > 0:
+                        covered.add(direction)
+
+                if related:
+                    covered.add(direction)
+                if coverage_only:
+                    break
 
                 if direction == "citations":
                     total_cites_found += len(related)
@@ -1158,6 +1205,12 @@ def expand_papers(
                     e,
                 )
                 id_issues["lookup_failed"].append(f"{source}/{identifier}")
+
+        if current_depth == 0:
+            seeds_with_citations += "citations" in covered
+            seeds_with_references += "references" in covered
+            seeds_with_both += len(covered) == 2
+            seeds_with_neither += not covered
 
     # Build layers summary
     layers: list[dict[str, Any]] = [{"depth": 0, "type": "seed", "count": len(seeds)}]
@@ -1468,33 +1521,24 @@ def fetch_europepmc(
     # "fetch nothing", not "search everything": with no search terms the
     # query would match all of Europe PMC's open-access full text.
     if pmcids is not None:
-        # Direct PMCID lookup
-        articles = []
+        requested = []
         for pmcid in pmcids:
             try:
-                article = client.get_by_pmcid(pmcid)
+                requested.append(normalize_pmcid(pmcid))
             except ValueError as e:
                 logger.error("Skipping %r: %s", pmcid, e)
                 stats["errors"] += 1
-                continue
-            # Count a PMCID Europe PMC doesn't know, or answers with another
-            # article, so every requested PMCID ends up fetched, skipped or
-            # an error
-            found = None
-            if article is not None and article.pmcid:
-                with contextlib.suppress(ValueError):
-                    found = normalize_pmcid(article.pmcid)
-            if article is not None and found is not None:
-                with contextlib.suppress(ValueError):
-                    if found == normalize_pmcid(pmcid):
-                        articles.append(article)
-                        continue
-            logger.error(
-                "PMCID not found in Europe PMC: %s (got %s)",
-                pmcid,
-                found or "no article",
-            )
-            stats["errors"] += 1
+
+        found, failed = client._lookup_ids(requested, "PMCID")
+        failed_ids = set(failed)
+        articles = []
+        for pmcid in requested:
+            if pmcid in found:
+                articles.append(found[pmcid])
+            else:
+                if pmcid not in failed_ids:
+                    logger.error("PMCID not found in Europe PMC: %s", pmcid)
+                stats["errors"] += 1
         stats["articles_found"] = len(articles)
     else:
         # Build and execute search
@@ -1564,11 +1608,11 @@ def fetch_europepmc(
                 logger.warning("Config changed since checkpoint. Starting fresh.")
                 checkpoint = None
             else:
-                stats["resumed_from"] = len(checkpoint.completed)
+                stats["resumed_from"] = checkpoint.completed_count
                 if verbose:
                     logger.info(
                         "Resuming from checkpoint: %d completed",
-                        len(checkpoint.completed),
+                        checkpoint.completed_count,
                     )
 
     if checkpoint is None:
@@ -1598,104 +1642,108 @@ def fetch_europepmc(
     validator = JATSValidator()
     total = len(fetchable)
 
-    for i, article in enumerate(fetchable):
-        # We know pmcid is not None because we filtered for it above
-        if article.pmcid is None:
-            continue  # Should never happen due to filter, but satisfies mypy
-        article_pmcid: str = article.pmcid
+    with workspace.batch_articles() if workspace else nullcontext():
+        for i, article in enumerate(fetchable):
+            # We know pmcid is not None because we filtered for it above
+            if article.pmcid is None:
+                continue  # Should never happen due to filter, but satisfies mypy
+            article_pmcid: str = article.pmcid
 
-        if progress_callback:
-            progress_callback(article_pmcid, i, total)
+            if progress_callback:
+                progress_callback(article_pmcid, i, total)
 
-        # Skip papers completed earlier; failed ones are retried
-        if checkpoint.should_skip(article_pmcid):
-            stats["skipped"] += 1
-            continue
-
-        # Check for duplicate DOI in workspace
-        if workspace and article.doi and workspace.has_doi(article.doi):
-            logger.debug("Skipping duplicate DOI: %s", article.doi)
-            workspace.record_duplicate_skip(article.doi)
-            stats["duplicates_skipped"] += 1
-            # Mark as complete in checkpoint to avoid retry
-            checkpoint.mark_complete(article_pmcid)
-            continue
-
-        try:
-            # Download full-text XML
-            # ALL articles with PMCIDs: download from NCBI (most reliable)
-            # Europe PMC may not have full-text for non-PMC-source articles
-            if not email:
-                # Skip all PMCID articles if no email
+            # Skip papers completed earlier; failed ones are retried
+            if checkpoint.should_skip(article_pmcid):
                 stats["skipped"] += 1
-                checkpoint.mark_failed(
-                    article_pmcid,
-                    "PMCID articles require --email for NCBI download",
-                )
-                checkpoint.save_if_needed(checkpoint_path)
                 continue
 
-            # Initialize NCBI client on first use
-            if ncbi_client is None:
-                ncbi_client = NCBIClient(email=email, api_key=api_key)
-                if verbose:
-                    logger.info("Using NCBI for full-text downloads")
-
-            xml_content = ncbi_client.fetch_pmc_xml(
-                article_pmcid, raise_on_invalid=True
-            )
-
-            if xml_content is None:
-                stats["skipped"] += 1
-                checkpoint.mark_failed(article_pmcid, "Full text unavailable")
-                checkpoint.save_if_needed(checkpoint_path)
+            # Check for duplicate DOI in workspace
+            if workspace and article.doi and workspace.has_doi(article.doi):
+                logger.debug("Skipping duplicate DOI: %s", article.doi)
+                workspace.record_duplicate_skip(article.doi)
+                stats["duplicates_skipped"] += 1
+                # Mark as complete in checkpoint to avoid retry
+                checkpoint.mark_complete(article_pmcid)
                 continue
-            stats["fetched"] += 1
 
-            # Validate content
-            result = validator.validate(xml_content)
-            is_valid = result.status.value == "valid"
+            try:
+                # Download full-text XML
+                # ALL articles with PMCIDs: download from NCBI (most reliable)
+                # Europe PMC may not have full-text for non-PMC-source articles
+                if not email:
+                    # Skip all PMCID articles if no email
+                    stats["skipped"] += 1
+                    checkpoint.mark_failed(
+                        article_pmcid,
+                        "PMCID articles require --email for NCBI download",
+                    )
+                    checkpoint.save_if_needed(checkpoint_path)
+                    continue
 
-            # Save to appropriate location
-            if workspace:
-                # Use workspace to save file (handles DOI indexing)
-                workspace.add_file(
-                    jats_content=xml_content,
-                    doi=article.doi,
-                    source="europepmc",
-                    search_id=search_id or "",
-                    is_valid=is_valid,
-                    filename=f"{article_pmcid}.xml",
+                # Initialize NCBI client on first use
+                if ncbi_client is None:
+                    ncbi_client = NCBIClient(email=email, api_key=api_key)
+                    if verbose:
+                        logger.info("Using NCBI for full-text downloads")
+
+                xml_content = ncbi_client.fetch_pmc_xml(
+                    article_pmcid, raise_on_invalid=True
                 )
-            else:
-                # Save with standard method
-                _saved_path, result, _entry = save_pmc_article(
-                    pmcid=article_pmcid,
-                    xml_content=xml_content,
-                    output_dir=output_path,
-                    validator=validator,
-                )
 
-            if is_valid:
-                stats["valid"] += 1
-            else:
-                stats["incomplete"] += 1
+                if xml_content is None:
+                    stats["skipped"] += 1
+                    checkpoint.mark_failed(article_pmcid, "Full text unavailable")
+                    checkpoint.save_if_needed(checkpoint_path)
+                    continue
 
-            # Mark complete and save checkpoint periodically
-            checkpoint.mark_complete(article_pmcid)
-            checkpoint.save_if_needed(checkpoint_path)
+                # Validate content
+                result = validator.validate(xml_content)
+                is_valid = result.status.value == "valid"
 
-        except Exception as e:
-            logger.error("Error processing %s: %s", article_pmcid, e)
-            stats["errors"] += 1
-            checkpoint.mark_failed(article_pmcid, str(e))
-            checkpoint.save_if_needed(checkpoint_path)
+                # Save to appropriate location
+                if workspace:
+                    # Use workspace to save file (handles DOI indexing)
+                    saved = workspace.add_file(
+                        jats_content=xml_content,
+                        doi=article.doi,
+                        source="europepmc",
+                        search_id=search_id or "",
+                        is_valid=is_valid,
+                        filename=f"{article_pmcid}.xml",
+                    )
+                    if saved is None:
+                        stats["duplicates_skipped"] += 1
+                        checkpoint.mark_complete(article_pmcid)
+                        continue
+                else:
+                    # Save with standard method
+                    _saved_path, result, _entry = save_pmc_article(
+                        pmcid=article_pmcid,
+                        xml_content=xml_content,
+                        output_dir=output_path,
+                        validator=validator,
+                    )
+
+                stats["fetched"] += 1
+                if is_valid:
+                    stats["valid"] += 1
+                else:
+                    stats["incomplete"] += 1
+
+                # Mark complete and save checkpoint periodically
+                checkpoint.mark_complete(article_pmcid)
+                checkpoint.save_if_needed(checkpoint_path)
+
+            except Exception as e:
+                logger.error("Error processing %s: %s", article_pmcid, e)
+                stats["errors"] += 1
+                checkpoint.mark_failed(article_pmcid, str(e))
+                checkpoint.save_if_needed(checkpoint_path)
 
     # Keep the checkpoint until every paper is complete, so --resume
     # retries the failed and unfinished papers and skips the rest
     ids = [a.pmcid for a in fetchable if a.pmcid]
-    completed = set(checkpoint.completed)
-    stats["unfinished"] = len({i for i in ids if i not in completed})
+    stats["unfinished"] = len({i for i in ids if not checkpoint.is_complete(i)})
     if keep_checkpoint:
         checkpoint.save(checkpoint_path)
     elif finish_checkpoint(checkpoint, output_path, ids) and verbose:

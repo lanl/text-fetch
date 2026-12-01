@@ -1,7 +1,32 @@
 """Tests for GROBID client."""
 
+import gzip
+import os
+from unittest.mock import patch
+
 import pytest
+from lxml import etree
 from text_fetch.grobid import GROBIDClient, GROBIDOCRError
+
+
+def _stylesheet(body):
+    return (
+        '<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">'
+        f"{body}</xsl:stylesheet>"
+    )
+
+
+def _title_template(prefix):
+    return _stylesheet(
+        f'<xsl:template match="/"><article>{prefix}:<xsl:value-of select="/TEI/title"/>'
+        "</article></xsl:template>"
+    )
+
+
+def _article_text(client, stylesheet, title):
+    result = client.tei_to_jats(f"<TEI><title>{title}</title></TEI>", stylesheet)
+    assert result is not None
+    return etree.fromstring(result.encode()).text
 
 
 class TestGROBIDClient:
@@ -108,6 +133,49 @@ class TestGROBIDClient:
         client = GROBIDClient()
         result = client.tei_to_jats("<TEI/>", "/nonexistent/path.xsl")
         assert result is None
+
+    def test_tei_reuses_a_stylesheet_until_its_contents_change(self, tmp_path):
+        path = tmp_path / "local.xsl"
+        path.write_text(_title_template("A"), encoding="utf-8")
+        client = GROBIDClient()
+        with patch.object(etree, "XSLT", wraps=etree.XSLT) as compile_xslt:
+            assert _article_text(client, path, "First") == "A:First"
+            assert _article_text(client, str(path), "Second") == "A:Second"
+            assert compile_xslt.call_count == 1
+
+            previous = path.stat()
+            path.write_text(_title_template("B"), encoding="utf-8")
+            os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            assert _article_text(client, path, "Third") == "B:Third"
+            assert compile_xslt.call_count == 2
+
+    def test_compressed_stylesheet(self, tmp_path):
+        path = tmp_path / "local.xsl.gz"
+        path.write_bytes(gzip.compress(_title_template("A").encode()))
+        # Transparent gzip support is optional in libxml2 builds.
+        try:
+            etree.parse(str(path))
+        except (OSError, etree.XMLSyntaxError):
+            pytest.skip("libxml2 cannot read gzip-compressed stylesheets")
+        assert _article_text(GROBIDClient(), path, "First") == "A:First"
+
+    @pytest.mark.parametrize("directive", ["include", "import"])
+    def test_relative_stylesheet_dependencies_and_file_uri(self, tmp_path, directive):
+        parts = tmp_path / "parts"
+        parts.mkdir()
+        child = parts / "template.xsl"
+        child.write_text(_title_template("A"), encoding="utf-8")
+        main = tmp_path / "main stylesheet.xsl"
+        main.write_text(
+            _stylesheet(f'<xsl:{directive} href="parts/template.xsl"/>'),
+            encoding="utf-8",
+        )
+        client = GROBIDClient()
+
+        assert _article_text(client, main, "First") == "A:First"
+        child.write_text(_title_template("B"), encoding="utf-8")
+        assert _article_text(client, main, "Second") == "B:Second"
+        assert _article_text(client, main.as_uri(), "Third") == "B:Third"
 
 
 class TestGROBIDOCRDetection:

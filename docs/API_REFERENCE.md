@@ -816,6 +816,12 @@ print(f"Unique DOIs: {stats['unique_dois']}")
 print(f"Duplicates skipped: {stats['duplicates_skipped']}")
 ```
 
+Bulk fetches publish the workspace DOI index and manifest every 32 article changes
+and at the end of the fetch. A small recovery file in `.text-fetch/` makes saved
+articles visible to other workspace readers between those writes. Python callers
+adding multiple files can group their writes with `with ws.batch_articles():`.
+A single `ws.add_file(...)` outside a batch publishes the snapshots immediately.
+
 **Getting search history:**
 
 ```python

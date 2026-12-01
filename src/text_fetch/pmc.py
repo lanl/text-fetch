@@ -20,7 +20,7 @@ __all__ = [
 import hashlib
 import json
 import logging
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -70,6 +70,7 @@ class ValidationResult:
     body_chars: int = 0
     errors: list[str] = field(default_factory=list)
     pmcid: str | None = None
+    duplicate_skipped: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -457,14 +458,14 @@ def save_preprint_article(
     workspace: Workspace | None,
     search_id: str | None,
 ) -> ValidationResult:
-    """Save a preprint under the same source-qualified filename in either mode."""
+    """Save a source-qualified preprint and report a duplicate in the result."""
     if workspace is None:
         _, result, _ = save_pmc_article(
             f"{source}:{identifier}", xml_content, output_dir, validator
         )
     else:
         result = validator.validate(xml_content)
-        workspace.add_file(
+        saved = workspace.add_file(
             jats_content=xml_content,
             doi=doi,
             source=source,
@@ -472,6 +473,7 @@ def save_preprint_article(
             is_valid=result.status == ValidationStatus.VALID,
             filename=preprint_filename(output_dir, source, identifier, workspace),
         )
+        result.duplicate_skipped = saved is None
     return result
 
 
@@ -664,11 +666,11 @@ def fetch_pmc(
                     logger.warning("Config changed since checkpoint. Starting fresh.")
                     checkpoint = None
                 else:
-                    stats["resumed_from"] = len(checkpoint.completed)
+                    stats["resumed_from"] = checkpoint.completed_count
                     if verbose:
                         logger.info(
                             "Resuming from checkpoint: %d completed",
-                            len(checkpoint.completed),
+                            checkpoint.completed_count,
                         )
 
         if checkpoint is None:
@@ -686,95 +688,100 @@ def fetch_pmc(
         total = len(pmcids)
         has_unavailable_full_text = False
 
-        for i, pmcid in enumerate(pmcids):
-            if progress_callback:
-                progress_callback(pmcid, i, total)
+        with workspace.batch_articles() if workspace else nullcontext():
+            for i, pmcid in enumerate(pmcids):
+                if progress_callback:
+                    progress_callback(pmcid, i, total)
 
-            # Skip papers completed earlier; failed ones are retried
-            if checkpoint.should_skip(pmcid):
-                stats["skipped"] += 1
-                continue
-
-            # Skip papers already saved, by this source or Europe PMC
-            if skip_saved and workspace and workspace.has_file(f"{pmcid}.xml"):
-                stats["skipped"] += 1
-                checkpoint.mark_complete(pmcid)
-                continue
-
-            try:
-                # Fetch XML
-                xml_content = client.fetch_pmc_xml(pmcid, raise_on_invalid=True)
-
-                if xml_content is None:
-                    has_unavailable_full_text = True
+                # Skip papers completed earlier; failed ones are retried
+                if checkpoint.should_skip(pmcid):
                     stats["skipped"] += 1
-                    checkpoint.mark_failed(pmcid, "Full text unavailable")
-                    checkpoint.save_if_needed(checkpoint_path)
                     continue
 
-                # Extract DOI for workspace deduplication
-                doi = _extract_doi_from_jats(xml_content)
-
-                # Check for duplicate DOI in workspace
-                if workspace and doi and workspace.has_doi(doi):
-                    logger.debug("Skipping duplicate DOI: %s", doi)
-                    workspace.record_duplicate_skip(doi)
-                    stats["duplicates_skipped"] += 1
-                    # Mark as complete in checkpoint to avoid retry
+                # Skip papers already saved, by this source or Europe PMC
+                if skip_saved and workspace and workspace.has_file(f"{pmcid}.xml"):
+                    stats["skipped"] += 1
                     checkpoint.mark_complete(pmcid)
                     continue
 
-                # Validate content
-                result = validator.validate(xml_content)
-                is_valid = result.status == ValidationStatus.VALID
+                try:
+                    # Fetch XML
+                    xml_content = client.fetch_pmc_xml(pmcid, raise_on_invalid=True)
 
-                # Save to appropriate location
-                if workspace:
-                    # Use workspace to save file (handles DOI indexing)
-                    workspace.add_file(
-                        jats_content=xml_content,
-                        doi=doi,
-                        source="pmc",
-                        search_id=search_id or "",
-                        is_valid=is_valid,
-                        filename=f"{pmcid}.xml",
-                    )
-                    stats["fetched"] += 1
-                    if is_valid:
-                        stats["valid"] += 1
-                    else:
-                        stats["incomplete"] += 1
-                else:
-                    # Save with standard method
-                    saved_path, result, entry = save_pmc_article(
-                        pmcid=pmcid,
-                        xml_content=xml_content,
-                        output_dir=output_path,
-                        validator=validator,
-                        existing_manifest=existing_manifest,
-                    )
-
-                    # Update manifest
-                    manifest[entry.pmcid] = entry
-
-                    if saved_path is None:
+                    if xml_content is None:
+                        has_unavailable_full_text = True
                         stats["skipped"] += 1
-                    else:
+                        checkpoint.mark_failed(pmcid, "Full text unavailable")
+                        checkpoint.save_if_needed(checkpoint_path)
+                        continue
+
+                    # Extract DOI for workspace deduplication
+                    doi = _extract_doi_from_jats(xml_content)
+
+                    # Check for duplicate DOI in workspace
+                    if workspace and doi and workspace.has_doi(doi):
+                        logger.debug("Skipping duplicate DOI: %s", doi)
+                        workspace.record_duplicate_skip(doi)
+                        stats["duplicates_skipped"] += 1
+                        # Mark as complete in checkpoint to avoid retry
+                        checkpoint.mark_complete(pmcid)
+                        continue
+
+                    # Validate content
+                    result = validator.validate(xml_content)
+                    is_valid = result.status == ValidationStatus.VALID
+
+                    # Save to appropriate location
+                    if workspace:
+                        # Use workspace to save file (handles DOI indexing)
+                        saved = workspace.add_file(
+                            jats_content=xml_content,
+                            doi=doi,
+                            source="pmc",
+                            search_id=search_id or "",
+                            is_valid=is_valid,
+                            filename=f"{pmcid}.xml",
+                        )
+                        if saved is None:
+                            stats["duplicates_skipped"] += 1
+                            checkpoint.mark_complete(pmcid)
+                            continue
                         stats["fetched"] += 1
-                        if result.status == ValidationStatus.VALID:
+                        if is_valid:
                             stats["valid"] += 1
                         else:
                             stats["incomplete"] += 1
+                    else:
+                        # Save with standard method
+                        saved_path, result, entry = save_pmc_article(
+                            pmcid=pmcid,
+                            xml_content=xml_content,
+                            output_dir=output_path,
+                            validator=validator,
+                            existing_manifest=existing_manifest,
+                        )
 
-                # Mark complete and save checkpoint periodically
-                checkpoint.mark_complete(pmcid)
-                checkpoint.save_if_needed(checkpoint_path)
+                        # Update manifest
+                        manifest[entry.pmcid] = entry
 
-            except Exception as e:
-                logger.error("Error fetching %s: %s", pmcid, e)
-                stats["errors"] += 1
-                checkpoint.mark_failed(pmcid, str(e))
-                checkpoint.save_if_needed(checkpoint_path)
+                        if saved_path is None:
+                            stats["skipped"] += 1
+                        else:
+                            stats["fetched"] += 1
+                            if result.status == ValidationStatus.VALID:
+                                stats["valid"] += 1
+                            else:
+                                stats["incomplete"] += 1
+
+                    # Mark complete and save checkpoint periodically
+                    checkpoint.mark_complete(pmcid)
+                    checkpoint.save_if_needed(checkpoint_path)
+
+                except Exception as e:
+                    logger.error("Error fetching %s: %s", pmcid, e)
+                    stats["errors"] += 1
+                    checkpoint.mark_failed(pmcid, str(e))
+                    checkpoint.save_if_needed(checkpoint_path)
 
     # Keep the checkpoint until every paper is complete, so --resume
     # retries the failed and unfinished papers and skips the rest
