@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,7 +71,8 @@ def europepmc(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers since last fetch (requires workspace)",
+    help="Only fetch papers whose full text Europe PMC received since the "
+    "last complete Europe PMC fetch (requires workspace)",
 )
 # NCBI options (full text is downloaded from NCBI)
 @click.option(
@@ -206,12 +208,15 @@ def europepmc_fetch(
     import logging
     import sys
 
+    import requests
+
     from ..common import normalize_pmcid
     from ..config import get_ncbi_api_key, get_setting, load_config
     from ..europepmc import (
         EuropePMCClient,
         expand_papers,
         fetch_europepmc,
+        filter_full_text_since,
         resolve_expanded_pmcids,
     )
     from ..workspace import Workspace
@@ -248,6 +253,14 @@ def europepmc_fetch(
         ws = Workspace.load_or_init(ws_path)
         if verbose:
             click.echo(f"Using workspace: {ws_path}")
+    # The expansion's seed search below must use the same update date as
+    # the seed fetch
+    update_since = ws.get_last_fetch_date("europepmc") if update and ws else None
+    # With expansion, the update date is set here once the expanded papers
+    # are fetched too, to when the seed search ran
+    expanding = do_expand_refs or do_expand_cites
+    searched_at = datetime.now(UTC).isoformat()
+    expansion_complete = True
 
     # ==========================================================================
     # TIMING TRACKING
@@ -296,6 +309,7 @@ def europepmc_fetch(
             update=update,
             email=resolved_email,
             api_key=resolved_api_key,
+            set_update_date=not expanding,
         )
     finally:
         if progress_bar is not None:
@@ -363,7 +377,17 @@ def europepmc_fetch(
                     has_full_text=False,
                 )
 
-            seeds = list(client.iter_search(seed_query, max_results=max_results))
+            seed_query = filter_full_text_since(seed_query, update_since)
+            try:
+                seeds = list(
+                    client.iter_search(
+                        seed_query, max_results=max_results, raise_on_error=True
+                    )
+                )
+            except requests.RequestException as exc:
+                click.echo(f"  ⚠ The search for the seeds to expand failed: {exc}")
+                seeds = []
+                expansion_complete = False
             seeds = [s for s in seeds if s.pmcid]
 
         # A seed with a malformed PMCID was counted as an error when seeds
@@ -376,7 +400,8 @@ def europepmc_fetch(
         seeds = valid_seeds
 
         if not seeds:
-            click.echo("No seed papers with PMCID available for expansion.")
+            if expansion_complete:
+                click.echo("No seed papers with PMCID available for expansion.")
         else:
             directions = []
             if do_expand_refs:
@@ -414,6 +439,7 @@ def europepmc_fetch(
                 if not yes and not click.confirm("\nContinue with expansion?"):
                     click.echo("Expansion cancelled.")
                     expansion_result = None
+                    expansion_complete = False
             else:
                 click.echo("\nExpanding...")
 
@@ -439,6 +465,7 @@ def europepmc_fetch(
             if expansion_result:
                 lookup_failed = len(expansion_result.id_issues.get("lookup_failed", []))
                 if lookup_failed > 0:
+                    expansion_complete = False
                     click.echo(
                         f"  ⚠ {lookup_failed:,} citation/reference lists failed to "
                         "load in full; some papers may be missing"
@@ -523,6 +550,7 @@ def europepmc_fetch(
                         f"{cites_no_pmcid:,} without full-text"
                     )
                 if resolution.lookup_failed:
+                    expansion_complete = False
                     click.echo(
                         f"  ⚠ {resolution.lookup_failed:,} papers left out "
                         "because their PMID lookup failed"
@@ -571,6 +599,8 @@ def europepmc_fetch(
                         if exp_progress_bar is not None:
                             exp_progress_bar.__exit__(None, None, None)
 
+                    if exp_stats.get("errors") or exp_stats.get("unfinished"):
+                        expansion_complete = False
                     stats["expanded_fetched"] = exp_stats["fetched"]
                     stats["expanded_valid"] = exp_stats["valid"]
                     stats["expanded_errors"] = exp_stats["errors"]
@@ -594,6 +624,18 @@ def europepmc_fetch(
                     )
 
     timing["total"] = time.monotonic() - t_start
+
+    # A search whose seeds and expanded papers are all done sets the date
+    # the next --update starts from
+    seeds_complete = not (
+        stats.get("search_error") or stats.get("errors") or stats.get("unfinished")
+    )
+    if ws and expanding and not pmcid and seeds_complete and expansion_complete:
+        ws.update_source_record(
+            "europepmc",
+            stats["fetched"] + stats.get("expanded_fetched", 0),
+            searched_at=searched_at,
+        )
 
     # ==========================================================================
     # RECORD SEARCH IN WORKSPACE

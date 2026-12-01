@@ -20,6 +20,7 @@ __all__ = [
     "PmcidResolution",
     "expand_papers",
     "fetch_europepmc",
+    "filter_full_text_since",
     "resolve_expanded_pmcids",
 ]
 
@@ -27,7 +28,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1308,6 +1309,25 @@ def resolve_expanded_pmcids(
 # =============================================================================
 
 
+def filter_full_text_since(query: str, since: str | None) -> str:
+    """Limit a search to papers whose full text arrived on or after a date.
+
+    ``--update`` selects Europe PMC papers by the date Europe PMC received
+    their full text (``FT_CDATE``), not by publication date: full text
+    often appears months after a paper is published.
+
+    Args:
+        query: Europe PMC query.
+        since: Date (YYYY-MM-DD), or None for no limit.
+
+    Returns:
+        The query, limited to full text received since ``since``.
+    """
+    if not since:
+        return query
+    return f"({query}) AND FT_CDATE:[{since} TO *]"
+
+
 def fetch_europepmc(
     query: str | None = None,
     author: str | None = None,
@@ -1327,6 +1347,7 @@ def fetch_europepmc(
     api_key: str | None = None,
     checkpoint_name: str = "europepmc",
     keep_checkpoint: bool = False,
+    set_update_date: bool = True,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1355,7 +1376,12 @@ def fetch_europepmc(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers whose full text Europe PMC received since
+            the workspace's last complete Europe PMC fetch (requires
+            workspace). The date filters ``FT_CDATE`` and is added to the
+            search, whether built or given as ``query``. A list of
+            ``pmcids`` isn't a search, so it is fetched in full and doesn't
+            set the date.
         email: Email for NCBI API (required for PMC-source articles).
         api_key: Optional NCBI API key for higher rate limits.
         checkpoint_name: Checkpoint to save progress in and resume from,
@@ -1364,6 +1390,10 @@ def fetch_europepmc(
             gives each step its own name.
         keep_checkpoint: Save the checkpoint at the end even when every
             paper is done, for a caller that removes it after its last step.
+        set_update_date: After a complete search, set the date the
+            workspace's next ``update`` starts from. A search whose papers
+            are fetched in more steps, such as the seeds of a citation
+            expansion, passes False and sets it after its last step.
 
     Returns:
         Statistics dict with:
@@ -1399,20 +1429,23 @@ def fetch_europepmc(
         output_path.mkdir(parents=True, exist_ok=True)
         search_id = None
 
-    # Handle update mode - adjust date_from based on last fetch
-    effective_date_from = date_from
-    if update and workspace:
-        last_fetch = workspace.get_last_fetch_date("europepmc")
-        if last_fetch:
-            # Use last fetch date as start date (subtract 1 day for safety)
-            effective_date_from = last_fetch
-            if verbose:
-                logger.info("Update mode: fetching papers since %s", last_fetch)
-        else:
-            if verbose:
+    # Update mode: search for the full text received since the last
+    # complete fetch. A requested date range still filters publication date.
+    update_since = None
+    if update and workspace and pmcids is None:
+        update_since = workspace.get_last_fetch_date("europepmc")
+        if verbose:
+            if update_since:
+                logger.info(
+                    "Update mode: fetching papers with full text since %s",
+                    update_since,
+                )
+            else:
                 logger.info(
                     "Update mode: no previous fetch, proceeding with full fetch"
                 )
+    # The next update starts from when this search runs
+    searched_at = datetime.now(UTC).isoformat()
 
     # Initialize stats
     stats: dict[str, Any] = {
@@ -1469,11 +1502,12 @@ def fetch_europepmc(
             query = EuropePMCClient.build_query(
                 author=author,
                 keywords=keywords,
-                date_from=effective_date_from,
+                date_from=date_from,
                 date_to=date_to,
                 open_access_only=open_access_only,
                 has_full_text=True,
             )
+        query = filter_full_text_since(query, update_since)
 
         if verbose:
             logger.info("Query: %s", query)
@@ -1501,9 +1535,9 @@ def fetch_europepmc(
         logger.info("%d have PMCIDs (downloadable from NCBI)", len(fetchable))
 
     if not fetchable:
-        # Update workspace source record even if no results
-        if workspace and stats["errors"] == 0:
-            workspace.update_source_record("europepmc", 0)
+        # A search that found nothing to download is complete
+        if set_update_date and workspace and pmcids is None and not stats["errors"]:
+            workspace.update_source_record("europepmc", 0, searched_at=searched_at)
         return stats
 
     # Build config for checkpoint
@@ -1511,7 +1545,7 @@ def fetch_europepmc(
         "query": query,
         "author": author,
         "keywords": keywords,
-        "date_from": effective_date_from,
+        "date_from": date_from,
         "date_to": date_to,
         "pmcids": pmcids,
         "max_results": max_results,
@@ -1563,7 +1597,6 @@ def fetch_europepmc(
     # Process articles
     validator = JATSValidator()
     total = len(fetchable)
-    has_unavailable_full_text = False
 
     for i, article in enumerate(fetchable):
         # We know pmcid is not None because we filtered for it above
@@ -1613,7 +1646,6 @@ def fetch_europepmc(
             )
 
             if xml_content is None:
-                has_unavailable_full_text = True
                 stats["skipped"] += 1
                 checkpoint.mark_failed(article_pmcid, "Full text unavailable")
                 checkpoint.save_if_needed(checkpoint_path)
@@ -1669,11 +1701,18 @@ def fetch_europepmc(
     elif finish_checkpoint(checkpoint, output_path, ids) and verbose:
         logger.info("Fetch complete, checkpoint cleared")
 
-    # Keep the update window open for unavailable full text.
-    if workspace and stats["errors"] == 0 and not has_unavailable_full_text:
+    # Move the update date only when the search's papers are all done. One
+    # that failed or was skipped, such as for want of an email or because
+    # its full text was unavailable, is then fetched by the next update.
+    if (
+        set_update_date
+        and workspace
+        and pmcids is None
+        and stats["errors"] == 0
+        and stats["unfinished"] == 0
+    ):
         workspace.update_source_record(
-            "europepmc",
-            stats["fetched"],
+            "europepmc", stats["fetched"], searched_at=searched_at
         )
 
     if verbose:

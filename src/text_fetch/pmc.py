@@ -558,7 +558,10 @@ def fetch_pmc(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Skip the papers already in the workspace without
+            downloading them (requires workspace). The search isn't limited
+            by date: no PubMed date says when PMC received a paper's full
+            text, which is often months after the paper was published.
         max_results: Maximum matching PMIDs to consider before full-text lookup.
             Defaults to the configured PMC limit, or unlimited. Zero means unlimited.
 
@@ -573,7 +576,8 @@ def fetch_pmc(
         - valid: Number passing validation
         - incomplete: Number incomplete
         - errors: Number of errors
-        - skipped: Number skipped (already in manifest)
+        - skipped: Number skipped (already in the manifest, or with
+          ``update``, already in the workspace)
         - duplicates_skipped: Number of DOI duplicates (workspace mode)
         - resumed_from: Number already completed (if resumed)
 
@@ -608,27 +612,12 @@ def fetch_pmc(
         output_path.mkdir(parents=True, exist_ok=True)
         search_id = None
 
-    # Handle update mode - add date filter to query
+    # Update mode repeats the whole search and skips the papers already in
+    # the workspace. A date filter would miss full text released late.
     effective_query = str(pubmed_query) if pubmed_query else ""
-    if update and workspace:
-        last_fetch = workspace.get_last_fetch_date("pmc")
-        if last_fetch:
-            # PubMed uses YYYY/MM/DD format for date filtering with [dp] qualifier
-            # Convert YYYY-MM-DD to YYYY/MM/DD
-            date_filter = last_fetch.replace("-", "/")
-            if effective_query:
-                effective_query = (
-                    f"({effective_query}) AND {date_filter}:3000/12/31[dp]"
-                )
-            else:
-                effective_query = f"{date_filter}:3000/12/31[dp]"
-            if verbose:
-                logger.info("Update mode: fetching papers since %s", last_fetch)
-        else:
-            if verbose:
-                logger.info(
-                    "Update mode: no previous fetch, proceeding with full fetch"
-                )
+    skip_saved = update and workspace is not None
+    if skip_saved and verbose:
+        logger.info("Update mode: skipping papers already in the workspace")
 
     # Initialize stats
     stats: dict[str, Any] = {
@@ -655,9 +644,10 @@ def fetch_pmc(
 
     # Create NCBI client
     with NCBIClient(email=email, api_key=api_key) as client:
-        # Step 1: Search PubMed
+        # Step 1: Search PubMed. The update date is when this search runs.
         if verbose:
             logger.info("Searching PubMed...")
+        searched_at = datetime.now(UTC).isoformat()
         try:
             pmids, stats["pmids_matched"] = client.search_pubmed(
                 effective_query, max_results
@@ -680,7 +670,7 @@ def fetch_pmc(
                     output_path, manifest, metadata={"query": effective_query}
                 )
             if workspace:
-                workspace.update_source_record("pmc", 0)
+                workspace.update_source_record("pmc", 0, searched_at=searched_at)
             return stats
 
         # Step 2: Convert PMIDs to PMCIDs
@@ -702,7 +692,7 @@ def fetch_pmc(
                     output_path, manifest, metadata={"query": effective_query}
                 )
             if workspace:
-                workspace.update_source_record("pmc", 0)
+                workspace.update_source_record("pmc", 0, searched_at=searched_at)
             return stats
 
         # Build config for checkpoint
@@ -753,6 +743,12 @@ def fetch_pmc(
             # Skip papers completed earlier; failed ones are retried
             if checkpoint.should_skip(pmcid):
                 stats["skipped"] += 1
+                continue
+
+            # Skip papers already saved, by this source or Europe PMC
+            if skip_saved and workspace and workspace.has_file(f"{pmcid}.xml"):
+                stats["skipped"] += 1
+                checkpoint.mark_complete(pmcid)
                 continue
 
             try:
@@ -841,7 +837,7 @@ def fetch_pmc(
 
     # Keep the update window open for unavailable full text.
     if workspace and stats["errors"] == 0 and not has_unavailable_full_text:
-        workspace.update_source_record("pmc", stats["fetched"])
+        workspace.update_source_record("pmc", stats["fetched"], searched_at=searched_at)
 
     if verbose:
         logger.info(

@@ -43,7 +43,8 @@ def chemrxiv(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers since last fetch (requires workspace)",
+    help="Only fetch papers posted since the last complete ChemRxiv fetch "
+    "(requires workspace)",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")

@@ -1986,3 +1986,123 @@ class TestEuropepmcExpansionResume:
         assert resumed.exit_code == 0, resumed.output
         expanded = [pmcid for pmcid in apis.downloads if pmcid != "PMC1"]
         assert expanded == ["PMC12", "PMC13"]
+
+
+class TestEuropepmcCommandUpdate:
+    """`text-fetch europepmc fetch --update` with expansion (#21)."""
+
+    def test_expansion_seed_search_filters_on_full_text_date(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        expansion_apis,
+        set_update_date,
+        monkeypatch,
+    ) -> None:
+        """Both searches for the seeds use the update date."""
+        from urllib.parse import parse_qs, urlsplit
+
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        apis = expansion_apis()
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+
+        result = runner.invoke(
+            cli,
+            ["europepmc", "fetch", "--query", "x", "--expand-references"]
+            + ["--email", "user@example.com", "--out", str(tmp_path / "o")]
+            + ["--workspace", str(ws.path), "--update"],
+        )
+
+        assert result.exit_code == 0, result.output
+        queries = [
+            parse_qs(urlsplit(url).query)["query"][0]
+            for url in apis.expansion_requests()
+            if "/search" in url
+        ]
+        assert queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"] * 2
+
+    def test_update_date_waits_for_the_expanded_papers(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        expansion_apis,
+        set_update_date,
+        monkeypatch,
+    ) -> None:
+        """A failed expanded paper keeps the old date, so an update finds it.
+
+        The seeds' search alone doesn't set the date (#22).
+        """
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        apis = expansion_apis()
+        apis.fail_lookup = {"PMC12"}
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
+        args += ["--email", "user@example.com", "--out", str(tmp_path / "o")]
+        args += ["--workspace", str(ws.path), "--update"]
+
+        failed = runner.invoke(cli, args)
+
+        assert failed.exit_code == 0, failed.output
+        assert apis.downloads == ["PMC1", "PMC11"]
+        workspace = Workspace.load(ws.path)
+        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+
+        apis.fail_lookup.clear()
+        result = runner.invoke(cli, args)
+
+        assert result.exit_code == 0, result.output
+        since = Workspace.load(ws.path).get_last_fetch_date("europepmc")
+        assert since is not None and since > "2025-06-01"
+
+    @pytest.mark.parametrize(
+        "failure", ["seed-search", "citation-list", "pmid-lookup", "cancelled"]
+    )
+    def test_incomplete_expansion_keeps_the_update_date(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        expansion_apis,
+        set_update_date,
+        monkeypatch,
+        requests_mock,
+        failure: str,
+    ) -> None:
+        """Any part of the expansion that didn't finish keeps the old date."""
+        import re
+
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        apis = expansion_apis()
+        args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
+        args += ["--email", "user@example.com", "--out", str(tmp_path / "o")]
+        if failure == "seed-search":
+            # The seed fetch's search works; the expansion's search fails
+            apis.fail_seed_searches = {2}
+        elif failure == "citation-list":
+            requests_mock.get(re.compile(r".*/references.*"), status_code=404)
+        elif failure == "pmid-lookup":
+            apis.fail_pmid_lookup = True
+        else:
+            args.append("--dry-run")
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+
+        result = runner.invoke(
+            cli, [*args, "--workspace", str(ws.path), "--update"], input="n\n"
+        )
+
+        assert result.exit_code == 0, result.output
+        assert apis.downloads[:1] == ["PMC1"]
+        workspace = Workspace.load(ws.path)
+        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+        if failure == "seed-search":
+            assert "search for the seeds to expand failed" in result.output
+            assert "No seed papers" not in result.output

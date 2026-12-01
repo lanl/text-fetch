@@ -1,6 +1,8 @@
 """Tests for ChemRxiv client."""
 
 from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from text_fetch.chemrxiv import (
@@ -366,3 +368,39 @@ class TestIterSearch:
         articles = list(client.iter_search(term="test", max_results=10))
 
         assert len(articles) == 10
+
+
+class TestFetchChemrxivUpdate:
+    """The update date of a ChemRxiv workspace (#21, #22)."""
+
+    @patch("text_fetch.chemrxiv.ChemrxivClient")
+    def test_update_keeps_a_later_requested_start_date(
+        self, mock_client_class: MagicMock, tmp_path: Path, set_update_date
+    ) -> None:
+        """The update starts at the later of the two dates."""
+        from text_fetch.chemrxiv import fetch_chemrxiv
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "chemrxiv", "2025-06-01")
+        client = mock_client_class.return_value
+        client.iter_search.return_value = iter([])
+
+        fetch_chemrxiv(term="x", date_from="2026-01-01", workspace=ws, update=True)
+
+        assert client.iter_search.call_args.kwargs["date_from"] == "2026-01-01"
+
+    @patch("text_fetch.chemrxiv.ChemrxivClient")
+    def test_item_list_leaves_the_update_date_alone(
+        self, mock_client_class: MagicMock, tmp_path: Path
+    ) -> None:
+        """A list of item IDs isn't a search, so it sets no update date."""
+        from text_fetch.chemrxiv import fetch_chemrxiv
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        mock_client_class.return_value.get_by_id.return_value = None
+
+        fetch_chemrxiv(item_ids=["abc"], workspace=ws)
+
+        assert Workspace.load(ws.path).get_source_record("chemrxiv") is None

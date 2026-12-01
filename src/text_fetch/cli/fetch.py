@@ -49,7 +49,10 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers since last fetch (requires workspace)",
+    help="Only fetch papers that became available since each source's last "
+    "complete fetch (requires workspace). Europe PMC goes by when it received "
+    "the full text, preprint servers by posting date, and PMC skips the papers "
+    "already in the workspace.",
 )
 @click.option(
     "--expand-references",
@@ -490,6 +493,9 @@ def unified_fetch_cmd(
             "source": "unified",
             "config_file": config_file,
             "sources": search_config.sources,
+            # The search as run, after the command's options, so
+            # `workspace update` can repeat it without the file
+            "search_config": search_config.to_dict(),
         }
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 

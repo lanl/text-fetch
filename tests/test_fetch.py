@@ -2154,3 +2154,144 @@ class TestExpansionFromConfig:
         assert second["max_expansion"] is None
         assert first["expand_citations"] is True
         assert first["expand_references"] is False
+
+
+class TestUnifiedUpdate:
+    """--update in a unified fetch (#21, #22)."""
+
+    CONFIG = {"author": "smith j", "sources": ["europepmc"]}
+
+    @staticmethod
+    def _queries(apis) -> list[str]:
+        from urllib.parse import parse_qs, urlsplit
+
+        return [
+            parse_qs(urlsplit(url).query)["query"][0]
+            for url in apis.expansion_requests()
+            if "/search" in url
+        ]
+
+    def test_europepmc_source_filters_on_full_text_date(
+        self, tmp_path: Path, expansion_apis, set_update_date
+    ) -> None:
+        """The config's query gets the update date; it used to be dropped."""
+        from text_fetch.workspace import Workspace
+
+        apis = expansion_apis()
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        config = SearchConfig.from_dict(self.CONFIG)
+
+        unified_fetch(config=config, workspace=ws, email="a@b.org", update=True)
+
+        query = config.to_europepmc_query()
+        assert self._queries(apis) == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+
+    def test_expansion_seed_search_filters_on_full_text_date(
+        self, tmp_path: Path, expansion_apis, set_update_date
+    ) -> None:
+        """An update expands only from the seeds new since the last fetch."""
+        from text_fetch.workspace import Workspace
+
+        apis = expansion_apis()
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        config = SearchConfig.from_dict(self.CONFIG)
+
+        unified_fetch(
+            config=config,
+            workspace=ws,
+            email="a@b.org",
+            expand_references=True,
+            update=True,
+        )
+
+        query = config.to_europepmc_query()
+        assert self._queries(apis) == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+
+    def test_expansion_sets_the_update_date_once_every_paper_is_done(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """A failed expanded paper keeps the old date, so an update finds it.
+
+        Once the plan is fetched in full, the date is when its search ran.
+        """
+        from text_fetch.workspace import Workspace
+
+        apis = expansion_apis()
+        apis.fail_lookup = {"PMC12"}
+        ws = Workspace.init(tmp_path / "ws")
+        config = SearchConfig.from_dict(self.CONFIG)
+        options: dict[str, Any] = {"email": "a@b.org", "expand_references": True}
+
+        first = unified_fetch(config=config, workspace=ws, **options)
+
+        assert first["total_errors"] == 1
+        assert Workspace.load(ws.path).get_source_record("europepmc") is None
+
+        apis.fail_lookup.clear()
+        second = unified_fetch(config=config, workspace=ws, resume=True, **options)
+
+        assert second["total_errors"] == 0
+        plan = ExpansionPlan.from_json(ws.path / ".expansion_plan.json")
+        record = Workspace.load(ws.path).get_source_record("europepmc")
+        assert record is not None and record.last_fetch == plan.created_at
+
+    def test_failed_citation_list_keeps_the_update_date(
+        self, tmp_path: Path, expansion_apis, requests_mock
+    ) -> None:
+        """A plan made while a list failed may miss papers; the date stays."""
+        import re
+
+        from text_fetch.workspace import Workspace
+
+        expansion_apis()
+        requests_mock.get(re.compile(r".*/references.*"), status_code=404)
+        ws = Workspace.init(tmp_path / "ws")
+        config = SearchConfig.from_dict(self.CONFIG)
+
+        stats = unified_fetch(
+            config=config, workspace=ws, email="a@b.org", expand_references=True
+        )
+
+        assert stats["expansion"]["lookup_failed"] == 1
+        assert stats["total_errors"] == 0
+        assert Workspace.load(ws.path).get_source_record("europepmc") is None
+
+    def test_interrupted_update_resumes_the_saved_plan(
+        self, tmp_path: Path, expansion_apis, set_update_date, monkeypatch
+    ) -> None:
+        """The update date doesn't move until the plan is done, so --update
+        --resume searches with the same date and reuses the plan."""
+        from text_fetch.checkpoint import FetchCheckpoint
+        from text_fetch.workspace import Workspace
+
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+        apis = expansion_apis()
+        apis.fail_at = "PMC12"
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01")
+        config = SearchConfig.from_dict(self.CONFIG)
+        options: dict[str, Any] = {
+            "email": "a@b.org",
+            "expand_references": True,
+            "update": True,
+        }
+        with pytest.raises(KeyboardInterrupt):
+            unified_fetch(config=config, workspace=ws, **options)
+        assert Workspace.load(ws.path).get_last_fetch_date("europepmc") == (
+            "2025-06-01"
+        )
+        apis.fail_at = None
+        apis.downloads.clear()
+        before = len(apis.expansion_requests())
+
+        stats = unified_fetch(config=config, workspace=ws, resume=True, **options)
+
+        assert len(apis.expansion_requests()) == before
+        assert apis.downloads == ["PMC12"]
+        assert stats["expansion"]["plan_reused"]
+        plan = ExpansionPlan.from_json(ws.path / ".expansion_plan.json")
+        record = Workspace.load(ws.path).get_source_record("europepmc")
+        assert record is not None and record.last_fetch == plan.created_at

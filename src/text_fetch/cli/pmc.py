@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -50,7 +50,8 @@ def pmc(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers since last fetch (requires workspace)",
+    help="Skip the papers already in the workspace without downloading "
+    "them (requires workspace)",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
@@ -191,11 +192,14 @@ def pmc_fetch(
         raise click.ClickException(stats["search_error"])
     if ws:
         cmd = " ".join(sys.argv)
-        ws_search_config = {
+        ws_search_config: dict[str, Any] = {
             "source": "pmc",
             "query": query,
             "config_file": config_file,
         }
+        if search_config:
+            # So `workspace update` can repeat the search without the file
+            ws_search_config["search_config"] = search_config.to_dict()
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
     # Print summary
