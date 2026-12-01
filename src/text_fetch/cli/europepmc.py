@@ -212,6 +212,7 @@ def europepmc_fetch(
         EuropePMCClient,
         expand_papers,
         fetch_europepmc,
+        resolve_expanded_pmcids,
     )
     from ..workspace import Workspace
 
@@ -493,89 +494,19 @@ def europepmc_fetch(
 
                 timing["expansion"] = time.monotonic() - t_start
 
-                # Look up PMCIDs with tracking by type
-                # Use batch lookup for ~10× speedup
+                # Citation and reference records carry PMIDs, not PMCIDs;
+                # look them up in batches
                 t_lookup_start = time.monotonic()
                 click.echo("\nLooking up PMCIDs...")
-                ref_pmcids: list[str] = []
-                cite_pmcids: list[str] = []
-                refs_no_pmcid = 0
-                cites_no_pmcid = 0
-
-                # First pass: Collect PMIDs needing lookup and papers with PMCIDs
-                pmids_to_lookup: list[str] = []
-                pmid_to_paper_info: dict[str, list[dict]] = {}
-
-                for papers in expansion_result.expanded_papers.values():
-                    for paper in papers:
-                        exp_type = paper.get("_expansion_type", "")
-                        source = paper.get("source", "")
-                        paper_id = paper.get("id")
-
-                        # PMCID already present, or a PMC-source record whose
-                        # ID is the PMCID: normalize and track
-                        raw_pmcid = paper.get("pmcid") or (
-                            paper_id if source == "PMC" else None
-                        )
-                        pmcid_norm = None
-                        if raw_pmcid:
-                            with contextlib.suppress(ValueError):
-                                pmcid_norm = normalize_pmcid(raw_pmcid)
-
-                        if pmcid_norm:
-                            if exp_type == "references":
-                                ref_pmcids.append(pmcid_norm)
-                            elif exp_type == "citations":
-                                cite_pmcids.append(pmcid_norm)
-                            else:
-                                ref_pmcids.append(pmcid_norm)
-                        elif source == "MED" and paper_id:
-                            # Need to look up PMCID: collect for batch lookup
-                            pmid = str(paper_id)
-                            pmids_to_lookup.append(pmid)
-                            if pmid not in pmid_to_paper_info:
-                                pmid_to_paper_info[pmid] = []
-                            pmid_to_paper_info[pmid].append({"exp_type": exp_type})
-                        else:
-                            # No usable ID - count as no PMCID
-                            if exp_type == "references":
-                                refs_no_pmcid += 1
-                            elif exp_type == "citations":
-                                cites_no_pmcid += 1
-                            else:
-                                refs_no_pmcid += 1
-
-                # Batch lookup for MED papers (the slow part - now fast!)
-                if pmids_to_lookup:
-                    click.echo(f"  Batch looking up {len(pmids_to_lookup)} PMIDs...")
-                    pmid_to_article = client.batch_lookup_pmids(pmids_to_lookup)
-
-                    # Map results back
-                    for pmid, paper_infos in pmid_to_paper_info.items():
-                        article = pmid_to_article.get(pmid)
-                        pmcid_found = None
-                        if article and article.pmcid:
-                            with contextlib.suppress(ValueError):
-                                pmcid_found = normalize_pmcid(article.pmcid)
-                        if pmcid_found:
-                            for info in paper_infos:
-                                exp_type = info["exp_type"]
-                                if exp_type == "references":
-                                    ref_pmcids.append(pmcid_found)
-                                elif exp_type == "citations":
-                                    cite_pmcids.append(pmcid_found)
-                                else:
-                                    ref_pmcids.append(pmcid_found)
-                        else:
-                            # PMID not found or no PMCID
-                            for info in paper_infos:
-                                exp_type = info["exp_type"]
-                                if exp_type == "references":
-                                    refs_no_pmcid += 1
-                                elif exp_type == "citations":
-                                    cites_no_pmcid += 1
-                                else:
-                                    refs_no_pmcid += 1
+                resolution = resolve_expanded_pmcids(
+                    client,
+                    expansion_result.all_papers,
+                    exclude={normalize_pmcid(s.pmcid or "") for s in seeds},
+                )
+                ref_pmcids = resolution.by_direction.get("references", [])
+                cite_pmcids = resolution.by_direction.get("citations", [])
+                refs_no_pmcid = resolution.without_pmcid.get("references", 0)
+                cites_no_pmcid = resolution.without_pmcid.get("citations", 0)
 
                 timing["lookup"] = time.monotonic() - t_lookup_start
 
@@ -591,9 +522,14 @@ def europepmc_fetch(
                         f"  Citations:  {len(cite_pmcids):,} downloadable, "
                         f"{cites_no_pmcid:,} without full-text"
                     )
+                if resolution.lookup_failed:
+                    click.echo(
+                        f"  ⚠ {resolution.lookup_failed:,} papers left out "
+                        "because their PMID lookup failed"
+                    )
 
                 # Combine and download
-                all_expanded_pmcids = ref_pmcids + cite_pmcids
+                all_expanded_pmcids = resolution.pmcids
 
                 if all_expanded_pmcids:
                     click.echo(
@@ -624,8 +560,12 @@ def europepmc_fetch(
                             open_access_only=not include_non_oa,
                             verbose=verbose,
                             progress_callback=exp_progress_cb,
+                            resume=resume,
                             email=resolved_email,
                             api_key=resolved_api_key,
+                            # Its own checkpoint, so it doesn't overwrite
+                            # the seeds' or those of `text-fetch fetch`
+                            checkpoint_name="europepmc-command-expanded",
                         )
                     finally:
                         if exp_progress_bar is not None:

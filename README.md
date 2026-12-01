@@ -456,7 +456,9 @@ uv run text-fetch fetch --config-file input/hlavacek.json --expand --out ./outpu
 
 The `pmc` and `europepmc` sources need an NCBI email, set with `--email`, `NCBI_EMAIL`, or `text-fetch.toml`.
 
-Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) applies to the `europepmc` source. The other sources are fetched without it. `--dry-run` previews an expansion before anything is downloaded, so it needs one of those flags and `europepmc` as the only source.
+Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) applies to the `europepmc` source. The other sources are fetched without it. `--dry-run` previews an expansion before anything is downloaded, so it needs expansion turned on, by one of those flags or the config, and `europepmc` as the only source. Answering `y` to the preview fetches the papers it listed, without searching or expanding again.
+
+An expansion saves its plan, the PMC IDs of the seed and expanded papers, to `.expansion_plan.json` at the top of the output directory or workspace before downloading. If the fetch is interrupted, run the same command with `--resume`: it fetches the saved plan, if it was made for the same search and expansion settings, and skips the papers already saved. Once every paper in the plan is saved, the plan records `fetched_at` and `--resume` searches and expands again. Until then, `--resume` keeps retrying the papers that failed, such as ones whose full text NCBI doesn't have; run without `--resume` to search and expand again. `--from-plan` with `--resume` resumes a plan you name.
 
 **Config options:**
 - `name` / `description` - Metadata for the search
@@ -469,6 +471,11 @@ Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) app
 - PMC applies the limit to matching PubMed IDs before looking up full text. Its summary reports how many IDs were selected out of all matches. arXiv serves the first 10,000 results per query. For a broader search, split the query by date.
 - `open_access_only` - Only fetch open access articles (default: true)
 - `deduplicate_by_doi` - Remove duplicates across sources (default: true)
+- `expand_references` / `expand_citations` - Expand the `europepmc` results by following references or citations (default: false). `--expand-references`, `--expand-citations` and `--expand` turn them on for one run, and `--no-expand` turns both off.
+- `expansion_depth` - Number of expansion hops (default: 1). `--expansion-depth` overrides it.
+- `max_expansion` - Maximum number of expanded papers. Omit it or use `0` for unlimited. `--max-expansion N` or `--max-expansion all` overrides it.
+
+The expansion settings used are saved in the run's `manifest.json` and in the config embedded by `--tarball`, so `--from-tarball` repeats the same expansion.
 
 For `biorxiv` and `medrxiv`, a config with an author or keywords searches
 Europe PMC's preprint index for that server. Keywords match the title or
@@ -805,7 +812,7 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
-- **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. Citation expansion (`--expand`) doesn't resume yet.
+- **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. With citation expansion, `text-fetch fetch --resume` also reuses the saved expansion plan instead of expanding again.
 - **Per-source tracking** - Each source tracks its last fetch date independently
 - **Config validation** - Changing search criteria resets the checkpoint
 - **Workspace integration** - `--update` requires `--workspace` for date tracking

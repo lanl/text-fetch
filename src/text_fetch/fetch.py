@@ -66,6 +66,13 @@ class ExpansionPlan:
     # Statistics (for display)
     stats: dict = field(default_factory=dict)
 
+    # When every paper in the plan was fetched (ISO timestamp), or None. A
+    # fetched plan isn't reused by --resume.
+    fetched_at: str | None = None
+
+    # The file the plan was saved to or loaded from (not serialized)
+    path: Path | None = field(default=None, repr=False, compare=False)
+
     @classmethod
     def from_json(cls, path: Path) -> ExpansionPlan:
         """Load expansion plan from JSON file.
@@ -84,6 +91,8 @@ class ExpansionPlan:
             expanded_pmcids=_valid_pmcids(data["expanded_pmcids"]),
             expansion_config=data.get("expansion_config", {}),
             stats=data.get("stats", {}),
+            fetched_at=data.get("fetched_at"),
+            path=path,
         )
 
     def to_json(self) -> str:
@@ -99,6 +108,7 @@ class ExpansionPlan:
                 "expanded_pmcids": self.expanded_pmcids,
                 "expansion_config": self.expansion_config,
                 "stats": self.stats,
+                "fetched_at": self.fetched_at,
             },
             indent=2,
         )
@@ -115,6 +125,7 @@ class ExpansionPlan:
         output_dir.mkdir(parents=True, exist_ok=True)
         plan_path = output_dir / ".expansion_plan.json"
         plan_path.write_text(self.to_json())
+        self.path = plan_path
         return plan_path
 
     @property
@@ -134,9 +145,9 @@ def unified_fetch(
     progress_callback: Callable[[str, str, int, int], None] | None = None,
     resume: bool = False,
     update: bool = False,
-    expand_references: bool = False,
-    expand_citations: bool = False,
-    expansion_depth: int = 1,
+    expand_references: bool | None = None,
+    expand_citations: bool | None = None,
+    expansion_depth: int | None = None,
     max_expansion: int | None = None,
     dry_run: bool = False,
     expansion_plan: ExpansionPlan | None = None,
@@ -148,6 +159,12 @@ def unified_fetch(
     expansion and the other sources are fetched without it. Outside a
     workspace, each source's files go in a folder named for the source.
 
+    An expansion first saves its plan, the seed and expanded PMC IDs, as
+    ``.expansion_plan.json`` at the top of the output directory or
+    workspace. With ``resume``, a saved plan made for the same search and
+    expansion settings is fetched instead of searching and expanding again,
+    and each paper already saved is skipped.
+
     Args:
         config: SearchConfig with sources and query parameters.
         output_dir: Base output directory (used if workspace is None).
@@ -158,16 +175,24 @@ def unified_fetch(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(source, id, current, total).
         resume: Resume from checkpoints for interrupted fetches.
-        update: Only fetch papers since last fetch (requires workspace).
+        update: Only fetch papers since last fetch (requires workspace). It
+            doesn't change which papers an expansion plan lists.
         expand_references: Expand by following references (europepmc only).
+            None uses the config's ``expand_references``.
         expand_citations: Expand by following citations (europepmc only).
-        expansion_depth: Number of expansion hops (default: 1).
-        max_expansion: Cap on total expanded papers (None = unlimited).
+            None uses the config's ``expand_citations``.
+        expansion_depth: Number of expansion hops. None uses the config's
+            ``expansion_depth``.
+        max_expansion: Cap on total expanded papers; 0 means unlimited. None
+            uses the config's ``max_expansion``, or no cap for a plan without
+            a config. A plan's expanded papers are cut to the cap.
         dry_run: If True, preview the europepmc expansion and save a plan
             without downloading. Needs expand_references or
             expand_citations, europepmc as the only source, and no
             expansion_plan.
-        expansion_plan: Pre-computed expansion plan (skips expansion analysis).
+        expansion_plan: Pre-computed expansion plan. Its papers are fetched
+            for the europepmc source without searching or expanding. Without
+            a config, only the plan is fetched.
 
     Returns:
         Statistics dict with per-source stats and deduplication info.
@@ -175,20 +200,21 @@ def unified_fetch(
 
     Raises:
         ValueError: If config is missing, if dry_run is set for a fetch it
-            can't preview, or if expansion_plan is given without an email.
+            can't preview, or if expansion_plan is given without an email or
+            with a config that has no europepmc source.
         requests.RequestException: If dry_run is set and the Europe PMC seed
             search fails. In a fetch, a failed search is recorded for its
             source instead.
     """
-    has_expansion = expand_references or expand_citations
-
-    # If expansion_plan provided, use it directly (skip expansion analysis)
-    if expansion_plan:
+    if expansion_plan is not None:
         if dry_run:
             raise ValueError(
                 "dry_run can't be used with expansion_plan, which is fetched as given"
             )
         _require_ncbi_email(email)
+
+    # A plan without a config: fetch just the plan
+    if expansion_plan is not None and config is None:
         output_path = Path(output_dir) if output_dir else Path(".")
         output_path.mkdir(parents=True, exist_ok=True)
         return _fetch_from_expansion_plan(
@@ -200,6 +226,7 @@ def unified_fetch(
             verbose=verbose,
             progress_callback=progress_callback,
             max_expansion=max_expansion,
+            resume=resume,
         )
 
     # Require config for non-plan mode
@@ -207,6 +234,20 @@ def unified_fetch(
         raise ValueError("config is required when expansion_plan is not provided")
 
     sources = config.sources or ["pmc"]  # Default to PMC
+    if expansion_plan is not None and "europepmc" not in sources:
+        raise ValueError("expansion_plan needs the europepmc source")
+
+    # An argument overrides the config's expansion setting
+    if expand_references is None:
+        expand_references = config.expand_references
+    if expand_citations is None:
+        expand_citations = config.expand_citations
+    if expansion_depth is None:
+        expansion_depth = config.expansion_depth
+    if max_expansion is None:
+        max_expansion = config.max_expansion
+    max_expansion = max_expansion or None  # 0 means unlimited
+    has_expansion = expand_references or expand_citations
 
     # A dry run can only preview a Europe PMC expansion. Anything else
     # would download in full, so refuse it before touching the disk.
@@ -252,7 +293,8 @@ def unified_fetch(
     if dry_run:
         expansion_result = _handle_europepmc_expansion(
             config=config,
-            output_dir=output_path,
+            output_dir=output_path if workspace else output_path / "europepmc",
+            plan_dir=output_path,
             workspace=workspace,
             email=email,
             api_key=api_key,
@@ -263,6 +305,7 @@ def unified_fetch(
             dry_run=True,
             verbose=verbose,
             progress_callback=progress_callback,
+            resume=resume,
         )
         return {
             "dry_run": True,
@@ -276,10 +319,11 @@ def unified_fetch(
         source_dir = output_path if workspace else (output_path / source)
 
         try:
-            if source == "europepmc" and has_expansion:
+            if source == "europepmc" and (has_expansion or expansion_plan):
                 expansion_result = _handle_europepmc_expansion(
                     config=config,
                     output_dir=source_dir,
+                    plan_dir=output_path,
                     workspace=workspace,
                     email=email,
                     api_key=api_key,
@@ -290,7 +334,10 @@ def unified_fetch(
                     dry_run=False,
                     verbose=verbose,
                     progress_callback=progress_callback,
+                    resume=resume,
+                    expansion_plan=expansion_plan,
                 )
+                pmcid_lookup = expansion_result.get("pmcid_lookup", {})
                 stats["expansion"] = {
                     "expand_references": expand_references,
                     "expand_citations": expand_citations,
@@ -301,6 +348,9 @@ def unified_fetch(
                     "lookup_failed": expansion_result.get("expansion_stats", {}).get(
                         "lookup_failed", 0
                     ),
+                    "without_pmcid": pmcid_lookup.get("without_pmcid", 0),
+                    "pmid_lookup_failed": pmcid_lookup.get("lookup_failed", 0),
+                    "plan_reused": expansion_result.get("plan_reused"),
                 }
                 source_stats = _expansion_source_stats(expansion_result)
             else:
@@ -354,6 +404,18 @@ def _require_ncbi_email(email: str | None) -> None:
         )
 
 
+# Counts of a Europe PMC fetch that an expansion reports for its seed and
+# expanded papers (as seeds_<count> and expanded_<count>)
+_FETCH_COUNTS = (
+    "fetched",
+    "valid",
+    "incomplete",
+    "errors",
+    "duplicates_skipped",
+    "resumed_from",
+)
+
+
 def _expansion_source_stats(result: dict[str, Any]) -> dict[str, Any]:
     """Europe PMC source stats for a fetch with expansion.
 
@@ -362,7 +424,7 @@ def _expansion_source_stats(result: dict[str, Any]) -> dict[str, Any]:
     """
     stats: dict[str, Any] = {
         key: result.get(f"seeds_{key}", 0) + result.get(f"expanded_{key}", 0)
-        for key in ("fetched", "valid", "incomplete", "errors", "duplicates_skipped")
+        for key in _FETCH_COUNTS
     }
     for group in ("seeds", "expanded"):
         for key in ("fetched", "valid"):
@@ -476,9 +538,18 @@ def _fetch_from_source(
         raise ValueError(f"Unknown source: {source}")
 
 
+# Checkpoints of an expansion fetch: the seeds and the expanded papers are
+# fetched in two steps, each resumed from its own checkpoint
+_SEEDS_CHECKPOINT = "europepmc-seeds"
+_EXPANDED_CHECKPOINT = "europepmc-expanded"
+
+_PLAN_FILENAME = ".expansion_plan.json"
+
+
 def _handle_europepmc_expansion(
     config: SearchConfig,
     output_dir: Path,
+    plan_dir: Path,
     workspace: Workspace | None,
     email: str | None,
     api_key: str | None,
@@ -489,16 +560,23 @@ def _handle_europepmc_expansion(
     dry_run: bool,
     verbose: bool,
     progress_callback: Callable[[str, str, int, int], None] | None,
+    resume: bool = False,
+    expansion_plan: ExpansionPlan | None = None,
 ) -> dict[str, Any]:
     """Handle Europe PMC fetch with citation/reference expansion.
 
-    This implements a two-phase fetch:
-    1. Fetch seed papers from the search query
-    2. Expand via citations/references to discover related papers
+    The fetch follows an expansion plan: the one given, or with ``resume``
+    the one saved in ``plan_dir`` if it was made for the same search and
+    settings and not yet fetched in full. Otherwise the seed papers are
+    searched for and expanded via citations and references, and the new
+    plan is saved in ``plan_dir`` before anything is downloaded. Then the
+    plan's seed papers and expanded papers are fetched. Once every paper is
+    done, the saved plan is marked as fetched.
 
     Args:
         config: Search configuration.
-        output_dir: Output directory.
+        output_dir: Output directory for the downloaded papers.
+        plan_dir: Directory of the plan file, ``.expansion_plan.json``.
         workspace: Optional workspace.
         email: NCBI email for PMC downloads.
         api_key: NCBI API key.
@@ -509,6 +587,9 @@ def _handle_europepmc_expansion(
         dry_run: If True, return preview without fetching.
         verbose: Verbose logging.
         progress_callback: Progress callback.
+        resume: Reuse a matching saved plan, and resume each download step
+            from its checkpoint.
+        expansion_plan: Plan to fetch instead of searching and expanding.
 
     Returns:
         Dictionary with expansion statistics.
@@ -518,23 +599,90 @@ def _handle_europepmc_expansion(
             comes first, so no search or expansion is wasted.
         requests.RequestException: If a page of the seed search fails.
     """
+    if not dry_run:
+        _require_ncbi_email(email)
+
+    query = config.to_europepmc_query()
+    expansion_config = {
+        "expand_references": expand_references,
+        "expand_citations": expand_citations,
+        "depth": expansion_depth,
+        "max_expansion": max_expansion,
+        # The seed search's limit
+        "max_results": config.result_limit("europepmc"),
+    }
+    plan_path = plan_dir / _PLAN_FILENAME
+
+    plan = expansion_plan
+    plan_reused = None
+    if plan is None and resume:
+        plan = _load_matching_plan(plan_path, query, expansion_config)
+        if plan is not None:
+            plan_reused = str(plan_path)
+            logger.info("Using the expansion plan saved in %s", plan_path)
+    if plan is None:
+        plan = _build_expansion_plan(
+            config=config,
+            query=query,
+            expansion_config=expansion_config,
+            verbose=verbose,
+            progress_callback=progress_callback,
+        )
+        # Saved before downloading, so an interrupted fetch can resume it
+        plan.save(plan_dir)
+        if verbose:
+            logger.info("Expansion plan saved: %s", plan_path)
+
+    result = _plan_preview(plan)
+    result["plan_reused"] = plan_reused
+    if dry_run:
+        result["expansion_plan"] = plan
+        result["plan_saved"] = str(plan_path)
+        return result
+
+    fetch_stats = _fetch_plan_papers(
+        plan=plan,
+        output_dir=output_dir,
+        workspace=workspace,
+        email=email,
+        api_key=api_key,
+        verbose=verbose,
+        progress_callback=progress_callback,
+        resume=resume,
+        max_expansion=max_expansion,
+    )
+    if fetch_stats.pop("complete"):
+        _mark_plan_fetched(plan)
+    result.update(fetch_stats)
+    return result
+
+
+def _build_expansion_plan(
+    config: SearchConfig,
+    query: str,
+    expansion_config: dict[str, Any],
+    verbose: bool,
+    progress_callback: Callable[[str, str, int, int], None] | None,
+) -> ExpansionPlan:
+    """Search for the seed papers, expand them, and list what to fetch.
+
+    Expanded papers are listed by PMC ID, looked up from their PMIDs where
+    the citation and reference records have none.
+
+    Raises:
+        requests.RequestException: If a page of the seed search fails.
+    """
     import requests
 
     from .europepmc import (
         EuropePMCArticle,
         EuropePMCClient,
         expand_papers,
-        fetch_europepmc,
+        resolve_expanded_pmcids,
     )
 
-    if not dry_run:
-        _require_ncbi_email(email)
-
     client = EuropePMCClient()
-    query = config.to_europepmc_query()
-
-    # Get source-specific max_results
-    max_results = config.result_limit("europepmc")
+    max_results = expansion_config["max_results"]
 
     def search_page(
         cursor: str = "*",
@@ -599,15 +747,6 @@ def _handle_europepmc_expansion(
     # Each PMCID once (the same seed can be listed twice)
     seed_pmcids = list(dict.fromkeys(valid_seed_pmcids))
 
-    seed_stats = {
-        "query": query,
-        "articles_found": len(seeds),
-        "with_pmcid": len(seeds_with_pmcid),
-        "invalid_pmcid": len(seeds_with_pmcid) - len(valid_seed_pmcids),
-        # Distinct valid PMCIDs: what the seed fetch will request
-        "downloadable": len(seed_pmcids),
-    }
-
     if verbose:
         logger.info(
             "Found %d seeds, %d with PMCIDs",
@@ -619,9 +758,9 @@ def _handle_europepmc_expansion(
     if verbose:
         logger.info(
             "Expanding: refs=%s, cites=%s, depth=%d",
-            expand_references,
-            expand_citations,
-            expansion_depth,
+            expansion_config["expand_references"],
+            expansion_config["expand_citations"],
+            expansion_config["depth"],
         )
 
     # Wrap progress callback for expansion
@@ -646,126 +785,247 @@ def _handle_europepmc_expansion(
     expansion_result = expand_papers(
         client=client,
         seeds=valid_seeds,
-        expand_references=expand_references,
-        expand_citations=expand_citations,
-        depth=expansion_depth,
-        max_expansion=max_expansion,
+        expand_references=expansion_config["expand_references"],
+        expand_citations=expansion_config["expand_citations"],
+        depth=expansion_config["depth"],
+        max_expansion=expansion_config["max_expansion"],
         progress_callback=expansion_progress,
     )
 
-    # Extract expanded PMCIDs from expansion_result
-    expanded_pmcids_list = _valid_pmcids(
-        [
-            paper.get("pmcid")
-            for papers in expansion_result.expanded_papers.values()
-            for paper in papers
-            if paper.get("pmcid")
-        ]
+    # Phase 3: Find each expanded paper's PMCID. Citation and reference
+    # records carry a PMID or other ID, rarely a PMCID.
+    resolution = resolve_expanded_pmcids(
+        client, expansion_result.all_papers, exclude=seed_pmcids
     )
+    if verbose:
+        logger.info(
+            "%d expanded papers have a PMCID; %d have none",
+            len(resolution.pmcids),
+            resolution.total_without_pmcid,
+        )
+    if resolution.lookup_failed:
+        logger.warning(
+            "PMID lookup failed for %d expanded papers; they are left out",
+            resolution.lookup_failed,
+        )
 
-    # Remove duplicates while preserving order
-    seen_ids: set[str] = set(seed_pmcids)
-    unique_expanded_for_plan: list[str] = []
-    for pmcid in expanded_pmcids_list:
-        if pmcid not in seen_ids:
-            seen_ids.add(pmcid)
-            unique_expanded_for_plan.append(pmcid)
-
-    # Build ExpansionPlan for persistence
-    expansion_config_dict = {
-        "expand_references": expand_references,
-        "expand_citations": expand_citations,
-        "depth": expansion_depth,
-        "max_expansion": max_expansion,
-    }
-
-    plan = ExpansionPlan(
+    return ExpansionPlan(
         created_at=datetime.now(UTC).isoformat(),
         text_fetch_version=__version__,
         config_file=str(config.source_path or ""),
         query=query,
         sources=["europepmc"],
         seed_pmcids=seed_pmcids,
-        expanded_pmcids=unique_expanded_for_plan,
-        expansion_config=expansion_config_dict,
+        expanded_pmcids=resolution.pmcids,
+        expansion_config=expansion_config,
         stats={
             "seeds_found": len(seeds),
             "seeds_with_pmcid": len(seeds_with_pmcid),
+            "invalid_seed_pmcids": len(seeds_with_pmcid) - len(valid_seed_pmcids),
             "expansion_stats": expansion_result.expansion_stats,
             "seed_coverage": expansion_result.seed_coverage,
             "layers": expansion_result.layers,
+            "pmcid_lookup": {
+                "downloadable": len(resolution.pmcids),
+                "already_listed": resolution.already_listed,
+                "without_pmcid": resolution.total_without_pmcid,
+                "lookup_failed": resolution.lookup_failed,
+            },
         },
     )
 
-    # Build dry-run result
-    if dry_run:
-        # Save plan to output directory
-        plan_path = plan.save(output_dir)
+
+def _load_matching_plan(
+    path: Path, query: str, expansion_config: dict[str, Any]
+) -> ExpansionPlan | None:
+    """Load the saved plan if it was made for this search and settings.
+
+    Returns:
+        The plan, or None if there is none, it can't be read, it was made
+        for another query or other expansion settings, or it was already
+        fetched in full.
+    """
+    if not path.is_file():
+        return None
+    try:
+        plan = ExpansionPlan.from_json(path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Can't read expansion plan %s, expanding again: %s", path, exc)
+        return None
+    if (
+        plan.query != query
+        or plan.sources != ["europepmc"]
+        or plan.expansion_config != expansion_config
+    ):
+        logger.warning(
+            "Expansion plan %s was made for another search or other "
+            "settings; expanding again",
+            path,
+        )
+        return None
+    if plan.fetched_at:
+        logger.info(
+            "Expansion plan %s was fetched in full on %s; expanding again",
+            path,
+            plan.fetched_at,
+        )
+        return None
+    return plan
+
+
+def _mark_plan_fetched(plan: ExpansionPlan) -> None:
+    """Record in the plan's file that every paper in it was fetched.
+
+    A later ``--resume`` then searches and expands again, as it would for
+    any finished fetch. Nothing is written for a plan that has no file, or
+    whose file now holds another plan.
+    """
+    path = plan.path
+    if path is None:
+        return
+    try:
+        saved = ExpansionPlan.from_json(path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if saved.created_at != plan.created_at:
+        return
+    saved.fetched_at = datetime.now(UTC).isoformat()
+    path.write_text(saved.to_json())
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    """The value if it is a dict (a hand-edited plan may hold anything)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _count(value: Any) -> int:
+    """The value if it is a nonnegative count, otherwise 0."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _plan_preview(plan: ExpansionPlan) -> dict[str, Any]:
+    """Summarize a plan for the dry-run report and the fetch stats."""
+    stats = _dict(plan.stats)
+    seeds_with_pmcid = _count(stats.get("seeds_with_pmcid"))
+    layers = stats.get("layers")
+    return {
+        "seed_stats": {
+            "query": plan.query,
+            "articles_found": _count(stats.get("seeds_found")),
+            "with_pmcid": seeds_with_pmcid,
+            "invalid_pmcid": _count(stats.get("invalid_seed_pmcids")),
+            # Distinct valid PMCIDs: what the seed fetch will request
+            "downloadable": len(plan.seed_pmcids),
+        },
+        "expansion_config": plan.expansion_config,
+        "seed_coverage": _dict(stats.get("seed_coverage")),
+        "expansion_stats": _dict(stats.get("expansion_stats")),
+        "layers": layers if isinstance(layers, list) else [],
+        "pmcid_lookup": {
+            **_dict(stats.get("pmcid_lookup")),
+            "downloadable": len(plan.expanded_pmcids),
+        },
+    }
+
+
+def _fetch_plan_papers(
+    plan: ExpansionPlan,
+    output_dir: Path,
+    workspace: Workspace | None,
+    email: str | None,
+    api_key: str | None,
+    verbose: bool,
+    progress_callback: Callable[[str, str, int, int], None] | None,
+    resume: bool = False,
+    max_expansion: int | None = None,
+) -> dict[str, Any]:
+    """Fetch a plan's seed papers, then its expanded papers.
+
+    Each step has its own checkpoint. Both are kept until every paper in
+    the plan is done, so ``resume`` skips the papers already saved in
+    either step and retries the rest.
+
+    Args:
+        plan: Expansion plan to fetch.
+        output_dir: Output directory (used if workspace is None).
+        workspace: Optional workspace for deduplication.
+        email: NCBI email for PMC downloads.
+        api_key: NCBI API key.
+        verbose: Verbose logging.
+        progress_callback: Progress callback.
+        resume: Resume each step from its checkpoint.
+        max_expansion: Fetch at most this many of the expanded papers.
+
+    Returns:
+        ``seeds_*`` and ``expanded_*`` counts, ``total_unique``, and
+        ``complete``: whether every paper was done.
+    """
+    from .checkpoint import clear_checkpoint
+    from .europepmc import fetch_europepmc
+
+    expanded_pmcids = plan.expanded_pmcids
+    if max_expansion and len(expanded_pmcids) > max_expansion:
         if verbose:
-            logger.info("Expansion plan saved: %s", plan_path)
+            logger.info(
+                "Limiting expanded papers from %d to %d (--max-expansion)",
+                len(expanded_pmcids),
+                max_expansion,
+            )
+        expanded_pmcids = expanded_pmcids[:max_expansion]
 
-        return {
-            "seed_stats": seed_stats,
-            "expansion_config": expansion_config_dict,
-            "seed_coverage": expansion_result.seed_coverage,
-            "expansion_stats": expansion_result.expansion_stats,
-            "layers": expansion_result.layers,
-            "expansion_plan": plan,
-            "plan_saved": str(plan_path),
-        }
-
-    # Phase 3: Fetch seed papers
-    if verbose:
-        logger.info("Fetching %d seed papers...", len(seeds_with_pmcid))
-
-    # Pass the seeds as found, so fetch_europepmc counts a malformed PMCID
-    # as an error (conservation: seeds = fetched + duplicates + errors)
-    seed_fetch_stats = fetch_europepmc(
-        pmcids=[s.pmcid for s in seeds_with_pmcid if s.pmcid],
-        output_dir=output_dir,
-        workspace=workspace,
-        verbose=verbose,
-        progress_callback=_wrap_callback(progress_callback, "europepmc"),
-        email=email,
-        api_key=api_key,
-    )
-
-    # Phase 4: Fetch expanded papers (the same list the plan holds)
-    unique_expanded = unique_expanded_for_plan
-
-    if verbose:
-        logger.info("Fetching %d expanded papers...", len(unique_expanded))
-
-    expanded_fetch_stats: dict[str, Any] = {"fetched": 0, "valid": 0}
-    if unique_expanded:
-        expanded_fetch_stats = fetch_europepmc(
-            pmcids=unique_expanded,
+    def fetch(pmcids: list[str], checkpoint_name: str) -> dict[str, Any]:
+        # No update: it doesn't change a list of PMC IDs, and its date would
+        # make a resumed step's checkpoint look out of date
+        return fetch_europepmc(
+            pmcids=pmcids,
             output_dir=output_dir,
             workspace=workspace,
             verbose=verbose,
             progress_callback=_wrap_callback(progress_callback, "europepmc"),
+            resume=resume,
             email=email,
             api_key=api_key,
+            checkpoint_name=checkpoint_name,
+            keep_checkpoint=True,
         )
 
-    return {
-        "seed_stats": seed_stats,
-        "seeds_fetched": seed_fetch_stats.get("fetched", 0),
-        "seeds_valid": seed_fetch_stats.get("valid", 0),
-        "seeds_incomplete": seed_fetch_stats.get("incomplete", 0),
-        "seeds_errors": seed_fetch_stats.get("errors", 0),
-        "seeds_duplicates_skipped": seed_fetch_stats.get("duplicates_skipped", 0),
-        "expanded_fetched": expanded_fetch_stats.get("fetched", 0),
-        "expanded_valid": expanded_fetch_stats.get("valid", 0),
-        "expanded_incomplete": expanded_fetch_stats.get("incomplete", 0),
-        "expanded_errors": expanded_fetch_stats.get("errors", 0),
-        "expanded_duplicates_skipped": expanded_fetch_stats.get(
-            "duplicates_skipped", 0
-        ),
-        "total_unique": len(seed_pmcids) + len(unique_expanded),
-        "expansion_stats": expansion_result.expansion_stats,
-        "seed_coverage": expansion_result.seed_coverage,
+    if verbose:
+        logger.info("Fetching %d seed papers...", len(plan.seed_pmcids))
+    seed_stats = fetch(plan.seed_pmcids, _SEEDS_CHECKPOINT)
+
+    if verbose:
+        logger.info("Fetching %d expanded papers...", len(expanded_pmcids))
+    expanded_stats: dict[str, Any] = {"fetched": 0, "valid": 0}
+    if expanded_pmcids:
+        expanded_stats = fetch(expanded_pmcids, _EXPANDED_CHECKPOINT)
+
+    # Both checkpoints go once every paper is done. An error (such as a
+    # failed lookup, which leaves the paper out of the step's checkpoint)
+    # means a paper isn't.
+    complete = not any(
+        step.get("unfinished") or step.get("errors")
+        for step in (seed_stats, expanded_stats)
+    )
+    if complete:
+        checkpoint_dir = workspace.path if workspace else output_dir
+        clear_checkpoint(checkpoint_dir, _SEEDS_CHECKPOINT)
+        clear_checkpoint(checkpoint_dir, _EXPANDED_CHECKPOINT)
+
+    # Seeds whose PMCID was malformed were left out of the plan; each one
+    # is a paper that couldn't be fetched
+    invalid_seeds = _count(_dict(plan.stats).get("invalid_seed_pmcids"))
+
+    result: dict[str, Any] = {
+        "total_unique": len(plan.seed_pmcids) + len(expanded_pmcids),
+        "complete": complete,
     }
+    for group, group_stats in (("seeds", seed_stats), ("expanded", expanded_stats)):
+        for key in _FETCH_COUNTS:
+            result[f"{group}_{key}"] = group_stats.get(key, 0)
+    result["seeds_errors"] += invalid_seeds
+    return result
 
 
 def _fetch_from_expansion_plan(
@@ -777,6 +1037,7 @@ def _fetch_from_expansion_plan(
     verbose: bool,
     progress_callback: Callable[[str, str, int, int], None] | None,
     max_expansion: int | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Fetch papers using pre-computed expansion plan.
 
@@ -792,79 +1053,35 @@ def _fetch_from_expansion_plan(
         verbose: Verbose logging.
         progress_callback: Progress callback.
         max_expansion: Override max expansion limit (truncates expanded list).
+        resume: Resume from the checkpoints of an interrupted fetch.
 
     Returns:
         Statistics dictionary.
     """
-    from .europepmc import fetch_europepmc
-
-    # Apply max_expansion override if specified
-    expanded_pmcids = plan.expanded_pmcids
-    if max_expansion and len(expanded_pmcids) > max_expansion:
-        if verbose:
-            logger.info(
-                "Limiting expanded papers from %d to %d (--max-expansion)",
-                len(expanded_pmcids),
-                max_expansion,
-            )
-        expanded_pmcids = expanded_pmcids[:max_expansion]
-
-    # Fetch seed papers
-    if verbose:
-        logger.info("Fetching %d seed papers from plan...", len(plan.seed_pmcids))
-
-    seed_stats = fetch_europepmc(
-        pmcids=plan.seed_pmcids,
+    result = _fetch_plan_papers(
+        plan=plan,
         output_dir=output_dir,
         workspace=workspace,
-        verbose=verbose,
-        progress_callback=_wrap_callback(progress_callback, "europepmc"),
         email=email,
         api_key=api_key,
+        verbose=verbose,
+        progress_callback=progress_callback,
+        resume=resume,
+        max_expansion=max_expansion,
     )
-
-    # Fetch expanded papers
-    if verbose:
-        logger.info("Fetching %d expanded papers from plan...", len(expanded_pmcids))
-
-    expanded_stats: dict[str, Any] = {"fetched": 0, "valid": 0}
-    if expanded_pmcids:
-        expanded_stats = fetch_europepmc(
-            pmcids=expanded_pmcids,
-            output_dir=output_dir,
-            workspace=workspace,
-            verbose=verbose,
-            progress_callback=_wrap_callback(progress_callback, "europepmc"),
-            email=email,
-            api_key=api_key,
-        )
-
-    total_fetched = seed_stats.get("fetched", 0) + expanded_stats.get("fetched", 0)
-    total_valid = seed_stats.get("valid", 0) + expanded_stats.get("valid", 0)
-    total_incomplete = seed_stats.get("incomplete", 0) + expanded_stats.get(
-        "incomplete", 0
-    )
-    total_errors = seed_stats.get("errors", 0) + expanded_stats.get("errors", 0)
-    dupes_skipped = seed_stats.get("duplicates_skipped", 0) + expanded_stats.get(
-        "duplicates_skipped", 0
-    )
+    if result.pop("complete"):
+        _mark_plan_fetched(plan)
+    source_stats = _expansion_source_stats(result)
 
     return {
         "sources": ["europepmc"],
-        "per_source": {
-            "europepmc": {
-                "seeds_fetched": seed_stats.get("fetched", 0),
-                "seeds_valid": seed_stats.get("valid", 0),
-                "expanded_fetched": expanded_stats.get("fetched", 0),
-                "expanded_valid": expanded_stats.get("valid", 0),
-            }
-        },
-        "total_fetched": total_fetched,
-        "total_valid": total_valid,
-        "total_incomplete": total_incomplete,
-        "total_errors": total_errors,
+        "per_source": {"europepmc": source_stats},
+        "total_fetched": source_stats["fetched"],
+        "total_valid": source_stats["valid"],
+        "total_incomplete": source_stats["incomplete"],
+        "total_errors": source_stats["errors"],
         "duplicates_removed": 0,
-        "duplicates_skipped": dupes_skipped,
+        "duplicates_skipped": source_stats["duplicates_skipped"],
         "from_plan": True,
         "plan_file": plan.config_file,
     }

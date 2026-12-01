@@ -1716,3 +1716,273 @@ class TestHelpCommand:
 
         assert result.exit_code == 0
         assert "--config-file" in result.output
+
+
+class TestFetchExpansionSettings:
+    """The config's expansion settings are used, flags override them, and
+    the archive records what was run (#25)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch, tmp_path: Path, requests_mock) -> None:
+        """Run in tmp_path, with every unmocked request refused."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+
+    @staticmethod
+    def _config(**fields) -> str:
+        Path("search.json").write_text(
+            json.dumps({"author": "x", "sources": ["europepmc"], **fields})
+        )
+        return "search.json"
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], (False, True, 3, 9)),
+            (["--expand-references"], (True, True, 3, 9)),
+            (["--expansion-depth", "1", "--max-expansion", "4"], (False, True, 1, 4)),
+            (["--max-expansion", "all"], (False, True, 3, None)),
+            (["--no-expand"], (False, False, 3, 9)),
+        ],
+        ids=["config", "flag-adds-references", "flags-override", "max-all", "off"],
+    )
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_flags_override_the_config(
+        self,
+        mock_fetch: MagicMock,
+        runner: CliRunner,
+        flags: list[str],
+        expected: tuple,
+    ) -> None:
+        """unified_fetch gets the config with the effective settings."""
+        mock_fetch.return_value = {
+            "per_source": {},
+            "total_fetched": 0,
+            "total_valid": 0,
+            "total_incomplete": 0,
+            "duplicates_removed": 0,
+        }
+        config = self._config(expand_citations=True, expansion_depth=3, max_expansion=9)
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", config, "--email", "a@b.org", "--out", "o"]
+            + flags,
+        )
+
+        assert result.exit_code == 0, result.output
+        search_config = mock_fetch.call_args.kwargs["config"]
+        assert (
+            search_config.expand_references,
+            search_config.expand_citations,
+            search_config.expansion_depth,
+            search_config.max_expansion,
+        ) == expected
+
+    def test_no_expand_with_expand_is_refused(self, runner: CliRunner) -> None:
+        """--no-expand and an expansion flag contradict each other."""
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", self._config(), "--expand", "--no-expand"]
+            + ["--email", "a@b.org", "--out", "o"],
+        )
+
+        assert result.exit_code == 2
+        assert "--no-expand can't be used with --expand" in result.output
+
+    def test_zero_depth_is_refused(self, runner: CliRunner) -> None:
+        """--expansion-depth 0 would expand nothing, so it's a usage error."""
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", self._config(), "--expand"]
+            + ["--expansion-depth", "0", "--email", "a@b.org", "--out", "o"],
+        )
+
+        assert result.exit_code == 2
+        assert "--expansion-depth" in result.output
+
+    def test_archive_replays_the_expansion(
+        self, runner: CliRunner, expansion_apis
+    ) -> None:
+        """--from-tarball repeats the expansion the archive was made with."""
+        from text_fetch.common import extract_search_config_from_tarball
+
+        apis = expansion_apis()
+        first = runner.invoke(
+            cli,
+            ["fetch", "--config-file", self._config(), "--expand-references"]
+            + ["--max-expansion", "7", "--email", "a@b.org", "--out", "o"]
+            + ["--tarball"],
+        )
+        embedded = extract_search_config_from_tarball(Path("o/unified_corpus.tar.gz"))
+        apis.downloads.clear()
+        second = runner.invoke(
+            cli,
+            ["fetch", "--from-tarball", "o/unified_corpus.tar.gz"]
+            + ["--email", "a@b.org", "--out", "o2"],
+        )
+
+        assert first.exit_code == 0, first.output
+        assert second.exit_code == 0, second.output
+        assert embedded is not None
+        assert embedded["expand_references"] is True
+        assert embedded["max_expansion"] == 7
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        assert Path("o2", "europepmc", "valid", "PMC11.xml").is_file()
+
+
+class TestDryRunThenFetch:
+    """Confirming a dry run fetches the plan it showed (#25)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch, tmp_path: Path) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        config = {"author": "x", "sources": ["europepmc"]}
+        Path("search.json").write_text(json.dumps(config))
+
+    def test_search_and_expansion_run_once(
+        self, runner: CliRunner, expansion_apis
+    ) -> None:
+        """Answering y fetches the plan without searching or expanding again."""
+        apis = expansion_apis()
+        preview = runner.invoke(
+            cli,
+            ["fetch", "--config-file", "search.json", "--expand-references"]
+            + ["--dry-run", "--email", "a@b.org", "--out", "preview"],
+            input="n\n",
+        )
+        one_dry_run = len(apis.expansion_requests())
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", "search.json", "--expand-references"]
+            + ["--dry-run", "--email", "a@b.org", "--out", "o"],
+            input="y\n",
+        )
+
+        assert preview.exit_code == 0, preview.output
+        assert result.exit_code == 0, result.output
+        assert len(apis.expansion_requests()) == 2 * one_dry_run
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        assert "Total fetched: 3" in result.output
+        assert "Expanded papers without a PMCID (not downloadable): 2" in result.output
+        plan = json.loads(Path("o", ".expansion_plan.json").read_text())
+        assert plan["fetched_at"] is not None
+
+
+class TestExpansionResumeCommand:
+    """fetch --expand and fetch --from-plan resume an interrupted fetch (#10)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch, tmp_path: Path) -> None:
+        from text_fetch.checkpoint import FetchCheckpoint
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+        config = {"author": "x", "sources": ["europepmc"]}
+        Path("search.json").write_text(json.dumps(config))
+
+    ARGS = ["fetch", "--config-file", "search.json", "--expand-references"]
+    ARGS += ["--email", "a@b.org", "--out", "o"]
+
+    def test_expand_resumes_from_the_saved_plan(
+        self, runner: CliRunner, expansion_apis
+    ) -> None:
+        """--resume fetches only the rest, without expanding again."""
+        apis = expansion_apis(n_references=3)
+        apis.fail_at = "PMC12"
+        interrupted = runner.invoke(cli, self.ARGS)
+        apis.fail_at = None
+        apis.downloads.clear()
+        before = len(apis.expansion_requests())
+
+        result = runner.invoke(cli, [*self.ARGS, "--resume"])
+
+        assert interrupted.exit_code != 0
+        assert result.exit_code == 0, result.output
+        assert apis.downloads == ["PMC12", "PMC13"]
+        assert len(apis.expansion_requests()) == before
+        assert "Used the saved expansion plan" in result.output
+
+    def test_dry_run_with_resume_shows_the_saved_plan(
+        self, runner: CliRunner, expansion_apis
+    ) -> None:
+        """A dry run with --resume previews the saved plan instead of expanding."""
+        apis = expansion_apis()
+        first = runner.invoke(cli, [*self.ARGS, "--dry-run"], input="n\n")
+        before = len(apis.expansion_requests())
+
+        result = runner.invoke(cli, [*self.ARGS, "--dry-run", "--resume"], input="n\n")
+
+        assert first.exit_code == 0, first.output
+        assert result.exit_code == 0, result.output
+        assert len(apis.expansion_requests()) == before
+        assert "SAVED EXPANSION PLAN USED (--resume)" in result.output
+        assert "With a PMCID (downloadable): 2" in result.output
+
+    def test_from_plan_resumes(self, runner: CliRunner, expansion_apis) -> None:
+        """--from-plan --resume skips the papers saved before the interruption."""
+        apis = expansion_apis()
+        plan = Path("plan.json")
+        plan.write_text(
+            json.dumps(
+                {
+                    "created_at": "2025-01-25T12:00:00Z",
+                    "text_fetch_version": "0.3.2",
+                    "config_file": "search.json",
+                    "query": "x",
+                    "sources": ["europepmc"],
+                    "seed_pmcids": ["PMC1"],
+                    "expanded_pmcids": ["PMC11", "PMC12"],
+                }
+            )
+        )
+        args = ["fetch", "--from-plan", "plan.json", "--email", "a@b.org"]
+        args += ["--out", "o", "--yes"]
+        apis.fail_at = "PMC12"
+        interrupted = runner.invoke(cli, args)
+        apis.fail_at = None
+        apis.downloads.clear()
+
+        result = runner.invoke(cli, [*args, "--resume"])
+
+        assert interrupted.exit_code != 0
+        assert result.exit_code == 0, result.output
+        assert apis.downloads == ["PMC12"]
+        # Done: a later --resume of a fetch that saved this plan searches again
+        assert json.loads(plan.read_text())["fetched_at"] is not None
+
+
+class TestEuropepmcExpansionResume:
+    """europepmc fetch --expand resumes its expanded papers on their own."""
+
+    def test_expanded_papers_resume_from_their_checkpoint(
+        self, runner: CliRunner, tmp_path: Path, monkeypatch, expansion_apis
+    ) -> None:
+        """An expanded paper saved before the interruption isn't fetched again.
+
+        The expanded papers used to share the seeds' checkpoint, and were
+        fetched without --resume, so a resumed run started them over.
+        """
+        from text_fetch.checkpoint import FetchCheckpoint
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+        apis = expansion_apis(n_references=3)
+        args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
+        args += ["--email", "a@b.org", "--out", "o", "--yes"]
+
+        apis.fail_at = "PMC12"
+        interrupted = runner.invoke(cli, args)
+        assert apis.downloads == ["PMC1", "PMC11"]
+        apis.fail_at = None
+        apis.downloads.clear()
+        resumed = runner.invoke(cli, [*args, "--resume"])
+
+        assert interrupted.exit_code != 0
+        assert resumed.exit_code == 0, resumed.output
+        expanded = [pmcid for pmcid in apis.downloads if pmcid != "PMC1"]
+        assert expanded == ["PMC12", "PMC13"]
