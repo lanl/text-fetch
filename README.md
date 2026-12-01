@@ -594,6 +594,12 @@ that as a plain extraction, so GROBID gets the file only once. The summary
 counts these files, their notes (in `--csv` output) include `ocr_failed`, and
 each run tries OCR again.
 
+In a workspace, a scan's OCR'd extraction may have a DOI that another article
+already owns, such as the same paper from PMC. The batch skips it as a duplicate
+and keeps the scan's article from an earlier run without OCR, which a fresh run
+wouldn't save. The summary counts these (`Earlier articles kept`), their notes
+include `kept_earlier_article` with the article's path, and you can delete them.
+
 OCRmyPDF skips every page that has any text, so a scanned page that carries a
 little real text, such as a "Downloaded from ..." stamp, isn't OCR'd, and an old
 scan keeps the OCR layer it came with, however poor. Tesseract also reads

@@ -396,45 +396,6 @@ def test_interrupted_pdf_reclassification_finishes_cleanup(tmp_path):
     )
 
 
-def test_interrupted_pdf_article_removal_finishes_on_next_open(tmp_path):
-    ws = Workspace.init(tmp_path)
-    ws.add_file(
-        "<old/>", "10.1234/old", "pdf", "s", True, "scan.jats.xml", pdf_sha1="abc"
-    )
-    ws.add_file("<pmc/>", "10.1234/shared", "pmc", "s", True, "PMC1.xml")
-    writer = dedent("""
-        import os, sys
-        from pathlib import Path
-        from text_fetch.workspace import Workspace
-
-        ws = Workspace.load(sys.argv[1])
-        replace = os.replace
-        def stop_after_journal(src, dst):
-            replace(src, dst)
-            if Path(dst).name == "publishing-article.json":
-                os._exit(73)
-
-        os.replace = stop_after_journal
-        ws.remove_pdf_article("scan.jats.xml", "abc")
-    """)
-    _run_interrupted_writer(writer, ws.path)
-    assert (tmp_path / "valid" / "scan.jats.xml").exists()
-    restored = Workspace.load(tmp_path)
-    assert not restored.valid_dir.joinpath("scan.jats.xml").exists()
-    assert set(restored.doi_index) == {"10.1234/shared"}
-    assert restored.manifest.statistics["total_valid"] == 1
-    assert restored.manifest.statistics["unique_dois"] == 1
-
-
-@pytest.mark.parametrize("source, sha1", [("pmc", None), ("pdf", "def")])
-def test_pdf_article_removal_keeps_another_owners_article(tmp_path, source, sha1):
-    ws = Workspace.init(tmp_path)
-    ws.add_file("<x/>", "10.1234/x", source, "s", True, "scan.jats.xml", pdf_sha1=sha1)
-    assert ws.remove_pdf_article("scan.jats.xml", "abc") == []
-    assert ws.valid_dir.joinpath("scan.jats.xml").exists()
-    assert ws.manifest.statistics["total_valid"] == 1
-
-
 def test_unpublished_intent_preserves_existing_article(tmp_path, monkeypatch):
     ws = Workspace.init(tmp_path)
     ws.add_file("<original/>", "10.1234/old", "pmc", "s", True, "PMC1.xml")

@@ -178,6 +178,33 @@ def _parse_tei_metadata(
 
 ProgressCallback = Callable[[str, int, int], None]
 
+# OCR output is cached under its own mode. Earlier versions cached TEI under
+# "-ocr" modes without doing OCR, so those entries are never read as OCR output.
+OCR_MODE_SUFFIX = "-ocrmypdf"
+
+
+def _earlier_pdf_articles(workspace: Workspace, filename: str, doi: str) -> list[str]:
+    """Articles an earlier extraction of a PDF saved, other than the DOI's owner.
+
+    When a PDF's new extraction has a DOI another article owns, the batch skips
+    it, but an earlier run may have saved this PDF's article under another DOI
+    or none. Removing that article safely needs every DOI owner in the batch
+    settled first, so the batch keeps it and reports it.
+    """
+    entry = workspace.doi_index.get(doi) or {}
+    owner = workspace.path / str(entry.get("file", "")).replace("\\", "/")
+    kept = []
+    for class_dir in (workspace.valid_dir, workspace.incomplete_dir):
+        path = class_dir / filename
+        if not path.is_file():
+            continue
+        # On a case-insensitive volume the owner may be this file by another
+        # spelling.
+        if owner.is_file() and path.samefile(owner):
+            continue
+        kept.append(path.relative_to(workspace.path).as_posix())
+    return kept
+
 
 def plain_legacy_mode(mode: str | None) -> str | None:
     """Read an OCR legacy TEI mode as the extraction it really was.
@@ -270,7 +297,7 @@ def process_pdf(
     if tei_cache_dir:
         mode = plain_mode
         if ocr:
-            mode += "-ocr"
+            mode += OCR_MODE_SUFFIX
         tei_cache_path = tei_cache_dir / f"{sha1}.{mode}.tei.xml"
         candidates.append(tei_cache_path)
         if mode == legacy_tei_mode:
@@ -288,8 +315,20 @@ def process_pdf(
             result.notes.append(f"tei_cache_read_error:{e}")
         else:
             if tei_cache_path is not None and candidate != tei_cache_path:
-                if not owns_legacy_pdf_name(
-                    candidate.parent, candidate.name, f"tei:{sha1}:{legacy_tei_mode}"
+                if not (
+                    owns_legacy_pdf_name(
+                        candidate.parent,
+                        candidate.name,
+                        f"tei:{sha1}:{legacy_tei_mode}",
+                    )
+                    # Earlier versions claimed the same plain extraction under
+                    # an OCR mode (see plain_legacy_mode).
+                    or owns_legacy_pdf_name(
+                        candidate.parent,
+                        candidate.name,
+                        f"tei:{sha1}:{legacy_tei_mode}-ocr",
+                        claim=False,
+                    )
                 ):
                     continue
                 _save_tei(result, tei_cache_path, cached_tei)
@@ -501,12 +540,17 @@ def process_pdf_batch(
                     and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
                 ):
                     logger.debug("Skipping duplicate: %s", doi)
-                    # An earlier run may have saved this PDF's article under a
-                    # different DOI or none; a fresh run wouldn't have it.
-                    for stale in workspace.remove_pdf_article(
-                        jats_filename, result.sha1
-                    ):
-                        result.notes.append(f"removed_earlier_article:{stale.name}")
+                    for kept in _earlier_pdf_articles(workspace, jats_filename, doi):
+                        logger.warning(
+                            "Kept %s from an earlier extraction of %s: the new "
+                            "extraction has DOI %s, which another article owns, "
+                            "so a fresh run wouldn't save it. Delete it if it's "
+                            "the same paper.",
+                            kept,
+                            pdf_path,
+                            doi,
+                        )
+                        result.notes.append(f"kept_earlier_article:{kept}")
                     workspace.record_duplicate_skip(doi)
                     duplicates_skipped += 1
                     result.notes.append("duplicate_doi_skipped")

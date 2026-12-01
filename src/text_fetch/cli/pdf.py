@@ -237,14 +237,23 @@ def pdf_batch(
     if result.get("duplicates_skipped"):
         click.echo(f"  Duplicates skipped: {result['duplicates_skipped']}")
     click.echo(f"  Errors: {result['errors']}")
-    ocr_failed = sum(
-        any(note.startswith("ocr_failed:") for note in r.get("notes", []))
-        for r in result["results"]
-    )
+    def count_notes(prefix: str) -> int:
+        return sum(
+            any(note.startswith(prefix) for note in r.get("notes", []))
+            for r in result["results"]
+        )
+
+    ocr_failed = count_notes("ocr_failed:")
     if ocr_failed:
         click.echo(
             f"  OCR failed: {ocr_failed} (extracted from the original PDF; "
             "see ocr_failed in the notes)"
+        )
+    kept = count_notes("kept_earlier_article:")
+    if kept:
+        click.echo(
+            f"  Earlier articles kept: {kept} (their PDF's new extraction has a "
+            "DOI another article owns; see kept_earlier_article in the notes)"
         )
     if ws:
         click.echo(f"\nWorkspace: {ws.path}")

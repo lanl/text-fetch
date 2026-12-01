@@ -656,7 +656,9 @@ print(f"Incomplete: {result['incomplete']}")
 print(f"Errors: {result['errors']}")
 ```
 
-TEI cache entries use the PDF content digest, GROBID endpoint, and OCR setting.
+TEI cache entries use the PDF content digest, GROBID endpoint, and OCR setting
+(`<sha1>.fulltext.tei.xml`, `<sha1>.fulltext-ocrmypdf.tei.xml`, and the same
+for `header`).
 Reprocessing the same PDF can replace its JATS and change its classification.
 To reuse TEI files created before extraction modes were recorded, pass
 `legacy_tei_mode="fulltext"`, `"fulltext-ocr"`, `"header"`, or `"header-ocr"`.
