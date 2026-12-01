@@ -9,6 +9,7 @@ from xml.etree import ElementTree
 import pytest
 from click.testing import CliRunner
 from text_fetch.cli import cli
+from text_fetch.common import sha1_of_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pdf import (
     PDFProcessingResult,
@@ -188,6 +189,202 @@ class TestPDFProcessingResult:
 
 class TestProcessPdfBatch:
     """Tests for process_pdf_batch function."""
+
+    @pytest.mark.parametrize(
+        "workspace_mode", [False, True], ids=["plain", "workspace"]
+    )
+    def test_short_digest_collision_keeps_both_pdfs(self, tmp_path, workspace_mode):
+        inputs = tmp_path / "pdfs"
+        out = tmp_path / "out"
+        ws = Workspace.init(out) if workspace_mode else None
+        for suffix in ["13242", "61658"]:
+            file = inputs / suffix / "paper.pdf"
+            file.parent.mkdir(parents=True)
+            file.write_bytes(f"%PDF-1.4 {suffix}".encode())
+            assert sha1_of_file(str(file)).startswith("bd49d559")
+
+        def extract(data, **opts):
+            suffix = data.decode().split()[-1]
+            return f"""<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><fileDesc>
+                <titleStmt><title>{suffix}</title></titleStmt><sourceDesc><idno type="DOI">10.1234/{suffix}</idno></sourceDesc>
+                </fileDesc></teiHeader></TEI>"""
+
+        with patch.object(GROBIDClient, "process_pdf", side_effect=extract) as submit:
+            result = process_pdf_batch(inputs, out, ws)
+            repeat = process_pdf_batch(inputs, out, ws)
+        assert submit.call_count == 2
+        assert result["valid"] == 2
+        assert len(list((out / "valid").glob("*.xml"))) == 2
+        paths = [Path(record["jats_path"]) for record in result["results"]]
+        assert {
+            ElementTree.parse(p).findtext(".//{*}article-title") for p in paths
+        } == {"13242", "61658"}
+        if ws:
+            assert repeat["duplicates_skipped"] == 2
+            assert set(ws.doi_index) == {"10.1234/13242", "10.1234/61658"}
+            assert ws.manifest.statistics["total_valid"] == 2
+
+    def test_non_tei_responses_and_cache_entries_are_retried(
+        self, tmp_path, sample_pdf_path, sample_tei_xml
+    ):
+        out = tmp_path / "out"
+        with patch.object(
+            GROBIDClient,
+            "process_pdf",
+            side_effect=["<html>Proxy busy</html>", sample_tei_xml, sample_tei_xml],
+        ) as submit:
+            first = process_pdf_batch(sample_pdf_path.parent, out)
+            assert first["errors"] == 1
+            assert first["results"][0]["tei_path"] is None
+            second = process_pdf_batch(sample_pdf_path.parent, out)
+            cache = Path(second["results"][0]["tei_path"])
+            cache.write_text("<TEI/>", encoding="utf-8")
+            third = process_pdf_batch(sample_pdf_path.parent, out)
+        assert submit.call_count == 3
+        assert second["valid"] == third["valid"] == 1
+        assert cache.read_text(encoding="utf-8") == sample_tei_xml
+
+    @pytest.mark.parametrize("new_doi", ["unchanged", "corrected", "absent"])
+    def test_upgrades_legacy_windows_pdf_index_on_another_platform(
+        self, tmp_path, sample_pdf_path, sample_tei_xml, new_doi
+    ):
+        import json
+
+        ws = Workspace.init(tmp_path / "ws")
+        digest = sha1_of_file(str(sample_pdf_path))
+        name = f"{sample_pdf_path.stem}.{digest[:8]}.jats.xml"
+        doi = _parse_tei_metadata(sample_tei_xml)["DOI"]
+        ws.add_file("<old/>", doi, "pdf", "s", False, name)
+        path = ws.meta_dir / ws.DOI_INDEX_FILE
+        rows = json.loads(path.read_bytes())
+        rows[doi.lower()]["file"] = "incomplete\\" + name
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        tei = sample_tei_xml
+        if new_doi == "corrected":
+            tei = tei.replace(doi, "10.1234/corrected")
+        elif new_doi == "absent":
+            tei = tei.replace(doi, "")
+        with patch.object(GROBIDClient, "process_pdf", return_value=tei):
+            result = process_pdf_batch(sample_pdf_path.parent, ws.path, ws, ocr=True)
+        assert result["valid"] == 1
+        assert not list(ws.incomplete_dir.glob("*.xml"))
+        if new_doi == "absent":
+            assert set(ws.doi_index) == set()
+        else:
+            wanted = doi if new_doi == "unchanged" else "10.1234/corrected"
+            assert set(ws.doi_index) == {wanted.lower()}
+            assert ws.doi_index.get(wanted)["file"] == f"valid/{name}"
+            assert ws.doi_index.get(wanted)["pdf_sha1"] == digest
+
+    @pytest.mark.parametrize(
+        "workspace_mode", [False, True], ids=["plain", "workspace"]
+    )
+    @pytest.mark.parametrize("change", ["ocr", "fulltext"])
+    def test_changed_mode_reclassifies_one_article(
+        self, tmp_path, sample_pdf_path, workspace_mode, change
+    ):
+        out = tmp_path / "out"
+        ws = Workspace.init(out) if workspace_mode else None
+        doi = "10.1234/scan"
+        initial = {"prefer_fulltext": change != "fulltext"}
+        upgraded = {"ocr": change == "ocr"}
+
+        def extract(pdf, full_text, ocr):
+            body = (
+                "Visible in the enhanced scan. " * 40
+                if (ocr if change == "ocr" else full_text)
+                else ""
+            )
+            return f"""<TEI xmlns="http://www.tei-c.org/ns/1.0">
+                <teiHeader><fileDesc><sourceDesc><biblStruct><analytic><idno type="DOI">{doi}</idno>
+                </analytic></biblStruct></sourceDesc></fileDesc></teiHeader>
+                <text><body><p>{body}</p></body></text></TEI>"""
+
+        with patch.object(GROBIDClient, "process_pdf", side_effect=extract) as submit:
+            first = process_pdf_batch(sample_pdf_path.parent, out, ws, **initial)
+            assert first["incomplete"] == 1
+            second = process_pdf_batch(sample_pdf_path.parent, out, ws, **upgraded)
+            assert (
+                second["valid"],
+                second["duplicates_skipped"],
+                second["errors"],
+            ) == (1, 0, 0)
+            current = Path(second["results"][0]["jats_path"])
+            assert "enhanced scan" in "".join(
+                ElementTree.parse(current).getroot().itertext()
+            )
+            assert not list((out / "incomplete").glob("*.xml"))
+            assert list((out / "valid").glob("*.xml")) == [current]
+            # The previous extraction is still cached. Returning to its mode
+            # reverses the class without submitting the PDF a third time.
+            third = process_pdf_batch(sample_pdf_path.parent, out, ws, **initial)
+
+        assert submit.call_count == 2
+        assert third["results"][0]["source"] == "cache"
+        assert third["incomplete"] == 1
+        assert not list((out / "valid").glob("*.xml"))
+        final = Path(third["results"][0]["jats_path"])
+        assert list((out / "incomplete").glob("*.xml")) == [final]
+        if ws:
+            ws = Workspace.load(out)
+            assert Path(ws.doi_index.get(doi)["file"]) == final.relative_to(out)
+            assert ws.manifest.statistics["unique_dois"] == 1
+            assert ws.manifest.statistics["total_valid"] == 0
+            assert ws.manifest.statistics["total_incomplete"] == 1
+
+    def test_pdf_extraction_keeps_another_sources_doi(
+        self, tmp_path, sample_pdf_path, sample_tei_xml
+    ):
+        ws = Workspace.init(tmp_path / "ws")
+        doi = _parse_tei_metadata(sample_tei_xml)["DOI"]
+        old = ws.add_file("<from-pmc/>", doi, "pmc", "s", False, "PMC1.xml")
+        with patch.object(GROBIDClient, "process_pdf", return_value=sample_tei_xml):
+            result = process_pdf_batch(sample_pdf_path.parent, ws.path, ws, ocr=True)
+        assert (result["duplicates_skipped"], result["valid"], result["errors"]) == (
+            1,
+            0,
+            0,
+        )
+        assert old.read_text() == "<from-pmc/>"
+        assert not list(ws.valid_dir.glob("*.xml"))
+        assert ws.doi_index.get(doi)["source"] == "pmc"
+
+    def test_unmarked_tei_requires_its_original_mode(
+        self, tmp_path, sample_pdf_path, sample_tei_xml
+    ):
+        out = tmp_path / "out"
+        cache_dir = out / "tei_cache"
+        cache_dir.mkdir(parents=True)
+        sha1 = sha1_of_file(str(sample_pdf_path))
+        legacy = cache_dir / f"{sample_pdf_path.stem}.{sha1[:8]}.tei.xml"
+        legacy.write_text(sample_tei_xml, encoding="utf-8")
+        with patch.object(GROBIDClient, "process_pdf", return_value=None) as offline:
+            mismatched = process_pdf_batch(
+                sample_pdf_path.parent, out, ocr=True, legacy_tei_mode="header"
+            )
+            assert mismatched["errors"] == 1
+            offline.assert_called_once()
+            run = CliRunner().invoke(
+                cli,
+                [
+                    "pdf",
+                    "batch",
+                    "--dir",
+                    str(sample_pdf_path.parent),
+                    "--out",
+                    str(out),
+                    "--header-only",
+                    "--legacy-tei-mode",
+                    "header",
+                ],
+            )
+            assert run.exit_code == 0, run.output
+            assert "Valid: 1" in run.output
+            warm = process_pdf_batch(sample_pdf_path.parent, out, prefer_fulltext=False)
+            assert warm["valid"] == 1
+            assert warm["results"][0]["source"] == "cache"
+            assert offline.call_count == 1
+        assert legacy.read_text(encoding="utf-8") == sample_tei_xml
 
     def test_creates_output_structure(self, tmp_path: Path) -> None:
         """Creates valid/ and incomplete/ directories."""

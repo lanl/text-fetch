@@ -15,17 +15,20 @@ __all__ = [
 
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from filelock import FileLock
 from lxml import etree as ET
 
 from text_fetch.common import clean, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pmc import JATSValidator, ValidationStatus
+from text_fetch.preprint_files import owns_legacy_pdf_name, pdf_filename
 
 if TYPE_CHECKING:
     from text_fetch.workspace import Workspace
@@ -75,25 +78,6 @@ def find_pdfs(root_dir: str | Path) -> list[Path]:
     return pdfs
 
 
-def _get_cache_paths(
-    pdf_path: Path,
-    sha1: str,
-    tei_cache_dir: Path | None,
-    jats_output_dir: Path | None,
-) -> tuple[Path | None, Path | None]:
-    """Generate cache paths based on PDF name and SHA1."""
-    base_name = pdf_path.stem
-    tei_path = None
-    jats_path = None
-
-    if tei_cache_dir:
-        tei_path = tei_cache_dir / f"{base_name}.{sha1[:8]}.tei.xml"
-    if jats_output_dir:
-        jats_path = jats_output_dir / f"{base_name}.{sha1[:8]}.jats.xml"
-
-    return tei_path, jats_path
-
-
 def _parse_tei_metadata(
     tei_xml: str, normalize_unicode: bool = False
 ) -> dict[str, str]:
@@ -104,6 +88,8 @@ def _parse_tei_metadata(
     ns = {"tei": "http://www.tei-c.org/ns/1.0"}
 
     root = ET.fromstring(tei_xml.encode("utf-8"))
+    if root.tag != "{http://www.tei-c.org/ns/1.0}TEI":
+        raise ValueError("Expected a TEI document in the TEI namespace")
 
     def tei_text(xpath: str) -> str:
         nodes = root.xpath(xpath, namespaces=ns)
@@ -187,6 +173,15 @@ def _parse_tei_metadata(
 ProgressCallback = Callable[[str, int, int], None]
 
 
+def _save_tei(result: PDFProcessingResult, path: Path, tei: str) -> None:
+    try:
+        with staged_file(path) as staged:
+            staged.write_text(tei, encoding="utf-8")
+        result.tei_path = str(path)
+    except (OSError, UnicodeError) as exc:
+        result.notes.append(f"tei_save_error:{exc}")
+
+
 def process_pdf(
     pdf_path: Path,
     grobid_client: GROBIDClient,
@@ -196,6 +191,7 @@ def process_pdf(
     prefer_fulltext: bool = True,
     normalize_unicode: bool = False,
     ocr: bool = False,
+    legacy_tei_mode: str | None = None,
 ) -> PDFProcessingResult:
     """Process a single PDF through GROBID pipeline.
 
@@ -208,6 +204,7 @@ def process_pdf(
         prefer_fulltext: If True, use processFulltextDocument first.
         normalize_unicode: If True, convert Unicode to ASCII.
         ocr: If True, enable OCR for scanned PDFs.
+        legacy_tei_mode: Known extraction mode of older unmarked cache files.
 
     Returns:
         PDFProcessingResult with the extracted or cached TEI in `tei_xml`.
@@ -218,22 +215,36 @@ def process_pdf(
         sha1=sha1,
     )
 
-    tei_cache_path, _ = _get_cache_paths(pdf_path, sha1, tei_cache_dir, jats_output_dir)
-
-    # Check TEI cache
-    if tei_cache_path:
+    tei_cache_path = None
+    candidates = []
+    if tei_cache_dir:
+        mode = "fulltext" if prefer_fulltext else "header"
+        if ocr:
+            mode += "-ocr"
+        tei_cache_path = tei_cache_dir / f"{sha1}.{mode}.tei.xml"
+        candidates.append(tei_cache_path)
+        if mode == legacy_tei_mode:
+            candidates.append(tei_cache_dir / f"{pdf_path.stem}.{sha1[:8]}.tei.xml")
+    for candidate in candidates:
         try:
-            cached_tei = tei_cache_path.read_text(encoding="utf-8")
-            result.metadata = _parse_tei_metadata(cached_tei, normalize_unicode)
+            cached_tei = candidate.read_text(encoding="utf-8")
+            metadata = _parse_tei_metadata(cached_tei, normalize_unicode)
         except FileNotFoundError:
             pass
-        except (OSError, UnicodeError, ET.XMLSyntaxError) as e:
+        except (OSError, ValueError, ET.XMLSyntaxError) as e:
             result.notes.append(f"tei_cache_read_error:{e}")
         else:
+            if tei_cache_path is not None and candidate != tei_cache_path:
+                if not owns_legacy_pdf_name(
+                    candidate.parent, candidate.name, f"tei:{sha1}:{legacy_tei_mode}"
+                ):
+                    continue
+                _save_tei(result, tei_cache_path, cached_tei)
             result.tei_xml = cached_tei
+            result.metadata = metadata
             result.source = "cache"
-            result.tei_path = str(tei_cache_path)
-            logger.debug("Loaded TEI from cache: %s", tei_cache_path)
+            result.tei_path = result.tei_path or str(candidate)
+            logger.debug("Loaded TEI from cache: %s", candidate)
             return result
 
     tei_xml = grobid_client.process_pdf(
@@ -245,18 +256,13 @@ def process_pdf(
     result.source = "grobid-fulltext" if prefer_fulltext else "grobid-header"
     try:
         result.metadata = _parse_tei_metadata(tei_xml, normalize_unicode)
-    except ET.XMLSyntaxError as e:
+    except (ValueError, ET.XMLSyntaxError) as e:
         result.notes.append(f"invalid_tei_xml:{e}")
         return result
     result.tei_xml = tei_xml
 
     if tei_cache_path:
-        try:
-            with staged_file(tei_cache_path) as staged:
-                staged.write_text(tei_xml, encoding="utf-8")
-            result.tei_path = str(tei_cache_path)
-        except (OSError, UnicodeError) as e:
-            result.notes.append(f"tei_save_error:{e}")
+        _save_tei(result, tei_cache_path, tei_xml)
     return result
 
 
@@ -274,6 +280,7 @@ def process_pdf_batch(
     normalize_unicode: bool = False,
     ocr: bool = False,
     progress_callback: ProgressCallback | None = None,
+    legacy_tei_mode: str | None = None,
 ) -> dict[str, Any]:
     """Process all PDFs in a directory.
 
@@ -292,6 +299,7 @@ def process_pdf_batch(
         normalize_unicode: Convert Unicode to ASCII.
         ocr: Enable OCR for scanned PDFs.
         progress_callback: Optional callback(pdf_name, current, total).
+        legacy_tei_mode: Known extraction mode of older unmarked cache files.
 
     Returns:
         Dictionary with processing statistics and results.
@@ -324,6 +332,21 @@ def process_pdf_batch(
         incomplete_dir.mkdir(parents=True, exist_ok=True)
 
     tei_cache_dir = output_path / "tei_cache" if save_tei else None
+    # Earlier JATS and TEI names used only eight digest digits. Detect
+    # ambiguous legacy inputs before processing either member of a pair.
+    stem_counts = Counter(p.stem.casefold() for p in pdfs)
+    legacy_digests: dict[tuple[str, str], set[str]] = {}
+    legacy_keys = {}
+    for p in pdfs:
+        if stem_counts[p.stem.casefold()] > 1:
+            with suppress(OSError):  # The per-PDF pass reports read errors.
+                digest = sha1_of_file(str(p))
+                key = (p.stem.casefold(), digest[:8])
+                legacy_keys[p] = key
+                legacy_digests.setdefault(key, set()).add(digest)
+    ambiguous_inputs = {
+        path for path, key in legacy_keys.items() if len(legacy_digests[key]) > 1
+    }
 
     # Initialize clients
     grobid = GROBIDClient(grobid_url)
@@ -363,6 +386,9 @@ def process_pdf_batch(
                     prefer_fulltext=prefer_fulltext,
                     normalize_unicode=normalize_unicode,
                     ocr=ocr,
+                    legacy_tei_mode=legacy_tei_mode
+                    if pdf_path not in ambiguous_inputs
+                    else None,
                 )
 
                 # NCBI ID resolution (DOI -> PMID/PMCID)
@@ -382,7 +408,19 @@ def process_pdf_batch(
 
                 # Check for duplicate DOI in workspace
                 doi = result.metadata.get("DOI")
-                if workspace and doi and workspace.has_doi(doi):
+                jats_filename = pdf_filename(
+                    output_path,
+                    pdf_path.stem,
+                    result.sha1,
+                    workspace,
+                    ambiguous_legacy=pdf_path in ambiguous_inputs,
+                    doi=doi,
+                )
+                if (
+                    workspace
+                    and doi
+                    and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
+                ):
                     logger.debug("Skipping duplicate: %s", doi)
                     workspace.record_duplicate_skip(doi)
                     duplicates_skipped += 1
@@ -400,7 +438,6 @@ def process_pdf_batch(
                         result.validation = validation.status
                         is_valid = validation.status == ValidationStatus.VALID
 
-                        jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
                         if workspace:
                             file_path = workspace.add_file(
                                 jats_content=jats_xml,
@@ -409,15 +446,24 @@ def process_pdf_batch(
                                 search_id=search_id or "search_001",
                                 is_valid=is_valid,
                                 filename=jats_filename,
+                                pdf_sha1=result.sha1,
                             )
                         else:
                             dest_dir = valid_dir if is_valid else incomplete_dir
                             file_path = dest_dir / jats_filename
-                            with staged_file(file_path) as staged:
-                                staged.write_text(jats_xml, encoding="utf-8")
+                            # Competing batches can finish in different modes.
+                            # Serialize publication and removal of the old class.
+                            with FileLock(
+                                output_path / ".text-fetch-pdf.lock", mode=0o666
+                            ):
+                                with staged_file(file_path) as staged:
+                                    staged.write_text(jats_xml, encoding="utf-8")
+                                old_dir = incomplete_dir if is_valid else valid_dir
+                                (old_dir / jats_filename).unlink(missing_ok=True)
 
                         if file_path is None:
                             duplicates_skipped += 1
+                            result.notes.append("duplicate_doi_skipped")
                         else:
                             result.jats_path = str(file_path)
                             if is_valid:

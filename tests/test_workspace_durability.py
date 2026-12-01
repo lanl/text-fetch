@@ -322,6 +322,131 @@ def _serve_pmc_articles(requests_mock, monkeypatch, ids: list[str]) -> None:
     requests_mock.get(f"{NCBIClient.BASE_URL}/efetch.fcgi", text=jats)
 
 
+@pytest.mark.parametrize("after_rename", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("overwrite", [False, True], ids=["new", "replace"])
+def test_pmc_recovers_article_renames(
+    tmp_path, requests_mock, monkeypatch, after_rename, overwrite
+):
+    ws = Workspace.init(tmp_path)
+    if overwrite:
+        ws.add_file("<old/>", "10.1234/old", "pmc", "s", True, "PMC1.xml")
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        replace = os.replace
+        def stop_at_rename(src, dst):
+            if Path(dst) == ws.valid_dir / "PMC1.xml":
+                if sys.argv[2] == "after":
+                    replace(src, dst)
+                os._exit(73)
+            return replace(src, dst)
+
+        os.replace = stop_at_rename
+        ws.add_file("<article/>", "10.1234/1", "pmc", "s", True, "PMC1.xml")
+    """)
+    _run_interrupted_writer(writer, ws.path, "after" if after_rename else "before")
+
+    # An already-open workspace can use the PMC filename shortcut on --update.
+    _serve_pmc_articles(requests_mock, monkeypatch, ["1"])
+    stats = fetch_pmc(
+        query="optics", email="test@example.org", workspace=ws, update=True, resume=True
+    )
+    assert (stats["skipped"], stats["fetched"], stats["errors"]) == (1, 0, 0)
+    restored = Workspace.load(tmp_path)
+    assert (restored.valid_dir / "PMC1.xml").read_text() == "<article/>"
+    assert set(restored.doi_index) == {"10.1234/1"}
+    assert (
+        restored.manifest.statistics["total_valid"]
+        == restored.manifest.statistics["unique_dois"]
+        == 1
+    )
+    assert restored.add_file("<rival/>", "10.1234/1", "europepmc", "s", True) is None
+    assert list(restored.valid_dir.glob("*.xml")) == [restored.valid_dir / "PMC1.xml"]
+
+
+def test_interrupted_pdf_reclassification_finishes_cleanup(tmp_path):
+    ws = Workspace.init(tmp_path)
+    ws.add_file("<old/>", "10.1234/scan", "pdf", "s", False, "scan.jats.xml")
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        replace = os.replace
+        def stop_after_upgrade(src, dst):
+            replace(src, dst)
+            if Path(dst) == ws.valid_dir / "scan.jats.xml":
+                os._exit(73)
+
+        os.replace = stop_after_upgrade
+        ws.add_file("<enhanced/>", "10.1234/scan", "pdf", "s", True, "scan.jats.xml", pdf_sha1="abc")
+    """)
+    _run_interrupted_writer(writer, ws.path)
+    restored = Workspace.load(tmp_path)
+    assert not restored.incomplete_dir.joinpath("scan.jats.xml").exists()
+    assert restored.valid_dir.joinpath("scan.jats.xml").read_text() == "<enhanced/>"
+    assert restored.manifest.statistics["total_incomplete"] == 0
+    assert restored.manifest.statistics["total_valid"] == 1
+    assert Path(restored.doi_index.get("10.1234/scan")["file"]) == Path(
+        "valid/scan.jats.xml"
+    )
+
+
+def test_unpublished_intent_preserves_existing_article(tmp_path, monkeypatch):
+    ws = Workspace.init(tmp_path)
+    ws.add_file("<original/>", "10.1234/old", "pmc", "s", True, "PMC1.xml")
+    replace = os.replace
+
+    def fail_before_intent(src, dst):
+        if Path(dst).name == "publishing-article.json":
+            raise OSError("disk full")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_before_intent)
+    with pytest.raises(OSError, match="disk full"):
+        ws.add_file("<replacement/>", "10.1234/new", "pmc", "s", True, "PMC1.xml")
+    assert list(ws.valid_dir.iterdir()) == [ws.valid_dir / "PMC1.xml"]
+    assert (ws.valid_dir / "PMC1.xml").read_text() == "<original/>"
+    restored = Workspace.load(tmp_path)
+    assert set(restored.doi_index) == {"10.1234/old"}
+    assert restored.manifest.statistics["total_valid"] == 1
+
+
+def test_case_variant_overwrites_keep_one_doi_on_insensitive_volumes(tmp_path):
+    ws = Workspace.init(tmp_path)
+    one = ws.add_file("<first/>", "10.1/first", "pmc", "s", True, "Paper.xml")
+    if not one.with_name("paper.xml").is_file():
+        pytest.skip("case-sensitive volume")
+    for name, suffix in [("paper.xml", "second"), ("PAPER.xml", "third")]:
+        ws.add_file(f"<{suffix}/>", f"10.1/{suffix}", "pmc", "s", True, name)
+        assert set(Workspace.load(tmp_path).doi_index) == {f"10.1/{suffix}"}
+    assert ws.manifest.statistics["total_valid"] == 1
+
+
+def test_other_hard_link_keeps_its_own_doi(tmp_path):
+    ws = Workspace.init(tmp_path)
+    path = ws.add_file("<original/>", "10.1/one", "pmc", "s", True, "one.xml")
+    linked = ws.valid_dir / "two.xml"
+    os.link(path, linked)
+    ws.doi_index.add("10.1/two", "valid/two.xml", "pmc", "s")
+    ws.add_file("<replacement/>", "10.1/three", "pmc", "s", True, "one.xml")
+    assert set(ws.doi_index) == {"10.1/two", "10.1/three"}
+    assert linked.read_text() == "<original/>"
+
+
+def test_article_cannot_use_the_reserved_staging_name(tmp_path):
+    ws = Workspace.init(tmp_path)
+    with pytest.raises(WorkspaceError, match="Reserved"):
+        ws.add_file(
+            "<article/>", "10.1/one", "pmc", "s", True, ".TEXT-FETCH-ARTICLE.STAGE"
+        )
+    assert not list(ws.valid_dir.iterdir())
+
+
 def test_pmc_fetch_publishes_snapshots_in_batches(tmp_path, requests_mock, monkeypatch):
     ws = Workspace.init(tmp_path)
     monkeypatch.setattr(Workspace, "BATCH_SIZE", 3)

@@ -6,7 +6,8 @@ import hashlib
 import os
 import re
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,75 @@ def _file_exists(output_dir: Path, name: str) -> bool:
     return any(
         (output_dir / status / name).is_file() for status in ("valid", "incomplete")
     )
+
+
+@contextmanager
+def _name_database(directory: Path) -> Iterator[sqlite3.Connection]:
+    directory.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / NAME_DATABASE)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS filenames "
+            "(identity TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE)"
+        )
+        yield db
+
+
+def owns_legacy_pdf_name(
+    directory: Path, name: str, identity: str, *, claim: bool = True
+) -> bool:
+    """Record the full input identity for an older eight-digit filename."""
+    with _name_database(directory) as db:
+        if claim:
+            db.execute(
+                "INSERT OR IGNORE INTO filenames VALUES (?, ?)", (identity, name)
+            )
+        owner: tuple[str] | None = db.execute(
+            "SELECT identity FROM filenames WHERE name = ?", (name,)
+        ).fetchone()
+        return owner == (identity,)
+
+
+def pdf_filename(
+    output: Path,
+    stem: str,
+    digest: str,
+    workspace: Workspace | None,
+    *,
+    ambiguous_legacy: bool = False,
+    doi: str | None = None,
+) -> str:
+    """Keep a legacy JATS filename when its short digest has a single owner."""
+    full_name = f"{digest}.jats.xml"
+    legacy = f"{stem}.{digest[:8]}.jats.xml"
+    if len(os.fsencode(legacy)) > 255 or not _file_exists(output, legacy):
+        return full_name
+    # The DOI index can identify a legacy extraction even when two input
+    # PDFs have the very same stem and eight-digit digest prefix.
+    if workspace:
+        from .workspace import _stored_article_name
+
+        owners = {
+            key: entry
+            for key, entry in workspace.doi_index._records().items()
+            if Path(_stored_article_name(entry.get("file", ""))).name == legacy
+        }
+        if owners:
+            if any(
+                entry.get("source") != "pdf" or entry.get("pdf_sha1", digest) != digest
+                for entry in owners.values()
+            ):
+                return full_name
+            if (doi or "").strip().lower() in owners or any(
+                entry.get("pdf_sha1") == digest for entry in owners.values()
+            ):
+                ambiguous_legacy = False
+    directory = workspace.meta_dir if workspace else output
+    if owns_legacy_pdf_name(
+        directory, legacy, f"pdf:{digest}", claim=not ambiguous_legacy
+    ):
+        return legacy
+    return full_name
 
 
 def preprint_filename(
@@ -61,13 +131,7 @@ def preprint_filename(
             return old_name
 
     directory = workspace.meta_dir if workspace else output_dir
-    directory.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(directory / NAME_DATABASE)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS filenames "
-            "(identity TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE)"
-        )
+    with _name_database(directory) as db:
         row = db.execute(
             "SELECT name FROM filenames WHERE identity = ?", (identity,)
         ).fetchone()

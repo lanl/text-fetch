@@ -656,6 +656,13 @@ print(f"Incomplete: {result['incomplete']}")
 print(f"Errors: {result['errors']}")
 ```
 
+TEI cache entries use the PDF content digest, GROBID endpoint, and OCR setting.
+Reprocessing the same PDF can replace its JATS and change its classification.
+To reuse TEI files created before extraction modes were recorded, pass
+`legacy_tei_mode="fulltext"`, `"fulltext-ocr"`, `"header"`, or `"header-ocr"`.
+When the requested mode matches, the batch also saves a mode-specific cache
+entry. The original TEI stays available.
+
 ### Batch Processing with Workspace
 
 ```python
@@ -801,6 +808,8 @@ and at the end of the fetch. A small recovery file in `.text-fetch/` makes saved
 articles visible to other workspace readers between those writes. Python callers
 adding multiple files can group their writes with `with ws.batch_articles():`.
 A single `ws.add_file(...)` outside a batch publishes the snapshots immediately.
+If a process stops while publishing article XML, the next workspace access
+finishes the staged article and recovers its DOI and counters together.
 
 **Getting search history:**
 

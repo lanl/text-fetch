@@ -513,7 +513,7 @@ Process local PDFs via GROBID and convert to JATS XML:
 ./scripts/start_grobid.sh
 
 # Process PDFs
-uv run text-fetch pdf ./Manuscripts --out ./output
+uv run text-fetch pdf batch --dir ./Manuscripts --out ./output
 ```
 
 #### OCR Support for Scanned PDFs
@@ -527,6 +527,20 @@ For scanned or image-based PDFs, you need the **full GROBID image** with Tessera
 # Process scanned PDFs
 uv run text-fetch pdf batch --dir ./Manuscripts --out ./output --ocr
 ```
+
+The TEI cache keeps separate entries for full text, header-only extraction, and
+each mode with OCR. You can rerun the same PDFs with `--ocr` or switch from
+`--header-only` to full text. The batch updates the existing JATS article and
+moves it between `valid/` and `incomplete/` when its classification changes.
+Workspaces continue to skip a DOI owned by another PDF or source.
+New JATS files use the full PDF digest. If several inputs match an older
+short-hash filename, the batch preserves that file and saves separate new
+articles unless the workspace index identifies its owner.
+
+Older `<stem>.<hash>.tei.xml` files do not record how GROBID extracted them.
+If you know their original settings, add `--legacy-tei-mode fulltext`,
+`fulltext-ocr`, `header`, or `header-ocr` on the matching batch run. It can
+reuse those TEI files offline and saves mode-specific copies for future runs.
 
 **Important:** The `--ocr` flag **requires** the full GROBID image (`grobid:X.X.X-full`). 
 If you use `--ocr` with the standard GROBID image (`grobid:X.X.X-crf`), you will get an error:
