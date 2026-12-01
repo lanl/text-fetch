@@ -341,6 +341,17 @@ class TestEmbedProvenance:
         embed_validation_summary(archive, {})
         assert archive.stat().st_mode & 0o777 == mode
 
+    def test_archive_cannot_replace_its_own_publication_lock(self, tmp_path):
+        from text_fetch.common import staged_tarball
+
+        destination = tmp_path / ".text-fetch-archive-publish.lock"
+        with (
+            pytest.raises(ValueError, match="publication lock"),
+            staged_tarball(destination),
+        ):
+            pytest.fail("reserved destination was accepted")
+        assert not destination.exists()
+
     def test_existing_archive_changed_during_rewrite(
         self, sample_output_dir, monkeypatch
     ):
@@ -963,6 +974,32 @@ class TestTarballCreateCLI:
             }
             assert tar.extractfile(xml.name).read() == xml.read_bytes()
         assert read_tarball_provenance(archive) == (None, {"run": 2})
+
+    def test_tarball_output_directory_can_become_a_workspace(
+        self, cli_runner, tmp_path
+    ):
+        from text_fetch.workspace import Workspace
+
+        source = tmp_path / "input"
+        source.mkdir()
+        (source / "PMC1.xml").write_text(VALID_JATS)
+        output = tmp_path / "library"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(source),
+                "-o",
+                str(output / "export.tar.gz"),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        ws = Workspace.init(output, name="Research library")
+        assert ws.manifest.name == "Research library"
+        assert ws.is_workspace()
+        assert (output / "valid").is_dir()
 
     def test_workspace_build_bzip2_with_default_name(self, cli_runner, tmp_path):
         from text_fetch.workspace import Workspace

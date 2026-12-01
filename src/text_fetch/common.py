@@ -425,6 +425,11 @@ def _read_tar_trailer(archive: tarfile.TarFile) -> None:
 @contextmanager
 def staged_tarball(destination: Path) -> Iterator[Path]:
     """Publish a finished archive with one rename on the destination filesystem."""
+    lock_path = destination.parent / ".text-fetch-archive-publish.lock"
+    if destination.name.casefold() == lock_path.name:
+        raise ValueError(
+            f"Archive destination is reserved for the publication lock: {destination}"
+        )
     original = destination.stat() if destination.exists() else None
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
         staged = Path(tmp.name)
@@ -432,9 +437,7 @@ def staged_tarball(destination: Path) -> Iterator[Path]:
         yield staged
         # The check and rename must agree on which version is being replaced.
         # Different names can alias the same destination on case-insensitive volumes.
-        with FileLock(
-            destination.parent / ".text-fetch" / "archive-publish.lock", mode=0o666
-        ):
+        with FileLock(lock_path, mode=0o666):
             if original is None:
                 if destination.exists():
                     raise FileExistsError(
