@@ -153,6 +153,9 @@ def test_unified_keyword_search_saves_only_matching_preprints(
     )
     assert result.exit_code == 0, result.output
     assert "Total fetched: 1" in result.output
+    assert (
+        Workspace.load(corpus).get_last_fetch_date(server) is None
+    )  # Discovery stopped at its cap.
     assert Workspace.load(corpus).has_doi(match)
     saved = list(corpus.glob("*/*.xml"))
     assert len(saved) == 1
@@ -292,16 +295,20 @@ def test_empty_author_search_uses_workspace_update_date(
     tmp_path: Path, requests_mock: Mocker
 ) -> None:
     ws = Workspace.load_or_init(tmp_path)
-    ws.update_source_record("biorxiv", 0)
-    last_fetch = ws.get_last_fetch_date("biorxiv")
     page = requests_mock.get(
         SEARCH_URL, json={"hitCount": 0, "resultList": {"result": []}}
     )
     config = SearchConfig(author="Taylor J", sources=["biorxiv"])
+    from datetime import date, timedelta
+
+    unified_fetch(config, workspace=ws)
+    completed = ws.get_last_fetch_date("biorxiv")
+    assert completed is not None
+    last_fetch = date.fromisoformat(completed) - timedelta(days=7)
     stats = unified_fetch(config, workspace=ws, update=True)
     assert stats["total_errors"] == 0
     assert stats["per_source"]["biorxiv"]["articles_found"] == 0
-    assert requests_mock.call_count == 1
+    assert requests_mock.call_count == 2
     query = parse_qs(urlsplit(page.last_request.url).query)["query"][0]
     assert f"FIRST_PDATE:[{last_fetch} TO *]" in query
 

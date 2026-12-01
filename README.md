@@ -831,10 +831,10 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
 - **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. With citation expansion, `text-fetch fetch --resume` also reuses the saved expansion plan instead of expanding again.
-- **Per-source tracking** - Each source keeps the date of its last complete fetch: the search succeeded and every paper it found was saved. A failed or partly failed fetch keeps the earlier date, so the next update tries again.
-- **Selection by availability** - `--update` fetches what became available since that date, not what was published since then: Europe PMC goes by when it received the full text, and arXiv, bioRxiv, medRxiv and ChemRxiv by posting date. No PubMed date says when PMC received the full text, so PMC repeats the whole search and skips the papers already in the workspace. With citation expansion, an update expands only from the new seeds, so it doesn't find new papers that cite seeds fetched earlier; a fetch without `--update` does.
-- **Config validation** - Changing search criteria resets the checkpoint
-- **Workspace integration** - `--update` requires `--workspace` for date tracking. `workspace update` repeats each source's most recent search, including searches made with `text-fetch fetch`. `workspace clear` forgets the dates, so the next update repeats each search in full.
+- **Search dates** — Each distinct search keeps its own completion date. Europe PMC filters on full-text availability, and the preprint sources filter on posting date. Each update starts seven days early to catch late indexing. PMC repeats the original search because PubMed does not expose the full-text availability date.
+- **Result limits** — A search that leaves matches beyond the result limit keeps its earlier date. Raise the limit or use an unlimited search to include the remaining papers. A citation expansion that exhausts its expansion budget also keeps its earlier date.
+- **Citation expansion** — Updates retry seeds with failed citation or identifier lookups alongside the new seeds. To discover new citations to older, successfully expanded seeds, repeat the search without `--update`. Fetching an explicit plan or ID list leaves search dates alone.
+- **Workspace history** — `workspace update` replays every distinct recorded search, including searches made with `text-fetch fetch`. The first update of a workspace created with source-wide dates replays each search in full. `workspace clear` resets these dates.
 
 ### Workflow 8: Citation Expansion from Seed Papers (v0.3.0)
 
@@ -896,12 +896,15 @@ uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" \
 **Output structure with expansion:**
 ```
 output/
+├── .expansion_plan.json      # Seed and expanded PMCIDs for --resume
 ├── valid/                    # Seed and expanded papers that pass validation
 ├── incomplete/               # Seed and expanded papers that don't
 └── expansion_manifest.json   # Expansion metadata
 ```
 
 `text-fetch fetch --expand` saves the same papers in `output/europepmc/valid/` and `output/europepmc/incomplete/`, with a `manifest.json` for the whole run.
+
+If `europepmc fetch --expand` is interrupted, repeat the command with `--resume`. It loads the saved plan for the same search and expansion settings, skips the citation and reference requests, and fetches the remaining papers. With `--workspace`, the plan and download checkpoints live in the workspace.
 
 **Expansion manifest includes:**
 - `expansion_config` - Options used for expansion

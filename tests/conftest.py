@@ -181,10 +181,15 @@ def set_update_date():
     ``set_update_date(ws, "europepmc", "2025-06-01")``
     """
 
-    def set_date(ws, source: str, date: str) -> None:
-        ws.update_source_record(source, 0)
-        ws.manifest.source_records[source].last_fetch = f"{date}T12:00:00+00:00"
-        ws._save_manifest()
+    from text_fetch.checkpoint import compute_config_hash
+
+    def set_date(ws, source: str, date: str, config: dict | None = None) -> None:
+        ws.update_source_record(
+            source,
+            0,
+            config_hash=compute_config_hash(config) if config else None,
+            searched_at=f"{date}T12:00:00+00:00",
+        )
 
     return set_date
 

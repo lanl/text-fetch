@@ -1040,6 +1040,7 @@ def expand_papers(
     id_issues: dict[str, list[str]] = {
         "no_id": [],
         "lookup_failed": [],
+        "retry_seeds": [],
     }
 
     # Add seeds to seen set
@@ -1094,6 +1095,7 @@ def expand_papers(
     # Initialize queue with seeds
     for seed in seeds:
         seed_dict = _article_to_dict(seed)
+        seed_dict["_seed_pmcid"] = seed.pmcid
         queue.append((seed_dict, 0))
 
     processed_at_depth: dict[int, int] = {0: 0}
@@ -1153,6 +1155,8 @@ def expand_papers(
                     # Use what arrived, and report the shortfall
                     logger.warning("Incomplete expansion list: %s", e)
                     id_issues["lookup_failed"].append(f"{source}/{identifier}")
+                    if paper.get("_seed_pmcid"):
+                        id_issues["retry_seeds"].append(paper["_seed_pmcid"])
                     related = e.items
                     if e.total is not None and e.total > 0:
                         covered.add(direction)
@@ -1190,6 +1194,7 @@ def expand_papers(
                     # Add paper type annotation
                     related_paper["_expansion_type"] = direction
                     related_paper["_expansion_depth"] = next_depth
+                    related_paper["_seed_pmcid"] = paper.get("_seed_pmcid")
                     expanded_papers[next_depth].append(related_paper)
 
                     # Queue for further expansion if we have a usable ID
@@ -1205,6 +1210,8 @@ def expand_papers(
                     e,
                 )
                 id_issues["lookup_failed"].append(f"{source}/{identifier}")
+                if paper.get("_seed_pmcid"):
+                    id_issues["retry_seeds"].append(paper["_seed_pmcid"])
 
         if current_depth == 0:
             seeds_with_citations += "citations" in covered
@@ -1279,6 +1286,7 @@ class PmcidResolution:
     already_listed: int = 0
     without_pmcid: dict[str, int] = field(default_factory=dict)
     lookup_failed: int = 0
+    retry_seeds: set[str] = field(default_factory=set)
 
     @property
     def total_without_pmcid(self) -> int:
@@ -1333,11 +1341,15 @@ def resolve_expanded_pmcids(
 
     resolution = PmcidResolution()
     listed = set(exclude)
-    for direction, known_pmcid, lookup_pmid in entries:
+    for (direction, known_pmcid, lookup_pmid), paper in zip(
+        entries, papers, strict=True
+    ):
         pmcid = known_pmcid
         if lookup_pmid is not None:
             if lookup_pmid in failed_set:
                 resolution.lookup_failed += 1
+                if seed := paper.get("_seed_pmcid"):
+                    resolution.retry_seeds.add(seed)
                 continue
             article = found.get(lookup_pmid)
             if article is not None and article.pmcid:
@@ -1429,9 +1441,8 @@ def fetch_europepmc(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers whose full text Europe PMC received since
-            the workspace's last complete Europe PMC fetch (requires
-            workspace). The date filters ``FT_CDATE`` and is added to the
+        update: Fetch by full-text availability with a seven-day overlap after
+            this search's last complete run (requires workspace). The date filters ``FT_CDATE`` and is added to the
             search, whether built or given as ``query``. A list of
             ``pmcids`` isn't a search, so it is fetched in full and doesn't
             set the date.
@@ -1466,9 +1477,11 @@ def fetch_europepmc(
     """
     from .checkpoint import (
         FetchCheckpoint,
+        compute_config_hash,
         finish_checkpoint,
         get_checkpoint_path,
         load_checkpoint_if_exists,
+        trim_search_results,
     )
     from .ncbi import NCBIClient
     from .pmc import JATSValidator, save_pmc_article
@@ -1484,9 +1497,19 @@ def fetch_europepmc(
 
     # Update mode: search for the full text received since the last
     # complete fetch. A requested date range still filters publication date.
+    if pmcids is None and query is None:
+        query = EuropePMCClient.build_query(
+            author=author,
+            keywords=keywords,
+            date_from=date_from,
+            date_to=date_to,
+            open_access_only=open_access_only,
+            has_full_text=True,
+        )
+    search_key = compute_config_hash({"query": query})
     update_since = None
     if update and workspace and pmcids is None:
-        update_since = workspace.get_last_fetch_date("europepmc")
+        update_since = workspace.get_update_since("europepmc", search_key)
         if verbose:
             if update_since:
                 logger.info(
@@ -1515,74 +1538,9 @@ def fetch_europepmc(
         "unfinished": 0,
     }
 
-    client = EuropePMCClient()
-
-    # Get articles either by search or by PMCIDs. An empty list means
-    # "fetch nothing", not "search everything": with no search terms the
-    # query would match all of Europe PMC's open-access full text.
-    if pmcids is not None:
-        requested = []
-        for pmcid in pmcids:
-            try:
-                requested.append(normalize_pmcid(pmcid))
-            except ValueError as e:
-                logger.error("Skipping %r: %s", pmcid, e)
-                stats["errors"] += 1
-
-        found, failed = client._lookup_ids(requested, "PMCID")
-        failed_ids = set(failed)
-        articles = []
-        for pmcid in requested:
-            if pmcid in found:
-                articles.append(found[pmcid])
-            else:
-                if pmcid not in failed_ids:
-                    logger.error("PMCID not found in Europe PMC: %s", pmcid)
-                stats["errors"] += 1
-        stats["articles_found"] = len(articles)
-    else:
-        # Build and execute search
-        if query is None:
-            query = EuropePMCClient.build_query(
-                author=author,
-                keywords=keywords,
-                date_from=date_from,
-                date_to=date_to,
-                open_access_only=open_access_only,
-                has_full_text=True,
-            )
+    if pmcids is None:
+        assert query is not None
         query = filter_full_text_since(query, update_since)
-
-        if verbose:
-            logger.info("Query: %s", query)
-
-        try:
-            articles = list(
-                client.iter_search(query, max_results=max_results, raise_on_error=True)
-            )
-        except requests.RequestException as exc:
-            stats["errors"] = 1
-            stats["search_error"] = f"Europe PMC search failed: {exc}"
-            logger.error(stats["search_error"])
-            return stats
-        stats["articles_found"] = len(articles)
-
-    if verbose:
-        logger.info("Found %d articles", len(articles))
-
-    # Filter for articles with PMCIDs - these can be downloaded from NCBI
-    # regardless of Europe PMC's has_full_text flag
-    fetchable = [a for a in articles if a.pmcid]
-    stats["full_text_available"] = len(fetchable)
-
-    if verbose:
-        logger.info("%d have PMCIDs (downloadable from NCBI)", len(fetchable))
-
-    if not fetchable:
-        # A search that found nothing to download is complete
-        if set_update_date and workspace and pmcids is None and not stats["errors"]:
-            workspace.update_source_record("europepmc", 0, searched_at=searched_at)
-        return stats
 
     # Build config for checkpoint
     fetch_config = {
@@ -1615,6 +1573,82 @@ def fetch_europepmc(
                         checkpoint.completed_count,
                     )
 
+    client = EuropePMCClient()
+
+    # Get articles either by search or by PMCIDs. An empty list means
+    # "fetch nothing", not "search everything": with no search terms the
+    # query would match all of Europe PMC's open-access full text.
+    if pmcids is not None:
+        requested = []
+        for pmcid in pmcids:
+            try:
+                requested.append(normalize_pmcid(pmcid))
+            except ValueError as e:
+                logger.error("Skipping %r: %s", pmcid, e)
+                stats["errors"] += 1
+
+        # A saved plan already knows these IDs. Skip completed papers before
+        # their metadata lookup, including when the metadata service is down.
+        if keep_checkpoint and checkpoint is not None:
+            remaining = [i for i in requested if not checkpoint.should_skip(i)]
+            stats["skipped"] = len(requested) - len(remaining)
+            requested = remaining
+        found, failed = client._lookup_ids(requested, "PMCID")
+        failed_ids = set(failed)
+        articles = []
+        for pmcid in requested:
+            if pmcid in found:
+                articles.append(found[pmcid])
+            else:
+                if pmcid not in failed_ids:
+                    logger.error("PMCID not found in Europe PMC: %s", pmcid)
+                stats["errors"] += 1
+        stats["articles_found"] = len(articles) + stats["skipped"]
+    else:
+        # Execute the filtered query used by the checkpoint.
+        assert query is not None
+
+        if verbose:
+            logger.info("Query: %s", query)
+
+        try:
+            articles = list(
+                client.iter_search(
+                    query,
+                    max_results=max_results + 1
+                    if workspace and max_results
+                    else max_results,
+                    raise_on_error=True,
+                )
+            )
+        except requests.RequestException as exc:
+            stats["errors"] = 1
+            stats["search_error"] = f"Europe PMC search failed: {exc}"
+            logger.error(stats["search_error"])
+            return stats
+        limited = trim_search_results(articles, max_results)
+        set_update_date = set_update_date and not limited
+        stats["articles_found"] = len(articles)
+
+    if verbose:
+        logger.info("Found %d articles", len(articles))
+
+    # Filter for articles with PMCIDs - these can be downloaded from NCBI
+    # regardless of Europe PMC's has_full_text flag
+    fetchable = [a for a in articles if a.pmcid]
+    stats["full_text_available"] = len(fetchable) + stats["skipped"]
+
+    if verbose:
+        logger.info("%d have PMCIDs (downloadable from NCBI)", len(fetchable))
+
+    if not fetchable:
+        # A search that found nothing to download is complete
+        if set_update_date and workspace and pmcids is None and not stats["errors"]:
+            workspace.update_source_record(
+                "europepmc", 0, config_hash=search_key, searched_at=searched_at
+            )
+        return stats
+
     if checkpoint is None:
         checkpoint = FetchCheckpoint.create(
             config=fetch_config,
@@ -1642,7 +1676,10 @@ def fetch_europepmc(
     validator = JATSValidator()
     total = len(fetchable)
 
-    with workspace.batch_articles() if workspace else nullcontext():
+    with (
+        checkpoint.save_on_interrupt(checkpoint_path),
+        workspace.batch_articles() if workspace else nullcontext(),
+    ):
         for i, article in enumerate(fetchable):
             # We know pmcid is not None because we filtered for it above
             if article.pmcid is None:
@@ -1663,6 +1700,11 @@ def fetch_europepmc(
                 workspace.record_duplicate_skip(article.doi)
                 stats["duplicates_skipped"] += 1
                 # Mark as complete in checkpoint to avoid retry
+                checkpoint.mark_complete(article_pmcid)
+                continue
+
+            if update and workspace and workspace.has_file(f"{article_pmcid}.xml"):
+                stats["skipped"] += 1
                 checkpoint.mark_complete(article_pmcid)
                 continue
 
@@ -1760,7 +1802,10 @@ def fetch_europepmc(
         and stats["unfinished"] == 0
     ):
         workspace.update_source_record(
-            "europepmc", stats["fetched"], searched_at=searched_at
+            "europepmc",
+            stats["fetched"],
+            config_hash=search_key,
+            searched_at=searched_at,
         )
 
     if verbose:

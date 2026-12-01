@@ -263,11 +263,9 @@ def workspace_update_cmd(
 ) -> None:
     """Re-run workspace searches to fetch new papers.
 
-    For each source, re-runs its most recent search, by `text-fetch fetch`
-    or the source's own command, with --update: Europe PMC fetches the
-    papers whose full text it received since the source's last complete
-    fetch, the preprint servers the papers posted since then, and PMC
-    repeats the whole search and skips the papers already in the workspace.
+    Replay each distinct recorded search. Europe PMC and preprint sources
+    overlap the last complete search by seven days for late indexing. PMC
+    repeats the whole search and skips papers already in the workspace.
     A source with no complete fetch, such as after `workspace clear`, gets
     its whole search again. Fails if any source fails or if no source is
     updated.
@@ -311,7 +309,6 @@ def workspace_update_cmd(
     click.echo(f"Path: {ws.path}")
 
     # The sources searched or fetched before
-    source_records = ws.manifest.source_records
     searches = ws.get_searches()
     sources_to_update = [source] if source else _known_sources(ws, searches)
 
@@ -323,65 +320,51 @@ def workspace_update_cmd(
     click.echo(f"\nSources to update: {', '.join(sources_to_update)}")
 
     if dry_run:
-        click.echo("\n[DRY RUN] Would check for updates from:")
-        for src in sources_to_update:
-            record = source_records.get(src)
-            if not _last_search(searches, src):
-                click.echo(f"  {src}: no repeatable search recorded (skipped)")
-            elif record and record.last_fetch:
-                click.echo(f"  {src}: {_update_scope(src, record.last_fetch[:10])}")
-            else:
-                click.echo(f"  {src}: no complete fetch (whole search)")
-        click.echo("\nRun without --dry-run to fetch updates.")
-        return
-
-    # Actually perform updates - per-source tracking
+        click.echo("\n[DRY RUN] Would repeat these workspace searches:")
     update_results: dict[str, dict[str, Any]] = {}
     total_new = 0
-
     for src in sources_to_update:
-        record = source_records.get(src)
-        if record and record.last_fetch:
-            scope = _update_scope(src, record.last_fetch[:10])
-            click.echo(f"\n{src}: Checking for {scope}...")
-        else:
-            click.echo(f"\n{src}: No complete fetch recorded, repeating the search")
-
-        # The most recent search for this source
-        search_config = _last_search(searches, src)
-        if not search_config:
-            click.echo("  No repeatable search recorded, skipping")
+        recorded = _searches_for_source(searches, src)
+        if not recorded:
+            click.echo(f"  {src}: no repeatable search recorded (skipped)")
             update_results[src] = {"status": "skipped", "reason": "no search config"}
             continue
 
-        try:
-            stats = _run_source_update(
-                src=src,
-                search_config=search_config,
-                workspace=ws,
-                grobid_url=resolved_grobid,
-                email=resolved_email,
-                api_key=resolved_api_key,
-                verbose=verbose,
-            )
-            error = stats.get("search_error") or stats.get("error")
-            if error:
-                raise RuntimeError(error)
+        result: dict[str, Any] = {"status": "success", "fetched": 0, "valid": 0}
+        failures = []
+        for search in recorded:
+            click.echo(f"  {src}: {search.id}")
+            if dry_run:
+                continue
+            try:
+                stats = _run_source_update(
+                    src=src,
+                    search_config=search.config,
+                    workspace=ws,
+                    grobid_url=resolved_grobid,
+                    email=resolved_email,
+                    api_key=resolved_api_key,
+                    verbose=verbose,
+                )
+                fetched = stats.get(
+                    "fetched", stats.get("valid", 0) + stats.get("incomplete", 0)
+                )
+                result["fetched"] += fetched
+                result["valid"] += stats.get("valid", 0)
+                total_new += fetched
+                error = stats.get("search_error") or stats.get("error")
+                if error or stats.get("errors"):
+                    raise RuntimeError(error or f"{stats['errors']} article errors")
+            except Exception as exc:
+                failures.append(f"{search.id}: {exc}")
+                click.echo(f"  Error: {exc}")
+        if failures:
+            result.update(status="error", error=", ".join(failures))
+        update_results[src] = result
 
-            new_papers = stats.get("fetched", 0) + stats.get("converted", 0)
-            total_new += new_papers
-            update_results[src] = {
-                "status": "success",
-                "fetched": new_papers,
-                "valid": stats.get("valid", 0),
-                "incomplete": stats.get("incomplete", 0),
-                "errors": stats.get("errors", 0),
-            }
-            click.echo(f"  Fetched {new_papers} new papers")
-
-        except Exception as e:
-            click.echo(f"  Error: {e}")
-            update_results[src] = {"status": "error", "error": str(e)}
+    if dry_run:
+        click.echo("\nRun without --dry-run to fetch updates.")
+        return
 
     # Summary
     updated = [r for r in update_results.values() if r["status"] == "success"]
@@ -411,15 +394,6 @@ def workspace_update_cmd(
         ctx.exit(1)
 
 
-def _update_scope(src: str, date: str) -> str:
-    """Describe the papers an update of the source looks for."""
-    if src == "pmc":
-        return "papers not yet in the workspace"
-    if src == "europepmc":
-        return f"papers with full text since {date}"
-    return f"papers posted since {date}"
-
-
 def _known_sources(ws: Any, searches: list[SearchRecord]) -> list[str]:
     """Sources with an update date or a recorded search, in that order."""
     sources = list(ws.manifest.source_records)
@@ -446,22 +420,30 @@ _ID_LISTS = {
 }
 
 
-def _last_search(searches: list[SearchRecord], src: str) -> dict[str, Any] | None:
-    """The config of the most recent search that fetched from a source.
+def _searches_for_source(searches: list[SearchRecord], src: str) -> list[SearchRecord]:
+    """Return the newest record of each distinct, repeatable search."""
+    from ..checkpoint import compute_config_hash
 
-    Searches by `text-fetch fetch` cover each of their sources; fetches of
-    a list of IDs are passed over.
-    """
-    for search in searches:  # newest first
+    seen = set()
+    records = []
+    for search in searches:
         config = search.config
-        if not _repeatable(config):
+        sources = (
+            (config.get("sources") or ["pmc"])
+            if config.get("source") == "unified"
+            else [config.get("source")]
+        )
+        if src not in sources or not _repeatable(config):
             continue
-        if config.get("source") == "unified":
-            if src in (config.get("sources") or ["pmc"]):
-                return config
-        elif config.get("source") == src:
-            return config
-    return None
+        identity = dict(config)
+        if "search_config" in identity:
+            identity.pop("config_file", None)
+        identity.pop("sources", None)
+        key = compute_config_hash(identity)
+        if key not in seen:
+            seen.add(key)
+            records.append(search)
+    return records
 
 
 def _repeatable(config: dict[str, Any]) -> bool:
@@ -507,7 +489,7 @@ def _run_unified_update(
     from ..fetch import unified_fetch
 
     config = _recorded_search_config(search_config)
-    if config is None:  # _last_search passes over such records
+    if config is None:
         raise ValueError("Can't repeat the search: no config file recorded")
     config.sources = [src]
 
@@ -552,17 +534,43 @@ def _run_source_update(
         if not email:
             raise ValueError("NCBI email required for Europe PMC update")
 
-        # The expansion isn't repeated here. The update date stays, so a
-        # later `europepmc fetch --expand --update` expands the new seeds.
         expanded = bool(
             search_config.get("expand_references")
             or search_config.get("expand_citations")
         )
         if expanded:
-            click.echo(
-                "  Citation expansion isn't repeated; the update date stays. "
-                "Run `text-fetch europepmc fetch --expand --update` to expand."
+            from ..europepmc import EuropePMCClient
+            from ..fetch import _expansion_source_stats, _handle_europepmc_expansion
+            from ..query import SearchConfig
+
+            query = search_config.get("query") or EuropePMCClient.build_query(
+                author=search_config.get("author"),
+                keywords=search_config.get("keywords"),
+                date_from=search_config.get("date_from"),
+                date_to=search_config.get("date_to"),
+                open_access_only=search_config.get("open_access_only", True),
+                has_full_text=False,
             )
+            result = _handle_europepmc_expansion(
+                config=SearchConfig(
+                    max_results_per_source=search_config.get("max_results") or 0
+                ),
+                output_dir=workspace.path,
+                plan_dir=workspace.path,
+                workspace=workspace,
+                email=email,
+                api_key=api_key,
+                verbose=verbose,
+                progress_callback=None,
+                expand_references=bool(search_config.get("expand_references")),
+                expand_citations=bool(search_config.get("expand_citations")),
+                expansion_depth=search_config.get("expansion_depth", 1),
+                max_expansion=search_config.get("max_expansion") or None,
+                dry_run=False,
+                update=True,
+                seed_query=query,
+            )
+            return _expansion_source_stats(result)
 
         return fetch_europepmc(
             query=search_config.get("query"),
@@ -572,13 +580,12 @@ def _run_source_update(
             date_to=search_config.get("date_to"),
             output_dir=str(workspace.path),
             workspace=workspace,
-            max_results=search_config.get("max_results", 100),
+            max_results=search_config.get("max_results"),
             open_access_only=search_config.get("open_access_only", True),
             verbose=verbose,
             update=True,
             email=email,
             api_key=api_key,
-            set_update_date=not expanded,
         )
 
     elif src == "biorxiv":

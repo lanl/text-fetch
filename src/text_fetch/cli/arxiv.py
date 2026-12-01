@@ -46,7 +46,7 @@ def arxiv(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers submitted since the last complete arXiv fetch "
+    help="Update this search by submission date, with a seven-day overlap "
     "(requires workspace)",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")

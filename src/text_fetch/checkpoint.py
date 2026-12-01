@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "CheckpointError",
+    "compute_config_hash",
     "FetchCheckpoint",
 ]
 
@@ -11,7 +12,8 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +26,7 @@ class CheckpointError(Exception):
     """Checkpoint-related errors."""
 
 
-def _compute_config_hash(config: dict[str, Any]) -> str:
+def compute_config_hash(config: dict[str, Any]) -> str:
     """Compute SHA256 hash of config for change detection.
 
     Args:
@@ -36,6 +38,19 @@ def _compute_config_hash(config: dict[str, Any]) -> str:
     # Sort keys for deterministic ordering
     config_str = json.dumps(config, sort_keys=True)
     return hashlib.sha256(config_str.encode()).hexdigest()[:16]
+
+
+def trim_search_results(articles: list, limit: int | None) -> bool:
+    """Drop the lookahead record and report whether the search was capped."""
+    if limit and len(articles) > limit:
+        del articles[limit:]
+        logger.warning(
+            "Search exceeded its limit of %d results. The workspace update date "
+            "will stay unchanged. Raise or remove the limit to cover all matches.",
+            limit,
+        )
+        return True
+    return False
 
 
 @dataclass
@@ -144,7 +159,7 @@ class FetchCheckpoint(_CheckpointFields):
         now = datetime.now(UTC).isoformat()
         return cls(
             checkpoint_id=str(uuid.uuid4()),
-            config_hash=_compute_config_hash(config),
+            config_hash=compute_config_hash(config),
             source=source,
             total_expected=total_expected,
             completed=[],
@@ -373,6 +388,15 @@ class FetchCheckpoint(_CheckpointFields):
         self._save_counter = 0
         self._last_save_time = time.time()
 
+    @contextmanager
+    def save_on_interrupt(self, path: Path) -> Iterator[None]:
+        """Flush completions since the last periodic save on Ctrl-C."""
+        try:
+            yield
+        except KeyboardInterrupt:
+            self.save(path)
+            raise
+
     def validate_config(self, config: dict[str, Any]) -> bool:
         """Check if config matches checkpoint config.
 
@@ -382,7 +406,7 @@ class FetchCheckpoint(_CheckpointFields):
         Returns:
             True if configs match.
         """
-        new_hash = _compute_config_hash(config)
+        new_hash = compute_config_hash(config)
         return new_hash == self.config_hash
 
     def get_progress(self) -> dict[str, Any]:

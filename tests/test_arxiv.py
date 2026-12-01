@@ -371,7 +371,7 @@ class TestFetchArxivUpdate:
         from text_fetch.workspace import Workspace
 
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "arxiv", "2025-06-01")
+        set_update_date(ws, "arxiv", "2025-06-01", {"query": "cat:q-bio.MN"})
         requests_mock.get("http://grobid.test/api/isalive", text="true")
         search = requests_mock.get(
             ArxivClient.BASE_URL, text='<feed xmlns="http://www.w3.org/2005/Atom"/>'
@@ -386,6 +386,48 @@ class TestFetchArxivUpdate:
 
         sent = parse_qs(urlsplit(search.last_request.url).query)["search_query"]
         assert sent == [
-            "(cat:q-bio.MN) AND submittedDate:[202506010000 TO 300012312359]"
+            "(cat:q-bio.MN) AND submittedDate:[202505250000 TO 300012312359]"
         ]
         assert stats["errors"] == 0
+
+    def test_overlap_skips_doi_less_work_by_versioned_identifier(
+        self, tmp_path, requests_mock, no_rate_limit
+    ):
+        from text_fetch.arxiv import fetch_arxiv
+        from text_fetch.preprint_files import preprint_filename
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        article_id = "hep-th/9901001v1"
+        filename = preprint_filename(ws.path, "arxiv", article_id, ws)
+        ws.add_file("<article/>", None, "arxiv", "s", False, filename)
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        requests_mock.get(
+            ArxivClient.BASE_URL,
+            text=f'<feed xmlns="http://www.w3.org/2005/Atom">'
+            f"<entry><id>https://arxiv.org/abs/{article_id}</id></entry></feed>",
+        )
+        stats = fetch_arxiv(
+            query="q", workspace=ws, grobid_url="http://grobid.test", update=True
+        )
+        assert stats["skipped"] == 1
+        assert stats["errors"] == stats["pdfs_downloaded"] == 0
+        assert requests_mock.call_count == 2
+
+    def test_malformed_workspace_hit_does_not_set_update_date(
+        self, tmp_path, requests_mock, no_rate_limit
+    ):
+        from text_fetch.arxiv import fetch_arxiv
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        requests_mock.get(
+            ArxivClient.BASE_URL,
+            text='<feed xmlns="http://www.w3.org/2005/Atom">' "<entry/></feed>",
+        )
+        stats = fetch_arxiv(
+            query="q", workspace=ws, grobid_url="http://grobid.test", update=True
+        )
+        assert stats["errors"] == 1
+        assert ws.get_last_fetch_date("arxiv") is None

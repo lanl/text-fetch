@@ -26,9 +26,11 @@ from lxml import etree, html
 
 from .checkpoint import (
     FetchCheckpoint,
+    compute_config_hash,
     finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
+    trim_search_results,
 )
 from .common import RateLimiter
 
@@ -494,8 +496,8 @@ def fetch_chemrxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(item_id, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers posted since the workspace's last complete
-            ChemRxiv fetch (requires workspace). A list of ``item_ids``
+        update: Fetch by posting date with a seven-day overlap after this
+            search's last complete run (requires workspace). A list of ``item_ids``
             isn't a search, so it is fetched in full and doesn't set the
             date.
 
@@ -515,9 +517,17 @@ def fetch_chemrxiv(
         search_id = None
 
     # Handle update mode - adjust date_from based on last fetch
+    search_key = compute_config_hash(
+        {
+            "term": term,
+            "category_ids": sorted(category_ids or []),
+            "date_from": date_from,
+            "date_to": date_to,
+        }
+    )
     effective_date_from = date_from
     if update and workspace:
-        last_fetch = workspace.get_last_fetch_date("chemrxiv")
+        last_fetch = workspace.get_update_since("chemrxiv", search_key)
         if last_fetch:
             # Start at the later of the requested date and the last fetch
             effective_date_from = max(date_from or last_fetch, last_fetch)
@@ -560,6 +570,14 @@ def fetch_chemrxiv(
                 stats["errors"] += 1
                 continue
             articles.append(article)
+    elif (
+        update
+        and date_to
+        and effective_date_from
+        and effective_date_from > date_to
+        and effective_date_from != date_from
+    ):
+        articles = []
     else:
         try:
             articles = list(
@@ -568,7 +586,9 @@ def fetch_chemrxiv(
                     category_ids=category_ids,
                     date_from=effective_date_from,
                     date_to=date_to,
-                    max_results=max_results,
+                    max_results=max_results + 1
+                    if workspace and max_results
+                    else max_results,
                 )
             )
         except requests.RequestException as exc:
@@ -577,6 +597,7 @@ def fetch_chemrxiv(
             logger.error(stats["search_error"])
             return stats
 
+    limited = not item_ids and trim_search_results(articles, max_results)
     stats["articles_found"] = len(articles)
 
     if verbose:
@@ -585,7 +606,9 @@ def fetch_chemrxiv(
     if not articles:
         # A search that found nothing is complete
         if workspace and not item_ids:
-            workspace.update_source_record("chemrxiv", 0, searched_at=searched_at)
+            workspace.update_source_record(
+                "chemrxiv", 0, config_hash=search_key, searched_at=searched_at
+            )
         return stats
 
     # Build config for checkpoint
@@ -714,9 +737,12 @@ def fetch_chemrxiv(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and not item_ids and stats["errors"] == 0:
+    if workspace and not item_ids and not limited and stats["errors"] == 0:
         workspace.update_source_record(
-            "chemrxiv", stats["valid"] + stats["incomplete"], searched_at=searched_at
+            "chemrxiv",
+            stats["valid"] + stats["incomplete"],
+            config_hash=search_key,
+            searched_at=searched_at,
         )
 
     if verbose:

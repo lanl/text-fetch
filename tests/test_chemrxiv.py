@@ -396,7 +396,17 @@ class TestFetchChemrxivUpdate:
         from text_fetch.workspace import Workspace
 
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "chemrxiv", "2025-06-01")
+        set_update_date(
+            ws,
+            "chemrxiv",
+            "2025-06-01",
+            {
+                "term": "x",
+                "category_ids": [],
+                "date_from": "2026-01-01",
+                "date_to": None,
+            },
+        )
         client = mock_client_class.return_value
         client.iter_search.return_value = iter([])
 
@@ -418,3 +428,33 @@ class TestFetchChemrxivUpdate:
         fetch_chemrxiv(item_ids=["abc"], workspace=ws)
 
         assert Workspace.load(ws.path).get_source_record("chemrxiv") is None
+
+    def test_queries_share_neither_the_date_nor_the_limit(
+        self, tmp_path, requests_mock, no_rate_limit, set_update_date
+    ):
+        from text_fetch.chemrxiv import fetch_chemrxiv
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(
+            ws,
+            "chemrxiv",
+            "2025-06-10",
+            {"term": "alpha", "category_ids": [], "date_from": None, "date_to": None},
+        )
+        items = [work(), work(doi="10.26434/chemrxiv-2026-abcde")]
+        for item in items:
+            ws.add_file("<article/>", item["DOI"], "chemrxiv", "s", True)
+        search = requests_mock.get(WORKS, json=page(items))
+        requests_mock.get("http://grobid.test/api/isalive", text="true")
+        options = dict(
+            workspace=ws, update=True, grobid_url="http://grobid.test", max_results=1
+        )
+        for term in ("alpha", "beta"):
+            stats = fetch_chemrxiv(term=term, **options)
+            assert stats["articles_found"] == 1
+            assert stats["errors"] == 0
+        sent = [r.qs["filter"][0] for r in search.request_history]
+        assert "from-posted-date:2025-06-03" in sent[0]
+        assert "from-posted-date:" not in sent[1]
+        assert ws.get_last_fetch_date("chemrxiv") == "2025-06-10"

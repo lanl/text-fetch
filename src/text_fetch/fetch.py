@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from .common import normalize_pmcid
+from .checkpoint import compute_config_hash
+from .common import normalize_pmcid, staged_file
 from .query import SearchConfig
 
 if TYPE_CHECKING:
@@ -73,6 +74,12 @@ class ExpansionPlan:
     # The file the plan was saved to or loaded from (not serialized)
     path: Path | None = field(default=None, repr=False, compare=False)
 
+    # Keep a confirmed in-memory preview tied to the search that created it.
+    # A plan imported from JSON only describes a list of articles to fetch.
+    _preview_search: tuple[Path, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
     @classmethod
     def from_json(cls, path: Path) -> ExpansionPlan:
         """Load expansion plan from JSON file.
@@ -124,7 +131,8 @@ class ExpansionPlan:
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         plan_path = output_dir / ".expansion_plan.json"
-        plan_path.write_text(self.to_json())
+        with staged_file(plan_path) as staged:
+            staged.write_text(self.to_json(), encoding="utf-8")
         self.path = plan_path
         return plan_path
 
@@ -175,9 +183,9 @@ def unified_fetch(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(source, id, current, total).
         resume: Resume from checkpoints for interrupted fetches.
-        update: Only fetch papers that became available since each source's
-            last complete fetch (requires workspace). An expansion searches
-            only for seeds whose full text arrived since then; a given
+        update: Overlap each search's last complete run by seven days
+            (requires workspace). An expansion searches for recent seeds
+            and retries seeds with failed link or identifier lookups; a given
             expansion plan is fetched as it is.
         expand_references: Expand by following references (europepmc only).
             None uses the config's ``expand_references``.
@@ -567,6 +575,10 @@ def _handle_europepmc_expansion(
     resume: bool = False,
     expansion_plan: ExpansionPlan | None = None,
     update: bool = False,
+    *,
+    seed_query: str | None = None,
+    seed_pmcids: list[str] | None = None,
+    confirm_expansion: Callable[[ExpansionPlan], bool] | None = None,
 ) -> dict[str, Any]:
     """Handle Europe PMC fetch with citation/reference expansion.
 
@@ -596,8 +608,11 @@ def _handle_europepmc_expansion(
         resume: Reuse a matching saved plan, and resume each download step
             from its checkpoint.
         expansion_plan: Plan to fetch instead of searching and expanding.
-        update: Search only for seeds whose full text Europe PMC received
-            since the workspace's last complete Europe PMC fetch.
+        seed_query: Native Europe PMC query in place of the config's query.
+        seed_pmcids: Explicit normalized IDs in place of a seed search.
+        confirm_expansion: Prompt after downloading the seeds, before expanded papers.
+        update: Search by full-text availability, overlapping this search's
+            last completion by seven days and retrying pending seeds.
 
     Returns:
         Dictionary with expansion statistics.
@@ -612,11 +627,8 @@ def _handle_europepmc_expansion(
 
     from .europepmc import filter_full_text_since
 
-    update_since = None
-    if update and workspace:
-        update_since = workspace.get_last_fetch_date("europepmc")
-    query = filter_full_text_since(config.to_europepmc_query(), update_since)
-    expansion_config = {
+    base_query = seed_query if seed_query is not None else config.to_europepmc_query()
+    expansion_config: dict[str, Any] = {
         "expand_references": expand_references,
         "expand_citations": expand_citations,
         "depth": expansion_depth,
@@ -624,6 +636,18 @@ def _handle_europepmc_expansion(
         # The seed search's limit
         "max_results": config.result_limit("europepmc"),
     }
+    if seed_pmcids is not None:
+        expansion_config["seed_pmcids"] = seed_pmcids
+    search_key = compute_config_hash({"query": base_query, **expansion_config})
+    update_since = (
+        workspace.get_update_since("europepmc", search_key)
+        if update and workspace and seed_pmcids is None
+        else None
+    )
+    query = filter_full_text_since(base_query, update_since)
+    retry_pmcids = []
+    if workspace and (record := workspace.get_source_record("europepmc")):
+        retry_pmcids = record.expansion_retries.get(search_key, [])
     plan_path = plan_dir / _PLAN_FILENAME
 
     plan = expansion_plan
@@ -640,6 +664,7 @@ def _handle_europepmc_expansion(
             expansion_config=expansion_config,
             verbose=verbose,
             progress_callback=progress_callback,
+            retry_pmcids=retry_pmcids,
         )
         # Saved before downloading, so an interrupted fetch can resume it
         plan.save(plan_dir)
@@ -649,6 +674,8 @@ def _handle_europepmc_expansion(
     result = _plan_preview(plan)
     result["plan_reused"] = plan_reused
     if dry_run:
+        if workspace:
+            plan._preview_search = (workspace.path, search_key)
         result["expansion_plan"] = plan
         result["plan_saved"] = str(plan_path)
         return result
@@ -663,8 +690,28 @@ def _handle_europepmc_expansion(
         progress_callback=progress_callback,
         resume=resume,
         max_expansion=max_expansion,
+        confirm_expansion=confirm_expansion,
     )
     if fetch_stats.pop("complete"):
+        # An imported plan is an explicit list. Only a search run here may
+        # advance its own date. Legacy plans lack evidence of completeness.
+        if (
+            workspace
+            and (
+                expansion_plan is None
+                or plan._preview_search == (workspace.path, search_key)
+            )
+            and seed_pmcids is None
+            and plan.stats.get("search_limited") is False
+            and not plan.stats.get("invalid_seed_pmcids")
+        ):
+            workspace.update_source_record(
+                "europepmc",
+                fetch_stats["seeds_fetched"] + fetch_stats["expanded_fetched"],
+                config_hash=search_key,
+                searched_at=plan.created_at,
+                retry_pmcids=(plan.stats["retried_seeds"], plan.stats["retry_seeds"]),
+            )
         _mark_plan_fetched(plan)
     result.update(fetch_stats)
     return result
@@ -676,6 +723,7 @@ def _build_expansion_plan(
     expansion_config: dict[str, Any],
     verbose: bool,
     progress_callback: Callable[[str, str, int, int], None] | None,
+    retry_pmcids: list[str] | None = None,
 ) -> ExpansionPlan:
     """Search for the seed papers, expand them, and list what to fetch.
 
@@ -700,62 +748,65 @@ def _build_expansion_plan(
     # fetched includes full text that arrived while it was being made
     created_at = datetime.now(UTC).isoformat()
 
-    def search_page(
-        cursor: str = "*",
-    ) -> tuple[list[EuropePMCArticle], str | None, int]:
-        # A failed page raises, so a search outage fails the source instead
-        # of expanding an empty or partial seed list
-        try:
-            return client.search(query, cursor=cursor, raise_on_error=True)
-        except requests.RequestException as exc:
-            raise requests.RequestException(f"Europe PMC search failed: {exc}") from exc
-
-    # Phase 1: Search for seed papers (metadata only, don't download yet)
-    if verbose:
-        logger.info("Searching for seed papers: %s", query)
-
-    # First API call to get total count (hitCount)
-    first_batch, next_cursor, total_from_api = search_page()
-
-    # Effective total - capped by max_results if set
-    effective_total = (
-        min(total_from_api, max_results) if max_results else total_from_api
-    )
-
-    if verbose:
-        logger.info("Europe PMC reports %d matching articles", total_from_api)
-        if max_results and total_from_api > max_results:
-            logger.info("Limiting to %d (--max-results)", max_results)
-
-    # Collect all seeds with proper progress
-    seeds: list[EuropePMCArticle] = []
-
-    # Add first batch
-    for article in first_batch:
-        if max_results and len(seeds) >= max_results:
-            break
-        seeds.append(article)
-
-    # Report progress for first batch
-    if progress_callback:
-        progress_callback(
-            "europepmc", f"search:{len(seeds)}", len(seeds), effective_total
-        )
-
-    # Continue pagination if needed
-    cursor = next_cursor
-    while cursor and (not max_results or len(seeds) < max_results):
-        batch, cursor, _ = search_page(cursor)
-        for article in batch:
-            if max_results and len(seeds) >= max_results:
-                break
-            seeds.append(article)
-
-        # Report progress
-        if progress_callback:
-            progress_callback(
-                "europepmc", f"search:{len(seeds)}", len(seeds), effective_total
+    requested_pmcids = expansion_config.get("seed_pmcids")
+    missing_seed_pmcids = 0
+    if requested_pmcids is not None:
+        found, failed = client._lookup_ids(requested_pmcids, "PMCID")
+        if failed:
+            raise requests.RequestException(
+                f"Europe PMC lookup failed for {len(failed)} requested seed PMCIDs"
             )
+        seeds = [found[pmcid] for pmcid in requested_pmcids if pmcid in found]
+        missing_seed_pmcids = len(requested_pmcids) - len(seeds)
+        total_from_api = len(seeds)
+    else:
+        seeds = []
+        cursor = "*"
+        seen_cursors = {cursor}
+        total_from_api = 0
+        while True:
+            try:
+                batch, next_cursor, page_total = client.search(
+                    query, cursor=cursor, raise_on_error=True
+                )
+            except requests.RequestException as exc:
+                raise requests.RequestException(
+                    f"Europe PMC search failed: {exc}"
+                ) from exc
+            if cursor == "*":
+                total_from_api = page_total
+            limit = min(total_from_api, max_results) if max_results else total_from_api
+            seeds.extend(batch[: limit - len(seeds)])
+            if progress_callback:
+                progress_callback(
+                    "europepmc", f"search:{len(seeds)}", len(seeds), limit
+                )
+            if len(seeds) >= limit:
+                break
+            if not batch or not next_cursor or next_cursor in seen_cursors:
+                raise requests.RequestException(
+                    f"Europe PMC search ended after {len(seeds)} of {limit} seed records"
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+    search_limited = bool(
+        requested_pmcids is None and max_results and total_from_api > max_results
+    )
+    if search_limited:
+        logger.warning(
+            "Seed search was limited. The workspace update date will stay unchanged."
+        )
+    # A repeatedly failing citation/PMID lookup only reopens its seed.
+    # Retry outside the date window and outside the new-seed result limit.
+    retry_pmcids = retry_pmcids or []
+    already_found = {s.pmcid for s in seeds}
+    outstanding = [pmcid for pmcid in retry_pmcids if pmcid not in already_found]
+    missing_retries = set(outstanding)
+    if outstanding:
+        recovered, _ = client._lookup_ids(outstanding, "PMCID")
+        seeds.extend(recovered.values())
+        missing_retries.difference_update(recovered)
 
     # Filter to papers with PMCIDs (downloadable)
     seeds_with_pmcid = [s for s in seeds if s.pmcid]
@@ -808,6 +859,17 @@ def _build_expansion_plan(
         progress_callback=expansion_progress,
     )
 
+    if (
+        expansion_config["max_expansion"]
+        and expansion_result.total_expanded >= expansion_config["max_expansion"]
+    ):
+        # The expansion budget can stop BFS before a pending seed's turn.
+        # Keep its old date and pending IDs until the whole graph fits.
+        search_limited = True
+        logger.warning(
+            "Expansion reached its paper limit. The workspace update date will stay unchanged."
+        )
+
     # Phase 3: Find each expanded paper's PMCID. Citation and reference
     # records carry a PMID or other ID, rarely a PMCID.
     resolution = resolve_expanded_pmcids(
@@ -835,9 +897,18 @@ def _build_expansion_plan(
         expanded_pmcids=resolution.pmcids,
         expansion_config=expansion_config,
         stats={
+            "search_limited": search_limited,
+            "retried_seeds": retry_pmcids,
+            "retry_seeds": sorted(
+                missing_retries
+                | resolution.retry_seeds
+                | set(expansion_result.id_issues.get("retry_seeds", []))
+            ),
             "seeds_found": len(seeds),
             "seeds_with_pmcid": len(seeds_with_pmcid),
             "invalid_seed_pmcids": len(seeds_with_pmcid) - len(valid_seed_pmcids),
+            "missing_seed_pmcids": missing_seed_pmcids,
+            "no_id_count": len(expansion_result.id_issues.get("no_id", [])),
             "expansion_stats": expansion_result.expansion_stats,
             "seed_coverage": expansion_result.seed_coverage,
             "layers": expansion_result.layers,
@@ -845,6 +916,11 @@ def _build_expansion_plan(
                 "downloadable": len(resolution.pmcids),
                 "already_listed": resolution.already_listed,
                 "without_pmcid": resolution.total_without_pmcid,
+                "downloadable_by_direction": {
+                    direction: len(ids)
+                    for direction, ids in resolution.by_direction.items()
+                },
+                "without_pmcid_by_direction": resolution.without_pmcid,
                 "lookup_failed": resolution.lookup_failed,
             },
         },
@@ -906,7 +982,8 @@ def _mark_plan_fetched(plan: ExpansionPlan) -> None:
     if saved.created_at != plan.created_at:
         return
     saved.fetched_at = datetime.now(UTC).isoformat()
-    path.write_text(saved.to_json())
+    with staged_file(path) as staged:
+        staged.write_text(saved.to_json(), encoding="utf-8")
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -932,6 +1009,7 @@ def _plan_preview(plan: ExpansionPlan) -> dict[str, Any]:
             "articles_found": _count(stats.get("seeds_found")),
             "with_pmcid": seeds_with_pmcid,
             "invalid_pmcid": _count(stats.get("invalid_seed_pmcids")),
+            "missing_pmcid": _count(stats.get("missing_seed_pmcids")),
             # Distinct valid PMCIDs: what the seed fetch will request
             "downloadable": len(plan.seed_pmcids),
         },
@@ -956,15 +1034,14 @@ def _fetch_plan_papers(
     progress_callback: Callable[[str, str, int, int], None] | None,
     resume: bool = False,
     max_expansion: int | None = None,
+    confirm_expansion: Callable[[ExpansionPlan], bool] | None = None,
 ) -> dict[str, Any]:
     """Fetch a plan's seed papers, then its expanded papers.
 
     Each step has its own checkpoint. Both are kept until every paper in
     the plan is done, so ``resume`` skips the papers already saved in
-    either step and retries the rest. Once every paper is done, a workspace
-    records the plan's search as its last complete Europe PMC fetch, unless
-    the plan may be missing papers because a citation list or PMID lookup
-    failed while it was made.
+    either step and retries the rest. Finishing an explicit list leaves the
+    workspace's search dates alone. The caller records dates for searches.
 
     Args:
         plan: Expansion plan to fetch.
@@ -976,6 +1053,8 @@ def _fetch_plan_papers(
         progress_callback: Progress callback.
         resume: Resume each step from its checkpoint.
         max_expansion: Fetch at most this many of the expanded papers.
+        confirm_expansion: Optional confirmation after fetching the seeds. A
+            declined expansion leaves the plan and checkpoints available to resume.
 
     Returns:
         ``seeds_*`` and ``expanded_*`` counts, ``total_unique``, and
@@ -995,8 +1074,8 @@ def _fetch_plan_papers(
         expanded_pmcids = expanded_pmcids[:max_expansion]
 
     def fetch(pmcids: list[str], checkpoint_name: str) -> dict[str, Any]:
-        # No update: it doesn't change a list of PMC IDs, and its date would
-        # make a resumed step's checkpoint look out of date
+        # An explicit list has no date filter. Reuse workspace files by PMCID
+        # when the search window or a retry includes DOI-less papers again.
         return fetch_europepmc(
             pmcids=pmcids,
             output_dir=output_dir,
@@ -1007,6 +1086,7 @@ def _fetch_plan_papers(
             email=email,
             api_key=api_key,
             checkpoint_name=checkpoint_name,
+            update=workspace is not None,
             keep_checkpoint=True,
         )
 
@@ -1017,13 +1097,14 @@ def _fetch_plan_papers(
     if verbose:
         logger.info("Fetching %d expanded papers...", len(expanded_pmcids))
     expanded_stats: dict[str, Any] = {"fetched": 0, "valid": 0}
-    if expanded_pmcids:
+    confirmed = confirm_expansion is None or confirm_expansion(plan)
+    if expanded_pmcids and confirmed:
         expanded_stats = fetch(expanded_pmcids, _EXPANDED_CHECKPOINT)
 
     # Both checkpoints go once every paper is done. An error (such as a
     # failed lookup, which leaves the paper out of the step's checkpoint)
     # means a paper isn't.
-    complete = not any(
+    complete = confirmed and not any(
         step.get("unfinished") or step.get("errors")
         for step in (seed_stats, expanded_stats)
     )
@@ -1031,20 +1112,6 @@ def _fetch_plan_papers(
         checkpoint_dir = workspace.path if workspace else output_dir
         clear_checkpoint(checkpoint_dir, _SEEDS_CHECKPOINT)
         clear_checkpoint(checkpoint_dir, _EXPANDED_CHECKPOINT)
-        # The steps fetch lists of PMC IDs, which don't set the update date.
-        # The plan's search does, now that all it found is fetched. A plan
-        # missing papers keeps the old date, so an update expands again.
-        plan_stats = _dict(plan.stats)
-        missing = _count(
-            _dict(plan_stats.get("expansion_stats")).get("lookup_failed")
-        ) + _count(_dict(plan_stats.get("pmcid_lookup")).get("lookup_failed"))
-        if workspace and not missing:
-            workspace.update_source_record(
-                "europepmc",
-                seed_stats.get("fetched", 0) + expanded_stats.get("fetched", 0),
-                searched_at=plan.created_at,
-            )
-
     # Seeds whose PMCID was malformed were left out of the plan; each one
     # is a paper that couldn't be fetched
     invalid_seeds = _count(_dict(plan.stats).get("invalid_seed_pmcids"))
@@ -1054,9 +1121,11 @@ def _fetch_plan_papers(
         "complete": complete,
     }
     for group, group_stats in (("seeds", seed_stats), ("expanded", expanded_stats)):
-        for key in _FETCH_COUNTS:
+        for key in (*_FETCH_COUNTS, "skipped", "unfinished"):
             result[f"{group}_{key}"] = group_stats.get(key, 0)
-    result["seeds_errors"] += invalid_seeds
+    result["seeds_errors"] += invalid_seeds + _count(
+        _dict(plan.stats).get("missing_seed_pmcids")
+    )
     return result
 
 

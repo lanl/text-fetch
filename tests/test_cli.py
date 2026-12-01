@@ -2191,38 +2191,96 @@ class TestExpansionResumeCommand:
 class TestEuropepmcExpansionResume:
     """europepmc fetch --expand resumes its expanded papers on their own."""
 
+    @pytest.mark.parametrize("workspace", [False, True])
+    @pytest.mark.parametrize("seeds", [["--query", "x"], ["--pmcid", "1"]])
     def test_expanded_papers_resume_from_their_checkpoint(
-        self, runner: CliRunner, tmp_path: Path, monkeypatch, expansion_apis
-    ) -> None:
-        """An expanded paper saved before the interruption isn't fetched again.
-
-        The expanded papers used to share the seeds' checkpoint, and were
-        fetched without --resume, so a resumed run started them over.
-        """
-        from text_fetch.checkpoint import FetchCheckpoint
-
+        self, runner, tmp_path, monkeypatch, expansion_apis, workspace, seeds
+    ):
+        """The second run skips the graph, all seeds, and completed expanded papers."""
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
         apis = expansion_apis(n_references=3)
-        args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
+        args = ["europepmc", "fetch", *seeds, "--expand-references"]
         args += ["--email", "a@b.org", "--out", "o", "--yes"]
+        root = Path("o")
+        if workspace:
+            root = Path("ws")
+            args += ["--workspace", str(root)]
+        plan = root / ".expansion_plan.json"
 
         apis.fail_at = "PMC12"
         interrupted = runner.invoke(cli, args)
+        assert interrupted.exit_code != 0, interrupted.output
         assert apis.downloads == ["PMC1", "PMC11"]
+        assert json.loads(plan.read_text())["fetched_at"] is None
+        assert len(list((root / ".text-fetch").glob("checkpoint-*.json"))) == 2
+
+        graph_requests = apis.expansion_requests()
+        assert graph_requests
         apis.fail_at = None
         apis.downloads.clear()
+        apis.fail_lookup = {"PMC1", "PMC11"}  # Completed IDs no longer need metadata.
+        apis.references.clear()  # A fresh graph would lose the two remaining papers.
         resumed = runner.invoke(cli, [*args, "--resume"])
 
-        assert interrupted.exit_code != 0
         assert resumed.exit_code == 0, resumed.output
-        expanded = [pmcid for pmcid in apis.downloads if pmcid != "PMC1"]
-        assert expanded == ["PMC12", "PMC13"]
+        assert apis.downloads == ["PMC12", "PMC13"]
+        assert apis.expansion_requests() == graph_requests
+        assert json.loads(plan.read_text())["fetched_at"]
+        assert not list((root / ".text-fetch").glob("checkpoint-*.json"))
+        assert sorted(p.stem for p in (root / "valid").glob("*.xml")) == [
+            "PMC1",
+            "PMC11",
+            "PMC12",
+            "PMC13",
+        ]
+
+    @pytest.mark.parametrize("next_cursor", [None, "*", "more"])
+    def test_incomplete_seed_search_never_saves_a_partial_plan(
+        self, runner, tmp_path, monkeypatch, requests_mock, next_cursor
+    ):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        search = requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={
+                "hitCount": 5,
+                "nextCursorMark": next_cursor,
+                "resultList": {
+                    "result": [{"id": "1", "source": "MED", "pmcid": "PMC1"}]
+                },
+            },
+        )
+        result = runner.invoke(
+            cli,
+            [
+                "europepmc",
+                "fetch",
+                "--query",
+                "x",
+                "--expand",
+                "--out",
+                str(tmp_path),
+                "--email",
+                "user@example.com",
+            ],
+        )
+        assert result.exit_code == 1
+        assert "Europe PMC search ended" in result.output
+        assert search.call_count == (2 if next_cursor == "more" else 1)
+        assert not (tmp_path / ".expansion_plan.json").exists()
 
 
 class TestEuropepmcCommandUpdate:
     """`text-fetch europepmc fetch --update` with expansion (#21)."""
+
+    SEARCH = {
+        "query": "x",
+        "expand_references": True,
+        "expand_citations": False,
+        "depth": 1,
+        "max_expansion": None,
+        "max_results": 0,
+    }
 
     def test_expansion_seed_search_filters_on_full_text_date(
         self,
@@ -2232,7 +2290,7 @@ class TestEuropepmcCommandUpdate:
         set_update_date,
         monkeypatch,
     ) -> None:
-        """Both searches for the seeds use the update date."""
+        """One seed search uses this configuration’s update window."""
         from urllib.parse import parse_qs, urlsplit
 
         from text_fetch.workspace import Workspace
@@ -2240,7 +2298,7 @@ class TestEuropepmcCommandUpdate:
         monkeypatch.setenv("HOME", str(tmp_path))
         apis = expansion_apis()
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", self.SEARCH)
 
         result = runner.invoke(
             cli,
@@ -2255,7 +2313,7 @@ class TestEuropepmcCommandUpdate:
             for url in apis.expansion_requests()
             if "/search" in url
         ]
-        assert queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"] * 2
+        assert queries == ["(x) AND FT_CDATE:[2025-05-25 TO *]"]
 
     def test_update_date_waits_for_the_expanded_papers(
         self,
@@ -2275,7 +2333,7 @@ class TestEuropepmcCommandUpdate:
         apis = expansion_apis()
         apis.fail_lookup = {"PMC12"}
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", self.SEARCH)
         args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
         args += ["--email", "user@example.com", "--out", str(tmp_path / "o")]
         args += ["--workspace", str(ws.path), "--update"]
@@ -2297,7 +2355,7 @@ class TestEuropepmcCommandUpdate:
     @pytest.mark.parametrize(
         "failure", ["seed-search", "citation-list", "pmid-lookup", "cancelled"]
     )
-    def test_incomplete_expansion_keeps_the_update_date(
+    def test_incomplete_expansion_tracks_remaining_work(
         self,
         runner: CliRunner,
         tmp_path: Path,
@@ -2307,7 +2365,7 @@ class TestEuropepmcCommandUpdate:
         requests_mock,
         failure: str,
     ) -> None:
-        """Any part of the expansion that didn't finish keeps the old date."""
+        """An incomplete scan keeps its date; failed graph lists queue their seeds."""
         import re
 
         from text_fetch.workspace import Workspace
@@ -2317,8 +2375,7 @@ class TestEuropepmcCommandUpdate:
         args = ["europepmc", "fetch", "--query", "x", "--expand-references"]
         args += ["--email", "user@example.com", "--out", str(tmp_path / "o")]
         if failure == "seed-search":
-            # The seed fetch's search works; the expansion's search fails
-            apis.fail_seed_searches = {2}
+            apis.fail_seed_searches = {1}
         elif failure == "citation-list":
             requests_mock.get(re.compile(r".*/references.*"), status_code=404)
         elif failure == "pmid-lookup":
@@ -2326,16 +2383,24 @@ class TestEuropepmcCommandUpdate:
         else:
             args.append("--dry-run")
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", self.SEARCH)
 
         result = runner.invoke(
             cli, [*args, "--workspace", str(ws.path), "--update"], input="n\n"
         )
 
-        assert result.exit_code == 0, result.output
-        assert apis.downloads[:1] == ["PMC1"]
-        workspace = Workspace.load(ws.path)
-        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+        record = Workspace.load(ws.path).get_source_record("europepmc")
+        assert record is not None
+        if failure in ("citation-list", "pmid-lookup"):
+            assert result.exit_code == 0, result.output
+            assert record.last_fetch[:10] > "2025-06-01"
+            assert list(record.expansion_retries.values()) == [["PMC1"]]
+        else:
+            assert record.last_fetch[:10] == "2025-06-01"
         if failure == "seed-search":
-            assert "search for the seeds to expand failed" in result.output
-            assert "No seed papers" not in result.output
+            assert result.exit_code == 1, result.output
+            assert "Europe PMC search failed" in result.output
+            assert not apis.downloads
+        else:
+            assert result.exit_code == 0, result.output
+            assert apis.downloads[:1] == ["PMC1"]

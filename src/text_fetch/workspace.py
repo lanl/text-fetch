@@ -17,7 +17,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from itertools import chain
 from pathlib import Path
@@ -54,12 +54,8 @@ def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
 class SourceFetchRecord:
     """Record of the last complete fetch from a specific source.
 
-    ``--update`` starts from the date of ``last_fetch``. Europe PMC then
-    selects the papers whose full text it received since that date (its
-    ``FT_CDATE``), and the preprint servers the papers posted since then.
-    PMC repeats the whole search and skips the papers already in the
-    workspace, because no PubMed date says when PMC received a paper's full
-    text, which is often months after the paper was published.
+    Each search has its own completion date. The source-wide date is a
+    summary for status displays and older readers.
 
     Attributes:
         source: Source name (e.g., "europepmc", "biorxiv").
@@ -74,6 +70,8 @@ class SourceFetchRecord:
     last_fetch: str
     last_config_hash: str
     papers_fetched: int
+    search_dates: dict[str, str] = field(default_factory=dict)
+    expansion_retries: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -82,6 +80,8 @@ class SourceFetchRecord:
             "last_fetch": self.last_fetch,
             "last_config_hash": self.last_config_hash,
             "papers_fetched": self.papers_fetched,
+            "search_dates": self.search_dates,
+            "expansion_retries": self.expansion_retries,
         }
 
     @classmethod
@@ -92,6 +92,8 @@ class SourceFetchRecord:
             last_fetch=data.get("last_fetch", ""),
             last_config_hash=data.get("last_config_hash", ""),
             papers_fetched=data.get("papers_fetched", 0),
+            search_dates=dict(data.get("search_dates", {})),
+            expansion_retries=dict(data.get("expansion_retries", {})),
         )
 
 
@@ -1118,17 +1120,20 @@ class Workspace:
         papers_fetched: int,
         config_hash: str | None = None,
         searched_at: str | None = None,
+        *,
+        retry_pmcids: tuple[list[str], list[str]] | None = None,
     ) -> None:
         """Update or create a source fetch record.
 
         Call this after a complete fetch from a source: its search
         succeeded and every paper it found was saved or already in the
-        workspace. ``--update`` starts from the date of its search.
+        workspace. Each query's update window overlaps its last search by a week.
 
         Args:
             source: Source name (e.g., "europepmc", "biorxiv").
             papers_fetched: Number of papers fetched in this operation.
-            config_hash: Optional config hash for change detection.
+            config_hash: Hash of the original search, before adding update dates.
+            retry_pmcids: Previously pending and still failing expansion seeds.
             searched_at: ISO timestamp of when the fetch's search ran.
                 Defaults to now.
         """
@@ -1136,21 +1141,26 @@ class Workspace:
         now = datetime.now(UTC).isoformat()
         last_fetch = searched_at or now
 
-        if source in self.manifest.source_records:
-            # Update existing record
-            record = self.manifest.source_records[source]
+        record = self.manifest.source_records.setdefault(
+            source, SourceFetchRecord(source, "", "", 0)
+        )
+        if last_fetch >= record.last_fetch:
             record.last_fetch = last_fetch
-            record.papers_fetched += papers_fetched
-            if config_hash:
-                record.last_config_hash = config_hash
-        else:
-            # Create new record
-            self.manifest.source_records[source] = SourceFetchRecord(
-                source=source,
-                last_fetch=last_fetch,
-                last_config_hash=config_hash or "",
-                papers_fetched=papers_fetched,
-            )
+            record.last_config_hash = config_hash or ""
+        record.papers_fetched += papers_fetched
+        if config_hash:
+            previous = record.search_dates.get(config_hash, "")
+            record.search_dates[config_hash] = max(last_fetch, previous)
+            if retry_pmcids is not None:
+                attempted, failed = retry_pmcids
+                pending = set(record.expansion_retries.get(config_hash, []))
+                if last_fetch >= previous:
+                    pending.difference_update(attempted)
+                pending.update(failed)
+                if pending:
+                    record.expansion_retries[config_hash] = sorted(pending)
+                else:
+                    record.expansion_retries.pop(config_hash, None)
 
         self.manifest.updated = now
         self._save_manifest()
@@ -1184,6 +1194,18 @@ class Workspace:
         if record and record.last_fetch:
             # Extract date portion from ISO timestamp
             return record.last_fetch[:10]
+        return None
+
+    def get_update_since(self, source: str, config_hash: str) -> str | None:
+        """Overlap the previous complete search by a week for indexing delays.
+
+        Older workspaces only kept a source-wide date. Replaying each search
+        once establishes its own date without skipping another search's papers.
+        """
+        record = self.get_source_record(source)
+        last = record.search_dates.get(config_hash) if record else None
+        if last:
+            return (date.fromisoformat(last[:10]) - timedelta(days=7)).isoformat()
         return None
 
     def build_tarball(
