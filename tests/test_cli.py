@@ -294,6 +294,8 @@ class TestUnifiedFetchCommand:
             config_path = tmp_path / "config.json"
             config_path.write_text(json.dumps(config))
             command = ["fetch", "--config-file", str(config_path)]
+        if source == "europepmc":
+            command += ["--email", "test@example.com"]
         result = runner.invoke(
             cli,
             [
@@ -587,6 +589,8 @@ class TestUnifiedFetchCommand:
                     str(config_path),
                     "--sources",
                     "europepmc",
+                    "--email",
+                    "test@example.com",
                     "--out",
                     "./output",
                 ],
@@ -679,12 +683,14 @@ class TestUnifiedFetchCommand:
                 ],
             )
 
-        assert result.exit_code == 0
-        assert "ERROR" in result.output
+        assert result.exit_code == 1
+        assert "A source failed." in result.output
+        assert "pmc: ERROR - API error" in result.output
         assert "Total errors: 1" in result.output
 
+    @pytest.mark.parametrize("key", ["search_error", "error"])
     def test_partial_archive_after_search_failure(
-        self, runner, tmp_path, mock_config_file
+        self, runner, tmp_path, mock_config_file, key
     ):
         import tarfile
 
@@ -694,7 +700,7 @@ class TestUnifiedFetchCommand:
         article.write_text("<article/>")
         stats = {
             "per_source": {
-                "arxiv": {"search_error": "arXiv search failed", "errors": 1},
+                "arxiv": {key: "arXiv search failed", "errors": 1},
                 "pmc": {"fetched": 1, "valid": 1},
             },
             "total_fetched": 1,
@@ -855,6 +861,8 @@ class TestEuropepmcFetchCommand:
                     "fetch",
                     "--author",
                     "hlavacek ws",
+                    "--email",
+                    "test@example.com",
                     "--out",
                     "./output",
                 ],
@@ -889,7 +897,7 @@ class TestEuropepmcFetchCommand:
             result = runner.invoke(
                 cli,
                 ["europepmc", "fetch", "--pmcid", "pmc123", "--pmcid", "Pmc456"]
-                + ["--out", "./output"],
+                + ["--email", "test@example.com", "--out", "./output"],
             )
 
         assert result.exit_code == 0, result.output
@@ -1062,6 +1070,249 @@ class TestFetchFromPlanCommand:
         mock_fetch.assert_not_called()
 
 
+def _write_plan(path: Path) -> Path:
+    """Write a small valid expansion plan and return its path."""
+    path.write_text(
+        json.dumps(
+            {
+                "created_at": "2025-01-25T12:00:00Z",
+                "text_fetch_version": "0.3.2",
+                "config_file": "test.json",
+                "query": "test",
+                "sources": ["europepmc"],
+                "seed_pmcids": ["PMC1"],
+                "expanded_pmcids": [],
+            }
+        )
+    )
+    return path
+
+
+class TestFetchDryRunScope:
+    """fetch --dry-run is refused when it can't preview the whole fetch (#9)."""
+
+    @pytest.mark.parametrize(
+        ("sources", "flags"),
+        [
+            ("pmc", []),
+            ("europepmc", []),
+            ("pmc", ["--expand"]),
+            ("europepmc,pmc", ["--expand-references"]),
+        ],
+        ids=["pmc", "europepmc", "pmc-expand", "mixed-expand"],
+    )
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_refused_without_a_europepmc_expansion(
+        self,
+        mock_fetch: MagicMock,
+        runner: CliRunner,
+        tmp_path: Path,
+        mock_config_file: Path,
+        sources: str,
+        flags: list[str],
+    ) -> None:
+        """Nothing is fetched; the error says how to use --dry-run."""
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", str(mock_config_file), "--sources", sources]
+            + [*flags, "--dry-run", "--email", "test@example.com"]
+            + ["--out", str(tmp_path / "out")],
+        )
+
+        assert result.exit_code == 2
+        assert "--dry-run previews citation expansion" in result.output
+        mock_fetch.assert_not_called()
+
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_refused_with_from_plan(
+        self, mock_fetch: MagicMock, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        """--from-plan with --dry-run and --yes would download without a preview."""
+        plan = _write_plan(tmp_path / "plan.json")
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--from-plan", str(plan), "--dry-run", "--yes"]
+            + ["--email", "test@example.com", "--out", str(tmp_path / "out")],
+        )
+
+        assert result.exit_code == 2
+        assert "--dry-run can't be used with --from-plan" in result.output
+        mock_fetch.assert_not_called()
+
+
+class TestUnifiedFetchExpansion:
+    """fetch --expand end to end, with mocked Europe PMC and NCBI APIs (#5)."""
+
+    BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+    SEED = {"id": "111", "source": "MED", "pmid": "111", "pmcid": "PMC111"}
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch, tmp_path: Path) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        config = {"author": "x", "sources": ["europepmc"]}
+        (tmp_path / "search.json").write_text(json.dumps(config))
+
+    def test_dry_run_then_yes_with_tarball_only(
+        self, runner: CliRunner, tmp_path: Path, requests_mock
+    ) -> None:
+        """The plan stays at the top; the archive holds the europepmc folder.
+
+        --tarball-only removes that folder but leaves folders this run
+        didn't write.
+        """
+        import re
+        import tarfile
+
+        requests_mock.get(
+            f"{self.BASE}/search",
+            json={"hitCount": 1, "resultList": {"result": [self.SEED]}},
+        )
+        requests_mock.get(
+            re.compile(r".*/references.*"),
+            json={"hitCount": 0, "referenceList": {"reference": []}},
+        )
+        requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text="<pmc-articleset><article><front><article-meta><title-group>"
+            "<article-title>T</article-title></title-group></article-meta>"
+            "</front></article></pmc-articleset>",
+        )
+        kept = tmp_path / "o" / "seeds" / "notes.txt"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("not from this run")
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", "search.json", "--expand-references"]
+            + ["--dry-run", "--tarball-only", "--email", "user@example.com"]
+            + ["--out", "o"],
+            input="y\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "EXPANSION DRY-RUN PREVIEW" in result.output
+        assert Path("o", ".expansion_plan.json").is_file()
+        with tarfile.open(Path("o", "unified_corpus.tar.gz")) as archive:
+            assert "europepmc/valid/PMC111.xml" in archive.getnames()
+        assert not Path("o", "europepmc").exists()
+        assert kept.is_file()
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
+    def test_failed_search_exits_nonzero(
+        self, runner: CliRunner, tmp_path: Path, requests_mock, dry_run: bool
+    ) -> None:
+        """A search outage is reported and fails the run, without a traceback."""
+        requests_mock.get(f"{self.BASE}/search", status_code=500)
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", "search.json", "--expand-references"]
+            + ["--email", "user@example.com", "--out", "o", "--yes"]
+            + (["--dry-run"] if dry_run else []),
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)
+        assert "Europe PMC search failed" in result.output
+
+
+class TestEuropepmcEmailRequired:
+    """Europe PMC full text comes from NCBI, which needs an email (#17)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_configured_email(self, monkeypatch, tmp_path: Path) -> None:
+        """Hide any email set in the environment or a config file."""
+        monkeypatch.delenv("NCBI_EMAIL", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+
+    @pytest.mark.parametrize("flags", [[], ["--expand"]], ids=["plain", "expand"])
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_unified_fetch_requires_email(
+        self,
+        mock_fetch: MagicMock,
+        runner: CliRunner,
+        tmp_path: Path,
+        mock_config_file: Path,
+        flags: list[str],
+    ) -> None:
+        """The europepmc source is refused without an email or a new workspace."""
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", str(mock_config_file)]
+            + ["--sources", "europepmc", *flags, "--out", str(tmp_path / "out")]
+            + ["--workspace", str(tmp_path / "ws")],
+        )
+
+        assert result.exit_code == 2
+        assert "NCBI email required" in result.output
+        mock_fetch.assert_not_called()
+        assert not (tmp_path / "ws").exists()
+
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_from_plan_requires_email(
+        self, mock_fetch: MagicMock, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        """A plan is refused without an email, before its summary and prompt."""
+        plan = _write_plan(tmp_path / "plan.json")
+
+        result = runner.invoke(
+            cli, ["fetch", "--from-plan", str(plan), "--out", str(tmp_path / "out")]
+        )
+
+        assert result.exit_code == 2
+        assert "NCBI email required" in result.output
+        assert "LOADING EXPANSION PLAN" not in result.output
+        mock_fetch.assert_not_called()
+
+    @patch("text_fetch.europepmc.fetch_europepmc")
+    def test_europepmc_command_requires_email(
+        self, mock_fetch: MagicMock, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        """europepmc fetch is refused without an email too."""
+        result = runner.invoke(
+            cli,
+            ["europepmc", "fetch", "--author", "x", "--out", str(tmp_path / "out")],
+        )
+
+        assert result.exit_code == 2
+        assert "NCBI email required" in result.output
+        mock_fetch.assert_not_called()
+
+    def test_unified_fetch_downloads_with_email(
+        self, runner: CliRunner, tmp_path: Path, requests_mock
+    ) -> None:
+        """The run from the issue: 3 articles found and now 3 downloaded."""
+        hits = [
+            {"id": str(n), "source": "MED", "pmcid": f"PMC{n}", "doi": f"10.1/{n}"}
+            for n in (1, 2, 3)
+        ]
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={"hitCount": 3, "resultList": {"result": hits}},
+        )
+        efetch = requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text="<pmc-articleset><article><front><article-meta><title-group>"
+            "<article-title>T</article-title></title-group></article-meta>"
+            "</front></article></pmc-articleset>",
+        )
+        config = tmp_path / "search.json"
+        config.write_text(json.dumps({"author": "x", "sources": ["europepmc"]}))
+
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", str(config), "--email", "user@example.com"]
+            + ["--out", str(tmp_path / "out")],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Total fetched: 3" in result.output
+        assert efetch.call_count == 3
+
+
 class TestDryRunReport:
     """The unified dry-run report shows incomplete expansion lists."""
 
@@ -1211,7 +1462,8 @@ class TestFromPlanMalformedStats:
 
         result = runner.invoke(
             cli,
-            ["fetch", "--from-plan", str(plan), "--out", str(tmp_path / "o"), "-y"],
+            ["fetch", "--from-plan", str(plan), "--out", str(tmp_path / "o"), "-y"]
+            + ["--email", "test@example.com"],
         )
 
         assert result.exit_code == 0, result.output

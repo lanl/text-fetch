@@ -158,7 +158,7 @@ def unified_fetch(
         config: SearchConfig with sources and query parameters.
         output_dir: Base directory for output files (used if workspace is None).
         workspace: Optional Workspace for deduplication and file management.
-        email: Email for NCBI API (required for pmc source).
+        email: Email for NCBI API (required for the pmc and europepmc sources).
         api_key: NCBI API key (optional, for higher rate limits).
         grobid_url: GROBID service URL (required for arxiv, chemrxiv).
         verbose: Enable verbose logging.

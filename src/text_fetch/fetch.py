@@ -143,11 +143,16 @@ def unified_fetch(
 ) -> dict[str, Any]:
     """Fetch articles from multiple sources using unified config.
 
+    Each source is fetched in the order given. With expand_references or
+    expand_citations, the europepmc source is fetched with citation
+    expansion and the other sources are fetched without it. Outside a
+    workspace, each source's files go in a folder named for the source.
+
     Args:
         config: SearchConfig with sources and query parameters.
         output_dir: Base output directory (used if workspace is None).
         workspace: Optional workspace for deduplication and output.
-        email: NCBI email (required for pmc source).
+        email: NCBI email (required for the pmc and europepmc sources).
         api_key: NCBI API key (optional).
         grobid_url: GROBID URL (required for arxiv, chemrxiv).
         verbose: Enable verbose logging.
@@ -158,20 +163,37 @@ def unified_fetch(
         expand_citations: Expand by following citations (europepmc only).
         expansion_depth: Number of expansion hops (default: 1).
         max_expansion: Cap on total expanded papers (None = unlimited).
-        dry_run: If True, return expansion preview without fetching.
+        dry_run: If True, preview the europepmc expansion and save a plan
+            without downloading. Needs expand_references or
+            expand_citations, europepmc as the only source, and no
+            expansion_plan.
         expansion_plan: Pre-computed expansion plan (skips expansion analysis).
 
     Returns:
         Statistics dict with per-source stats and deduplication info.
         If dry_run=True, returns {"dry_run": True, "expansion_result": ...}.
+
+    Raises:
+        ValueError: If config is missing, if dry_run is set for a fetch it
+            can't preview, or if expansion_plan is given without an email.
+        requests.RequestException: If dry_run is set and the Europe PMC seed
+            search fails. In a fetch, a failed search is recorded for its
+            source instead.
     """
+    has_expansion = expand_references or expand_citations
+
     # If expansion_plan provided, use it directly (skip expansion analysis)
     if expansion_plan:
+        if dry_run:
+            raise ValueError(
+                "dry_run can't be used with expansion_plan, which is fetched as given"
+            )
+        _require_ncbi_email(email)
         output_path = Path(output_dir) if output_dir else Path(".")
         output_path.mkdir(parents=True, exist_ok=True)
         return _fetch_from_expansion_plan(
             plan=expansion_plan,
-            output_dir=output_path,
+            output_dir=output_path if workspace else output_path / "europepmc",
             workspace=workspace,
             email=email,
             api_key=api_key,
@@ -183,6 +205,18 @@ def unified_fetch(
     # Require config for non-plan mode
     if config is None:
         raise ValueError("config is required when expansion_plan is not provided")
+
+    sources = config.sources or ["pmc"]  # Default to PMC
+
+    # A dry run can only preview a Europe PMC expansion. Anything else
+    # would download in full, so refuse it before touching the disk.
+    if dry_run and not (has_expansion and set(sources) == {"europepmc"}):
+        raise ValueError(
+            "dry_run previews citation expansion, which only the europepmc "
+            "source supports; it needs expand_references or expand_citations "
+            "and europepmc as the only source"
+        )
+
     # When workspace is used, deduplication is automatic via DOI index
     if workspace:
         output_path = workspace.path
@@ -190,20 +224,14 @@ def unified_fetch(
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
-    sources = config.sources or ["pmc"]  # Default to PMC
-
-    # Check for expansion on non-europepmc sources
-    has_expansion = expand_references or expand_citations
     if has_expansion:
         non_epmc = [s for s in sources if s != "europepmc"]
         if non_epmc:
             logger.warning(
-                "Citation expansion only supported for europepmc. "
-                "Expansion skipped for: %s",
+                "Citation expansion is only supported for europepmc; "
+                "fetching %s without expansion.",
                 ", ".join(non_epmc),
             )
-        if "europepmc" not in sources:
-            logger.warning("No europepmc source - expansion options will be ignored.")
 
     # Overall stats
     stats: dict[str, Any] = {
@@ -219,8 +247,9 @@ def unified_fetch(
         "expansion": None,  # Will be set if expansion is used
     }
 
-    # Handle europepmc expansion (dry-run or full expansion)
-    if has_expansion and "europepmc" in sources:
+    # Dry run: preview the Europe PMC expansion and save the plan, which
+    # goes at the top of the output directory
+    if dry_run:
         expansion_result = _handle_europepmc_expansion(
             config=config,
             output_dir=output_path,
@@ -231,82 +260,63 @@ def unified_fetch(
             expand_citations=expand_citations,
             expansion_depth=expansion_depth,
             max_expansion=max_expansion,
-            dry_run=dry_run,
+            dry_run=True,
             verbose=verbose,
             progress_callback=progress_callback,
         )
-
-        # In dry-run mode, return early with expansion preview
-        if dry_run:
-            return {
-                "dry_run": True,
-                "expansion_result": expansion_result,
-                "seed_stats": expansion_result.get("seed_stats", {}),
-            }
-
-        # Store expansion stats
-        seeds_fetched = expansion_result.get("seeds_fetched", 0)
-        seeds_valid = expansion_result.get("seeds_valid", 0)
-        expanded_fetched = expansion_result.get("expanded_fetched", 0)
-        expanded_valid = expansion_result.get("expanded_valid", 0)
-
-        stats["expansion"] = {
-            "expand_references": expand_references,
-            "expand_citations": expand_citations,
-            "expansion_depth": expansion_depth,
-            "seeds_fetched": seeds_fetched,
-            "expanded_fetched": expanded_fetched,
-            "total_unique": expansion_result.get("total_unique", 0),
-            "lookup_failed": expansion_result.get("expansion_stats", {}).get(
-                "lookup_failed", 0
-            ),
+        return {
+            "dry_run": True,
+            "expansion_result": expansion_result,
+            "seed_stats": expansion_result.get("seed_stats", {}),
         }
 
-        # Add expansion stats to totals (seeds + expanded)
-        stats["total_fetched"] = seeds_fetched + expanded_fetched
-        stats["total_valid"] = seeds_valid + expanded_valid
-        stats["total_incomplete"] = expansion_result.get(
-            "seeds_incomplete", 0
-        ) + expansion_result.get("expanded_incomplete", 0)
-        stats["total_errors"] = expansion_result.get(
-            "seeds_errors", 0
-        ) + expansion_result.get("expanded_errors", 0)
-        stats["duplicates_skipped"] = expansion_result.get(
-            "seeds_duplicates_skipped", 0
-        ) + expansion_result.get("expanded_duplicates_skipped", 0)
-
-        # Populate per_source for consistent display
-        stats["per_source"]["europepmc"] = {
-            "fetched": seeds_fetched + expanded_fetched,
-            "valid": seeds_valid + expanded_valid,
-            "seeds_fetched": seeds_fetched,
-            "seeds_valid": seeds_valid,
-            "expanded_fetched": expanded_fetched,
-            "expanded_valid": expanded_valid,
-        }
-
-        return stats
-
-    # Non-expansion path: fetch from each source normally
     for source in sources:
         # When using workspace, all files go to workspace dirs
         # When not using workspace, create source subdirs
         source_dir = output_path if workspace else (output_path / source)
 
         try:
-            source_stats = _fetch_from_source(
-                source=source,
-                config=config,
-                output_dir=source_dir,
-                workspace=workspace,
-                email=email,
-                api_key=api_key,
-                grobid_url=grobid_url,
-                verbose=verbose,
-                progress_callback=progress_callback,
-                resume=resume,
-                update=update,
-            )
+            if source == "europepmc" and has_expansion:
+                expansion_result = _handle_europepmc_expansion(
+                    config=config,
+                    output_dir=source_dir,
+                    workspace=workspace,
+                    email=email,
+                    api_key=api_key,
+                    expand_references=expand_references,
+                    expand_citations=expand_citations,
+                    expansion_depth=expansion_depth,
+                    max_expansion=max_expansion,
+                    dry_run=False,
+                    verbose=verbose,
+                    progress_callback=progress_callback,
+                )
+                stats["expansion"] = {
+                    "expand_references": expand_references,
+                    "expand_citations": expand_citations,
+                    "expansion_depth": expansion_depth,
+                    "seeds_fetched": expansion_result.get("seeds_fetched", 0),
+                    "expanded_fetched": expansion_result.get("expanded_fetched", 0),
+                    "total_unique": expansion_result.get("total_unique", 0),
+                    "lookup_failed": expansion_result.get("expansion_stats", {}).get(
+                        "lookup_failed", 0
+                    ),
+                }
+                source_stats = _expansion_source_stats(expansion_result)
+            else:
+                source_stats = _fetch_from_source(
+                    source=source,
+                    config=config,
+                    output_dir=source_dir,
+                    workspace=workspace,
+                    email=email,
+                    api_key=api_key,
+                    grobid_url=grobid_url,
+                    verbose=verbose,
+                    progress_callback=progress_callback,
+                    resume=resume,
+                    update=update,
+                )
             stats["per_source"][source] = source_stats
             stats["total_fetched"] += source_stats.get("fetched", 0)
             stats["total_valid"] += source_stats.get("valid", 0)
@@ -329,6 +339,34 @@ def unified_fetch(
     if not workspace:
         _write_unified_manifest(output_path, stats, config)
 
+    return stats
+
+
+def _require_ncbi_email(email: str | None) -> None:
+    """Raise ValueError if no email is given for a Europe PMC download.
+
+    Europe PMC full text is downloaded from NCBI, which requires an email.
+    Without one, every article would be skipped.
+    """
+    if not email:
+        raise ValueError(
+            "NCBI email required: Europe PMC full text is downloaded from NCBI"
+        )
+
+
+def _expansion_source_stats(result: dict[str, Any]) -> dict[str, Any]:
+    """Europe PMC source stats for a fetch with expansion.
+
+    Each count adds the seed papers and the expanded papers, and the seed
+    and expanded fetched and valid counts are also kept separately.
+    """
+    stats: dict[str, Any] = {
+        key: result.get(f"seeds_{key}", 0) + result.get(f"expanded_{key}", 0)
+        for key in ("fetched", "valid", "incomplete", "errors", "duplicates_skipped")
+    }
+    for group in ("seeds", "expanded"):
+        for key in ("fetched", "valid"):
+            stats[f"{group}_{key}"] = result.get(f"{group}_{key}", 0)
     return stats
 
 
@@ -365,6 +403,8 @@ def _fetch_from_source(
     elif source == "europepmc":
         from .europepmc import fetch_europepmc
 
+        _require_ncbi_email(email)
+
         return fetch_europepmc(
             query=config.to_europepmc_query(),
             output_dir=output_dir,
@@ -375,6 +415,8 @@ def _fetch_from_source(
             progress_callback=_wrap_callback(progress_callback, source),
             resume=resume,
             update=update,
+            email=email,
+            api_key=api_key,
         )
 
     elif source == "arxiv":
@@ -470,7 +512,14 @@ def _handle_europepmc_expansion(
 
     Returns:
         Dictionary with expansion statistics.
+
+    Raises:
+        ValueError: If dry_run is False and no email is given. The check
+            comes first, so no search or expansion is wasted.
+        requests.RequestException: If a page of the seed search fails.
     """
+    import requests
+
     from .europepmc import (
         EuropePMCArticle,
         EuropePMCClient,
@@ -478,18 +527,31 @@ def _handle_europepmc_expansion(
         fetch_europepmc,
     )
 
+    if not dry_run:
+        _require_ncbi_email(email)
+
     client = EuropePMCClient()
     query = config.to_europepmc_query()
 
     # Get source-specific max_results
     max_results = config.result_limit("europepmc")
 
+    def search_page(
+        cursor: str = "*",
+    ) -> tuple[list[EuropePMCArticle], str | None, int]:
+        # A failed page raises, so a search outage fails the source instead
+        # of expanding an empty or partial seed list
+        try:
+            return client.search(query, cursor=cursor, raise_on_error=True)
+        except requests.RequestException as exc:
+            raise requests.RequestException(f"Europe PMC search failed: {exc}") from exc
+
     # Phase 1: Search for seed papers (metadata only, don't download yet)
     if verbose:
         logger.info("Searching for seed papers: %s", query)
 
     # First API call to get total count (hitCount)
-    first_batch, next_cursor, total_from_api = client.search(query)
+    first_batch, next_cursor, total_from_api = search_page()
 
     # Effective total - capped by max_results if set
     effective_total = (
@@ -519,7 +581,7 @@ def _handle_europepmc_expansion(
     # Continue pagination if needed
     cursor = next_cursor
     while cursor and (not max_results or len(seeds) < max_results):
-        batch, cursor, _ = client.search(query, cursor=cursor)
+        batch, cursor, _ = search_page(cursor)
         for article in batch:
             if max_results and len(seeds) >= max_results:
                 break
@@ -925,6 +987,8 @@ def _write_unified_manifest(
         },
         "per_source": stats["per_source"],
     }
+    if stats.get("expansion"):
+        manifest["expansion"] = stats["expansion"]
 
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2))

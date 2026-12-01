@@ -9,6 +9,12 @@ import click
 
 from ..common import build_provenance, create_jats_tarball, embed_provenance
 
+# How to supply an NCBI email, for "email required" errors
+NCBI_EMAIL_HINT = (
+    "Set it with --email, the NCBI_EMAIL environment variable, "
+    "or ncbi.email in text-fetch.toml."
+)
+
 
 def handle_tarball_creation(
     output_dir: str,
