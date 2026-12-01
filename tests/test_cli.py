@@ -977,7 +977,8 @@ class TestEuropepmcExpansionInvalidPmcid:
                     {"id": "11", "source": "MED", "pmid": "11", "pmcid": "PMC11a"},
                 ]
             elif query.startswith("PMCID:"):
-                hits = [records[query.split(":", 1)[1]]]
+                ids = query.removeprefix("PMCID:(").removesuffix(")").split(" OR ")
+                hits = [records[i] for i in ids]
             else:
                 hits = [records["PMC1"]]
             return {"hitCount": len(hits), "resultList": {"result": hits}}

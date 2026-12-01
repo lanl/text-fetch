@@ -11,6 +11,7 @@ from text_fetch.biorxiv import BiorxivClient, fetch_biorxiv, fetch_medrxiv
 from text_fetch.chemrxiv import ChemrxivClient, fetch_chemrxiv
 from text_fetch.common import RateLimiter
 from text_fetch.grobid import GROBIDClient
+from text_fetch.pmc import JATSValidator, ValidationStatus, save_preprint_article
 from text_fetch.workspace import Workspace
 
 JATS = (
@@ -31,6 +32,24 @@ def workspace(
 def grobid(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(GROBIDClient, "is_available", lambda self: True)
     monkeypatch.setattr(GROBIDClient, "pdf_to_jats", lambda self, pdf, xslt: JATS)
+
+
+def test_duplicate_preprint_still_returns_validation(tmp_path: Path) -> None:
+    ws = Workspace.init(tmp_path)
+    ws.add_file(JATS, "10.1234/manual", "pmc", "search_001", True)
+    result = save_preprint_article(
+        JATS,
+        source="arxiv",
+        identifier="2201.00001",
+        doi="10.1234/manual",
+        output_dir=ws.path,
+        validator=JATSValidator(),
+        workspace=ws,
+        search_id="search_002",
+    )
+    assert result.status == ValidationStatus.VALID
+    assert result.duplicate_skipped
+    assert len(list(ws.valid_dir.glob("*.xml"))) == 1
 
 
 def test_arxiv_fetch_saves_versioned_archive_id(

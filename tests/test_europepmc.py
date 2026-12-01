@@ -804,7 +804,7 @@ class TestEuropePMCClient:
             },
         }
         requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/12345678/citations?page=1&pageSize=1000&format=json",
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/12345678/citations?page=1&pageSize=5&format=json",
             json=response,
         )
 
@@ -869,7 +869,7 @@ class TestEuropePMCClient:
             },
         }
         requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/12345678/references?page=1&pageSize=1000&format=json",
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/12345678/references?page=1&pageSize=5&format=json",
             json=response,
         )
 
@@ -1353,10 +1353,6 @@ class TestExpandPapers:
             },
         }
         requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1&format=json",
-            json=refs_response,
-        )
-        requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1000&format=json",
             json=refs_response,
         )
@@ -1389,10 +1385,6 @@ class TestExpandPapers:
                 ]
             },
         }
-        requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/citations?page=1&pageSize=1&format=json",
-            json=cites_response,
-        )
         requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/citations?page=1&pageSize=1000&format=json",
             json=cites_response,
@@ -1434,16 +1426,8 @@ class TestExpandPapers:
             },
         }
         requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1&format=json",
-            json=refs_response,
-        )
-        requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1000&format=json",
             json=refs_response,
-        )
-        requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/citations?page=1&pageSize=1&format=json",
-            json=cites_response,
         )
         requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/citations?page=1&pageSize=1000&format=json",
@@ -1464,6 +1448,8 @@ class TestExpandPapers:
         assert result.total_expanded == 2
         assert result.expansion_stats["references_found"] == 1
         assert result.expansion_stats["citations_found"] == 1
+        assert result.seed_coverage["seeds_with_both"] == 1
+        assert requests_mock.call_count == 2
 
     def test_expand_respects_max_expansion(self, requests_mock) -> None:
         """expand_papers respects max_expansion limit."""
@@ -1477,10 +1463,6 @@ class TestExpandPapers:
                 ]
             },
         }
-        requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1&format=json",
-            json=refs_response,
-        )
         requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1000&format=json",
             json=refs_response,
@@ -1517,15 +1499,7 @@ class TestExpandPapers:
             },
         }
         requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC111/references?page=1&pageSize=1&format=json",
-            json=refs_response,
-        )
-        requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC111/references?page=1&pageSize=1000&format=json",
-            json=refs_response,
-        )
-        requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC222/references?page=1&pageSize=1&format=json",
             json=refs_response,
         )
         requests_mock.get(
@@ -1577,10 +1551,6 @@ class TestExpandPapers:
                 ]
             },
         }
-        requests_mock.get(
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1&format=json",
-            json=refs_response,
-        )
         requests_mock.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/PMC123456/references?page=1&pageSize=1000&format=json",
             json=refs_response,
@@ -1750,9 +1720,8 @@ class TestExpansionDedup:
         assert by_depth == {1: ["333", "PPR9", "PMC77"], 2: ["444", "555", "666"]}
         assert result.expansion_stats["duplicates_skipped"] == 1
         paths = [r.path for r in requests_mock.request_history]
-        # Seed: coverage check + full list; each depth-1 paper: full list
+        # Each seed or depth-1 paper needs one list.
         assert paths == [
-            "/europepmc/webservices/rest/med/111/references",
             "/europepmc/webservices/rest/med/111/references",
             "/europepmc/webservices/rest/med/333/references",
             "/europepmc/webservices/rest/ppr/ppr9/references",
@@ -1767,8 +1736,6 @@ class TestExpansionDedup:
 
         def refs(request, context):
             query = parse_qs(urlsplit(request.url).query)
-            if query["pageSize"] == ["1"]:
-                return epmc_links_payload("references", [("MED", "1")], 1001)
             if query["page"] == ["2"]:
                 context.status_code = 404
                 return {}
@@ -1784,6 +1751,25 @@ class TestExpansionDedup:
         assert result.total_expanded == 1000
         assert result.id_issues["lookup_failed"] == ["MED/111"]
         assert result.expansion_stats["lookup_failed"] == 1
+        assert result.seed_coverage["seeds_with_references"] == 1
+        assert requests_mock.call_count == 2
+
+    def test_seed_coverage_uses_positive_hit_count_on_empty_page(
+        self, requests_mock, epmc_links_payload
+    ) -> None:
+        requests_mock.get(
+            f"{self.BASE}/MED/111/references",
+            json=epmc_links_payload("references", [], hit_count=4),
+        )
+
+        result = expand_papers(
+            EuropePMCClient(), [self._seed("111")], expand_references=True
+        )
+
+        assert result.seed_coverage["seeds_with_references"] == 1
+        assert result.total_expanded == 0
+        assert result.id_issues["lookup_failed"] == ["MED/111"]
+        assert requests_mock.call_count == 1
 
     def test_duplicate_record_links_its_other_ids(
         self, requests_mock, epmc_links_payload
@@ -1838,12 +1824,40 @@ class TestExpansionDedup:
 
         assert [p["id"] for p in result.all_papers] == ["1"]
         assert result.expansion_stats["duplicates_skipped"] == 0
+        assert result.seed_coverage["seeds_with_both"] == 1
+        assert requests_mock.call_count == 2
         full_lists = [
             r.path
             for r in requests_mock.request_history
             if parse_qs(urlsplit(r.url).query)["pageSize"] == ["1000"]
         ]
         assert full_lists == ["/europepmc/webservices/rest/med/111/references"]
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            pytest.param({"json": {"citationList": None}}, id="malformed-response"),
+            pytest.param({"status_code": 500}, id="request-failed"),
+        ],
+    )
+    def test_capped_coverage_failure_keeps_discovered_references(
+        self, requests_mock, epmc_links_payload, reply
+    ) -> None:
+        self._mock_refs(requests_mock, epmc_links_payload, {"MED/111": [("MED", "1")]})
+        citations = requests_mock.get(f"{self.BASE}/MED/111/citations", **reply)
+
+        result = expand_papers(
+            EuropePMCClient(),
+            [self._seed("111")],
+            expand_references=True,
+            expand_citations=True,
+            max_expansion=1,
+        )
+
+        assert [p["id"] for p in result.all_papers] == ["1"]
+        assert result.seed_coverage["seeds_with_references"] == 1
+        assert result.id_issues["lookup_failed"] == ["MED/111"]
+        assert [r.qs["pagesize"] for r in citations.request_history] == [["1"]]
 
 
 class TestFetchEuropepmc:
@@ -2252,6 +2266,60 @@ class TestFetchEuropepmc:
         assert stats["fetched"] == 2
         assert stats["errors"] == 0
 
+    def test_batches_pmcids_and_downloads_in_requested_order(
+        self, tmp_path: Path, requests_mock, expansion_apis
+    ) -> None:
+        apis = expansion_apis()
+        pmcids = [f"PMC{n}" for n in range(1, 53)]
+        batches = [pmcids[:50], pmcids[50:]]
+        responses = []
+        for batch in batches:
+            rows = [{"id": k, "source": "PMC", "pmcid": k} for k in reversed(batch)]
+            responses.append(
+                {"json": {"hitCount": len(rows), "resultList": {"result": rows}}}
+            )
+        searches = requests_mock.get(SEARCH_URL, responses)
+
+        stats = fetch_europepmc(
+            pmcids=[*pmcids, "pmc1"], output_dir=tmp_path, email="user@example.com"
+        )
+
+        queries = [
+            parse_qs(urlsplit(r.url).query)["query"][0]
+            for r in searches.request_history
+        ]
+        assert queries == [f"PMCID:({' OR '.join(batch)})" for batch in batches]
+        assert apis.downloads == pmcids
+        assert stats["valid"] == len(pmcids)
+        assert stats["skipped"] == 1
+        assert stats["errors"] == 0
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            pytest.param({"source": "MED", "pmcid": "PMC2"}, id="missing-record-id"),
+            pytest.param(
+                {"id": "X", "source": "MED", "pmcid": ["PMC2"]}, id="bad-pmcid"
+            ),
+        ],
+    )
+    def test_malformed_bulk_result_keeps_valid_article(
+        self, tmp_path: Path, requests_mock, expansion_apis, malformed
+    ) -> None:
+        apis = expansion_apis()
+        rows = [malformed, {"id": "1", "source": "MED", "pmcid": "PMC1"}]
+        requests_mock.get(
+            SEARCH_URL, json={"hitCount": 2, "resultList": {"result": rows}}
+        )
+
+        stats = fetch_europepmc(
+            pmcids=["PMC1", "PMC2"], output_dir=tmp_path, email="user@example.com"
+        )
+
+        assert apis.downloads == ["PMC1"]
+        assert stats["valid"] == 1
+        assert stats["errors"] == 1
+
     def test_lowercase_pmcids_are_fetched(self, tmp_path: Path, requests_mock) -> None:
         """--pmcid values in any case are looked up and downloaded (#30).
 
@@ -2291,7 +2359,9 @@ class TestFetchEuropepmc:
         assert stats["fetched"] == 1
         assert stats["errors"] == 0
         searches = [r for r in requests_mock.request_history if "/search" in r.url]
-        assert parse_qs(urlsplit(searches[0].url).query)["query"] == ["PMCID:PMC123456"]
+        assert parse_qs(urlsplit(searches[0].url).query)["query"] == [
+            "PMCID:(PMC123456)"
+        ]
         efetch = [r for r in requests_mock.request_history if "efetch" in r.url]
         assert [r.qs["id"] for r in efetch] == [["123456"]]
         assert (tmp_path / "valid" / "PMC123456.xml").exists()
@@ -2457,6 +2527,59 @@ def _pmid_lookup(pmcids: dict[str, str | None]):
 
 class TestLookupPmids:
     """lookup_pmids reports PMIDs whose lookup request failed (#6)."""
+
+    def test_malformed_record_still_allows_later_page_matches(
+        self, requests_mock, no_rate_limit
+    ) -> None:
+        first_page = [{"id": "1", "source": "MED", "pmid": "1"}, {"source": "MED"}]
+        second_page = [{"id": "2", "source": "MED", "pmid": "2"}]
+        requests_mock.get(
+            SEARCH_URL,
+            [
+                {
+                    "json": {
+                        "hitCount": 3,
+                        "nextCursorMark": "more",
+                        "resultList": {"result": first_page},
+                    }
+                },
+                {"json": {"hitCount": 3, "resultList": {"result": second_page}}},
+            ],
+        )
+
+        found, failed = EuropePMCClient().lookup_pmids(["1", "2", "3"])
+
+        assert set(found) == {"1", "2"}
+        assert failed == ["3"]
+
+    @pytest.mark.parametrize(
+        "second_page_fails", [False, True], ids=["complete", "partial"]
+    )
+    def test_lookup_pages_past_unrelated_and_duplicate_hits(
+        self, requests_mock, no_rate_limit, second_page_fails
+    ) -> None:
+        def page(request, context):
+            if request.qs["cursormark"] == ["*"]:
+                ids = ["1", "9", "1"]
+            elif second_page_fails:
+                context.status_code = 500
+                return {}
+            else:
+                ids = ["2"]
+            return {
+                "nextCursorMark": "more",
+                "hitCount": 4,
+                "resultList": {
+                    "result": [{"id": i, "source": "MED", "pmid": i} for i in ids]
+                },
+            }
+
+        search = requests_mock.get(SEARCH_URL, json=page)
+        found, failed = EuropePMCClient().lookup_pmids(["1", "2"])
+
+        assert set(found) == ({"1"} if second_page_fails else {"1", "2"})
+        assert failed == (["2"] if second_page_fails else [])
+        assert [r.qs["cursormark"] for r in search.request_history] == [["*"], ["more"]]
 
     def test_failed_batch_is_reported(self, requests_mock) -> None:
         """A failed batch is listed as failed; the other batch is still found."""

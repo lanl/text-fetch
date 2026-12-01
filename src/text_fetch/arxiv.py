@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -497,11 +498,11 @@ def fetch_arxiv(
                 logger.warning("Config changed since checkpoint. Starting fresh.")
                 checkpoint = None
             else:
-                stats["resumed_from"] = len(checkpoint.completed)
+                stats["resumed_from"] = checkpoint.completed_count
                 if verbose:
                     logger.info(
                         "Resuming from checkpoint: %d completed",
-                        len(checkpoint.completed),
+                        checkpoint.completed_count,
                     )
 
     if checkpoint is None:
@@ -517,67 +518,70 @@ def fetch_arxiv(
     validator = JATSValidator()
     total = len(articles)
 
-    for i, article in enumerate(articles):
-        if progress_callback:
-            progress_callback(article.arxiv_id, i, total)
+    with workspace.batch_articles() if workspace else nullcontext():
+        for i, article in enumerate(articles):
+            if progress_callback:
+                progress_callback(article.arxiv_id, i, total)
 
-        # Skip papers completed earlier; failed ones are retried
-        if checkpoint.should_skip(article.arxiv_id):
-            stats["skipped"] += 1
-            continue
-
-        # Check for duplicate DOI in workspace
-        if workspace and article.doi and workspace.has_doi(article.doi):
-            logger.debug("Skipping duplicate DOI: %s", article.doi)
-            workspace.record_duplicate_skip(article.doi)
-            stats["duplicates_skipped"] += 1
-            # Mark as complete in checkpoint to avoid retry
-            checkpoint.mark_complete(article.arxiv_id)
-            continue
-
-        try:
-            # Download PDF
-            pdf_bytes = arxiv_client.download_pdf(article)
-            if pdf_bytes is None:
-                stats["errors"] += 1
-                checkpoint.mark_failed(article.arxiv_id, "Failed to download PDF")
-                checkpoint.save_if_needed(checkpoint_path)
+            # Skip papers completed earlier; failed ones are retried
+            if checkpoint.should_skip(article.arxiv_id):
+                stats["skipped"] += 1
                 continue
-            stats["pdfs_downloaded"] += 1
 
-            # Convert to JATS via GROBID
-            jats = grobid_client.pdf_to_jats(pdf_bytes, xslt_path)
-            if jats is None:
-                stats["errors"] += 1
-                checkpoint.mark_failed(article.arxiv_id, "GROBID conversion failed")
-                checkpoint.save_if_needed(checkpoint_path)
+            # Check for duplicate DOI in workspace
+            if workspace and article.doi and workspace.has_doi(article.doi):
+                logger.debug("Skipping duplicate DOI: %s", article.doi)
+                workspace.record_duplicate_skip(article.doi)
+                stats["duplicates_skipped"] += 1
+                # Mark as complete in checkpoint to avoid retry
+                checkpoint.mark_complete(article.arxiv_id)
                 continue
-            stats["converted"] += 1
 
-            result = save_preprint_article(
-                jats,
-                source="arxiv",
-                identifier=article.arxiv_id,
-                doi=article.doi,
-                output_dir=output_path,
-                validator=validator,
-                workspace=workspace,
-                search_id=search_id,
-            )
-            if result.status == ValidationStatus.VALID:
-                stats["valid"] += 1
-            else:
-                stats["incomplete"] += 1
+            try:
+                # Download PDF
+                pdf_bytes = arxiv_client.download_pdf(article)
+                if pdf_bytes is None:
+                    stats["errors"] += 1
+                    checkpoint.mark_failed(article.arxiv_id, "Failed to download PDF")
+                    checkpoint.save_if_needed(checkpoint_path)
+                    continue
+                stats["pdfs_downloaded"] += 1
 
-            # Mark complete and save checkpoint periodically
-            checkpoint.mark_complete(article.arxiv_id)
-            checkpoint.save_if_needed(checkpoint_path)
+                # Convert to JATS via GROBID
+                jats = grobid_client.pdf_to_jats(pdf_bytes, xslt_path)
+                if jats is None:
+                    stats["errors"] += 1
+                    checkpoint.mark_failed(article.arxiv_id, "GROBID conversion failed")
+                    checkpoint.save_if_needed(checkpoint_path)
+                    continue
+                stats["converted"] += 1
 
-        except Exception as e:
-            logger.error("Error processing %s: %s", article.arxiv_id, e)
-            stats["errors"] += 1
-            checkpoint.mark_failed(article.arxiv_id, str(e))
-            checkpoint.save_if_needed(checkpoint_path)
+                result = save_preprint_article(
+                    jats,
+                    source="arxiv",
+                    identifier=article.arxiv_id,
+                    doi=article.doi,
+                    output_dir=output_path,
+                    validator=validator,
+                    workspace=workspace,
+                    search_id=search_id,
+                )
+                if result.duplicate_skipped:
+                    stats["duplicates_skipped"] += 1
+                elif result.status == ValidationStatus.VALID:
+                    stats["valid"] += 1
+                else:
+                    stats["incomplete"] += 1
+
+                # Mark complete and save checkpoint periodically
+                checkpoint.mark_complete(article.arxiv_id)
+                checkpoint.save_if_needed(checkpoint_path)
+
+            except Exception as e:
+                logger.error("Error processing %s: %s", article.arxiv_id, e)
+                stats["errors"] += 1
+                checkpoint.mark_failed(article.arxiv_id, str(e))
+                checkpoint.save_if_needed(checkpoint_path)
 
     # Keep the checkpoint until every paper is complete, so --resume
     # retries the failed and unfinished papers and skips the rest
@@ -588,7 +592,7 @@ def fetch_arxiv(
     # Update workspace source record only if no errors
     if workspace and stats["errors"] == 0:
         workspace.update_source_record(
-            "arxiv", stats["converted"], searched_at=searched_at
+            "arxiv", stats["valid"] + stats["incomplete"], searched_at=searched_at
         )
 
     if verbose:

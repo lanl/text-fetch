@@ -88,6 +88,100 @@ class TestFetchCheckpoint:
         assert checkpoint.completed == ["paper1", "paper2"]
         assert len(checkpoint.completed) == 2
 
+    @pytest.mark.parametrize(
+        "old_failures",
+        [("A", "B", "C", "D"), ("A", "B", "C", "B", "D")],
+        ids=["ordered", "repeated-id"],
+    )
+    def test_retry_legacy_failures_and_resume(
+        self, tmp_path: Path, old_failures: tuple[str, ...]
+    ) -> None:
+        path = get_checkpoint_path(tmp_path, "pmc")
+        path.parent.mkdir()
+        old = {
+            "checkpoint_id": "run",
+            "config_hash": "hash",
+            "source": "pmc",
+            "total_expected": 5,
+            "started": "",
+            "last_update": "",
+            "config": {},
+            "completed": ["done"],
+            "failed": [
+                {"id": paper, "error": "timeout", "stage": "metadata"}
+                for paper in old_failures
+            ],
+        }
+        path.write_text(json.dumps(old), encoding="utf-8")
+        checkpoint = FetchCheckpoint.load(path)
+        assert checkpoint.should_skip("done") and not checkpoint.should_skip("B")
+        checkpoint.mark_failed("C", "HTTP 500")
+        checkpoint.mark_complete("B")
+        checkpoint.mark_complete("B")
+        checkpoint.save(path)
+
+        saved = json.loads(path.read_bytes())
+        assert saved["completed"] == ["done", "B"]
+        assert saved["failed"] == [
+            {"id": "A", "error": "timeout", "stage": "metadata"},
+            {"id": "C", "error": "HTTP 500", "stage": "metadata"},
+            {"id": "D", "error": "timeout", "stage": "metadata"},
+        ]
+        resumed = FetchCheckpoint.load(path)
+        assert resumed.should_skip("B") and not resumed.is_failed("B")
+        assert resumed.is_failed("C") and not resumed.should_skip("C")
+
+    @pytest.mark.parametrize(
+        "use_constructor", [True, False], ids=["constructor", "attributes"]
+    )
+    def test_caller_edits_to_progress_lists(
+        self, tmp_path: Path, use_constructor: bool
+    ) -> None:
+        if use_constructor:
+            completed = ["A"]
+            failed = [{"id": "B", "error": "timeout"}]
+            checkpoint = FetchCheckpoint(
+                "run", "hash", "pmc", 4, completed, failed, "", "", {}
+            )
+        else:
+            checkpoint = FetchCheckpoint.create({}, "pmc", 4)
+            checkpoint.mark_complete("A")
+            checkpoint.mark_failed("B", "timeout")
+            completed, failed = checkpoint.completed, checkpoint.failed
+
+        completed[0] = "C"
+        failed[0]["id"] = "D"
+        assert checkpoint.should_skip("C") and not checkpoint.should_skip("A")
+        assert checkpoint.is_failed("D") and not checkpoint.is_failed("B")
+        checkpoint.mark_failed("D", "HTTP 500")
+        assert failed == [{"id": "D", "error": "HTTP 500"}]
+        completed.clear()
+        assert not finish_checkpoint(checkpoint, tmp_path, ["C"])
+        saved = FetchCheckpoint.load(get_checkpoint_path(tmp_path, "pmc"))
+        assert saved.completed == [] and saved.failed == failed
+
+    def test_resumed_membership_does_not_scan_each_id(self, tmp_path: Path) -> None:
+        class PaperID(str):
+            comparisons = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                PaperID.comparisons += 1
+                return super().__eq__(other)
+
+        checkpoint = FetchCheckpoint.create({}, "pmc", 128)
+        for i in range(64):
+            checkpoint.mark_complete(f"done-{i}")
+            checkpoint.mark_failed(f"failed-{i}", "timeout")
+        path = tmp_path / "checkpoint.json"
+        checkpoint.save(path)
+        resumed = FetchCheckpoint.load(path)
+
+        # Count string comparisons to test the lookup cost independent of timing.
+        missing = PaperID("missing")
+        assert not resumed.is_complete(missing) and not resumed.is_failed(missing)
+        assert PaperID.comparisons < 8
+
     def test_mark_failed(self) -> None:
         """Test marking papers as failed."""
         checkpoint = FetchCheckpoint.create(

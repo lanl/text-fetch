@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
+from threading import Barrier
 
 import pytest
 from click.testing import CliRunner
 from text_fetch.cli import cli
+from text_fetch.common import RateLimiter
+from text_fetch.ncbi import NCBIClient
+from text_fetch.pmc import fetch_pmc
 from text_fetch.workspace import DOIIndex, Workspace, WorkspaceError
+
+
+def _run_interrupted_writer(script: str, workspace: Path, *args: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(workspace), *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 73, result.stderr
 
 
 @pytest.mark.parametrize(
@@ -94,13 +111,7 @@ def test_process_exit_during_json_write(tmp_path: Path, filename: str) -> None:
         else:
             ws.record_duplicate_skip("10.1234/old")
     """)
-    result = subprocess.run(
-        [sys.executable, "-c", writer, str(tmp_path), filename],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    assert result.returncode == 73, result.stderr
+    _run_interrupted_writer(writer, tmp_path, filename)
     assert (ws.meta_dir / filename).read_bytes() == original
 
     reopened = Workspace.load(tmp_path)
@@ -143,6 +154,245 @@ def test_first_lookup_sees_additions_since_workspace_opened(tmp_path: Path) -> N
         "10.1234/first",
         "10.1234/second",
     }
+
+
+@pytest.mark.parametrize(
+    "halt", ["during-batch", "during-flush", "after-manifest", "during-direct-add"]
+)
+def test_interrupted_article_writes_can_resume(tmp_path: Path, halt: str) -> None:
+    ws = Workspace.init(tmp_path)
+    ws.add_file("<article/>", "10.1234/seed", "pmc", "search_001", True, "seed.xml")
+    writer = dedent("""
+        import os
+        import sys
+        from contextlib import nullcontext
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        halt = sys.argv[2]
+        real_replace = os.replace
+
+        def stop_at_manifest(src, dst):
+            if Path(dst) == ws.meta_dir / ws.MANIFEST_FILE:
+                if halt == "after-manifest":
+                    real_replace(src, dst)
+                os._exit(73)
+            return real_replace(src, dst)
+
+        if halt != "during-batch":
+            os.replace = stop_at_manifest
+        with ws.batch_articles() if halt != "during-direct-add" else nullcontext():
+            ws.add_file("<article/>", "10.1234/new", "pmc", "search_001", True, "new.xml")
+            if halt == "during-batch":
+                ws.add_file("<article/>", None, "pmc", "search_001", False, "empty.xml")
+                ws.record_duplicate_skip("10.1234/seed")
+                os._exit(73)
+    """)
+    _run_interrupted_writer(writer, ws.path, halt)
+
+    reopened = Workspace.load(tmp_path)
+    if halt == "during-batch":
+        # These calls returned successfully before the process exited.
+        assert reopened.has_doi("10.1234/new")
+        assert reopened.manifest.statistics["total_incomplete"] == 1
+        assert reopened.manifest.statistics["duplicates_skipped"] == 1
+        assert (reopened.incomplete_dir / "empty.xml").read_text() == "<article/>"
+    reopened.add_file("<article/>", "10.1234/new", "pmc", "search_001", True, "new.xml")
+    restart = Workspace.load(tmp_path)
+    assert set(restart.doi_index) == {"10.1234/seed", "10.1234/new"}
+    assert restart.manifest.statistics["unique_dois"] == 2
+    assert restart.manifest.statistics["total_valid"] == 2
+    assert {p.name for p in restart.valid_dir.iterdir()} == {"seed.xml", "new.xml"}
+
+
+@pytest.mark.parametrize("by_path", [False, True], ids=["workspace", "index-path"])
+def test_direct_index_removal_survives_interrupted_batch(
+    tmp_path: Path, by_path: bool
+) -> None:
+    ws = Workspace.init(tmp_path)
+    writer = dedent("""
+        import os
+        import sys
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        with ws.batch_articles():
+            for name in ("keep", "remove"):
+                ws.add_file("<article/>", f"10.1234/{name}", "pmc", "search_001", True)
+            os._exit(73)
+    """)
+    _run_interrupted_writer(writer, ws.path)
+    reopened = Workspace.load(tmp_path)
+    index = (
+        DOIIndex(reopened.meta_dir / reopened.DOI_INDEX_FILE)
+        if by_path
+        else reopened.doi_index
+    )
+    assert index.contains("10.1234/remove")
+    assert index.remove("10.1234/remove")
+    assert set(Workspace.load(tmp_path).doi_index) == {"10.1234/keep"}
+
+
+def test_corrupt_pending_metadata_stops_workspace_writes(tmp_path: Path) -> None:
+    ws = Workspace.init(tmp_path)
+    journal = ws.meta_dir / "pending-articles.json"
+    journal.write_bytes(b"{}")
+    with pytest.raises(WorkspaceError, match="pending article changes"):
+        ws.add_file("<article/>", "10.1234/new", "pmc", "search_001", True)
+    assert journal.read_bytes() == b"{}"
+    assert not list(ws.valid_dir.iterdir())
+
+
+def test_held_index_sees_its_mutations_after_a_competing_save(tmp_path: Path) -> None:
+    first = Workspace.init(tmp_path)
+    first.add_file("<article/>", "10.1234/seed", "pmc", "search_001", True)
+    index = first.doi_index
+    second = Workspace.load(tmp_path)
+    second.add_file("<article/>", "10.1234/rival", "pmc", "search_002", True)
+
+    index.add("10.1234/mine", "valid/mine.xml", "pmc", "search_001")
+    assert index.contains("10.1234/mine")
+    assert index.remove("10.1234/seed")
+    assert not index.contains("10.1234/seed")
+    expected = {"10.1234/mine", "10.1234/rival"}
+    assert set(index) == expected
+    assert set(Workspace.load(tmp_path).doi_index) == expected
+
+
+def test_open_reader_sees_pending_changes_and_clear(tmp_path: Path) -> None:
+    writer = Workspace.init(tmp_path)
+    reader = Workspace.load(tmp_path)
+    doi = "10.1234/mirror"
+    with writer.batch_articles():
+        writer.add_file("<article/>", doi, "pmc", "search_001", True)
+        writer.record_duplicate_skip(doi)
+        assert reader.has_doi(doi)
+        assert reader.get_statistics()["duplicates_skipped"] == 1
+
+    writer.update_source_record("pmc", 1, searched_at="2025-07-21T12:00:00+00:00")
+    assert reader.get_last_fetch_date("pmc") == "2025-07-21"
+    writer.clear()
+    assert not reader.has_doi(doi)
+    assert reader.get_last_fetch_date("pmc") is None
+
+
+def test_competing_batches_save_unique_articles_once(tmp_path: Path) -> None:
+    Workspace.init(tmp_path)
+    start = Barrier(2)
+
+    def fetch(source):
+        ws = Workspace.load(tmp_path)
+        start.wait(timeout=10)
+        with ws.batch_articles():
+            for suffix in (source, "shared"):
+                ws.add_file(
+                    "<article/>", f"10.1234/{suffix}", source, "search_001", True
+                )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(fetch, ("pmc", "europepmc")))
+
+    ws = Workspace.load(tmp_path)
+    assert set(ws.doi_index) == {"10.1234/pmc", "10.1234/europepmc", "10.1234/shared"}
+    assert ws.manifest.statistics["total_valid"] == 3
+    assert ws.manifest.statistics["duplicates_skipped"] == 1
+    assert len(list(ws.valid_dir.glob("*.xml"))) == 3
+
+
+def _serve_pmc_articles(requests_mock, monkeypatch, ids: list[str]) -> None:
+    monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+    requests_mock.get(
+        f"{NCBIClient.BASE_URL}/esearch.fcgi",
+        json={"esearchresult": {"count": str(len(ids)), "idlist": ids}},
+    )
+    requests_mock.get(
+        NCBIClient.ID_CONVERTER_URL,
+        json={"records": [{"pmid": i, "pmcid": f"PMC{i}"} for i in ids]},
+    )
+
+    def jats(request, context):
+        pmcid = request.qs["id"][0]
+        return (
+            f'<article><front><article-meta><article-id pub-id-type="doi">10.1234/{pmcid}'
+            "</article-id><title-group><article-title>Optics</article-title></title-group>"
+            "</article-meta></front><body><p>Light.</p></body></article>"
+        )
+
+    requests_mock.get(f"{NCBIClient.BASE_URL}/efetch.fcgi", text=jats)
+
+
+def test_pmc_fetch_publishes_snapshots_in_batches(tmp_path, requests_mock, monkeypatch):
+    ws = Workspace.init(tmp_path)
+    monkeypatch.setattr(Workspace, "BATCH_SIZE", 3)
+    ids = [str(i) for i in range(1, 8)]
+    _serve_pmc_articles(requests_mock, monkeypatch, ids)
+    writes = Counter()
+    real_replace = os.replace
+
+    def count_snapshots(src, dst):
+        target = Path(dst)
+        if target.parent == ws.meta_dir:
+            writes[target.name] += 1
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", count_snapshots)
+    result = fetch_pmc(query="optics", email="test@example.org", workspace=ws)
+    assert (result["fetched"], result["valid"], result["errors"]) == (7, 7, 0)
+    # Two full batches, a final partial batch, and a source-date manifest update.
+    assert writes[ws.DOI_INDEX_FILE] == 3
+    assert 3 <= writes[ws.MANIFEST_FILE] <= 4
+    index = json.loads((ws.meta_dir / ws.DOI_INDEX_FILE).read_bytes())
+    assert set(index) == {f"10.1234/{i}" for i in ids}
+    assert {p.name for p in ws.valid_dir.glob("*.xml")} == {f"PMC{i}.xml" for i in ids}
+    manifest = json.loads((ws.meta_dir / ws.MANIFEST_FILE).read_bytes())
+    assert manifest["statistics"]["total_valid"] == 7
+
+
+def test_pmc_fetch_reports_duplicate_inserted_after_lookup(
+    tmp_path, requests_mock, monkeypatch
+):
+    ws = Workspace.init(tmp_path)
+    rival = Workspace.load(tmp_path)
+    _serve_pmc_articles(requests_mock, monkeypatch, ["1"])
+    add_file = ws.add_file
+
+    def save_after_competing_writer(*args, **kwargs):
+        # The DOI precheck passed. Another fetch saves the same article before
+        # this fetch can acquire the workspace writer lock.
+        assert rival.add_file(*args, **kwargs) is not None
+        return add_file(*args, **kwargs)
+
+    monkeypatch.setattr(ws, "add_file", save_after_competing_writer)
+    result = fetch_pmc(query="optics", email="test@example.org", workspace=ws)
+    assert (result["fetched"], result["valid"], result["duplicates_skipped"]) == (
+        0,
+        0,
+        1,
+    )
+    assert result["errors"] == 0
+    assert (ws.valid_dir / "PMC1.xml").is_file()
+    assert Workspace.load(tmp_path).manifest.statistics["total_valid"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_read_only_workspace_can_still_be_inspected(tmp_path: Path) -> None:
+    ws = Workspace.init(tmp_path)
+    ws.add_file("<article/>", "10.1234/example", "pmc", "search_001", True)
+    files = [p for p in ws.meta_dir.iterdir() if p.is_file()]
+    for path in files:
+        path.chmod(0o444)
+    ws.meta_dir.chmod(0o555)
+    try:
+        if os.access(ws.meta_dir, os.W_OK):
+            pytest.skip("current account can write read-only directories")
+        reader = Workspace.load(tmp_path)
+        assert reader.has_doi("10.1234/example")
+        assert reader.get_statistics()["total_valid"] == 1
+    finally:
+        ws.meta_dir.chmod(0o755)
+        for path in files:
+            path.chmod(0o644)
 
 
 @pytest.mark.parametrize("filename", ["doi_index.json", "workspace.json"])

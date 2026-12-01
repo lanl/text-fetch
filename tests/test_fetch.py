@@ -1056,8 +1056,13 @@ class TestExpansionInvalidPmcid:
         def search(request, context):
             query = parse_qs(urlsplit(request.url).query)["query"][0]
             if query.upper().startswith("PMCID:"):
-                wanted = query.split(":", 1)[1].upper()
-                hits = [s for s in seeds if s["pmcid"].upper() == wanted]
+                wanted = (
+                    query.upper()
+                    .removeprefix("PMCID:(")
+                    .removesuffix(")")
+                    .split(" OR ")
+                )
+                hits = [s for s in seeds if s["pmcid"].upper() in wanted]
             else:
                 hits = seeds
             return {"hitCount": len(hits), "resultList": {"result": hits}}
@@ -1125,7 +1130,7 @@ class TestExpansionInvalidPmcid:
 
         def search(request, context):
             query = parse_qs(urlsplit(request.url).query)["query"][0]
-            if query.upper().startswith("PMCID:PMC7"):
+            if query.upper() == "PMCID:(PMC7)":
                 hit = {"id": "P7", "source": "PMC", "pmcid": "PMC7", "doi": "10.1/e7"}
             else:
                 hit = {"id": "S1", "source": "PMC", "pmcid": "PMC1", "doi": "10.1/s1"}
@@ -1201,9 +1206,8 @@ class TestExpansionInvalidPmcid:
         assert plan.seed_pmcids == ["PMC1"]
         assert plan.stats["seeds_with_pmcid"] == 2
         # One expansion of the seed: its reference list is downloaded once
-        # (plus one small coverage request)
         lists = [r for r in requests_mock.request_history if "references" in r.url]
-        assert len(lists) == 2
+        assert len(lists) == 1
 
     def test_dry_run_reports_invalid_seeds(
         self, tmp_path: Path, requests_mock, capsys

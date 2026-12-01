@@ -6,6 +6,7 @@ __all__ = ["GROBIDClient", "GROBIDOCRError", "get_default_xslt_path"]
 
 import logging
 from importlib.resources import files
+from io import BytesIO
 from pathlib import Path
 
 import requests
@@ -49,6 +50,7 @@ class GROBIDClient:
         """
         self.url = (url or self.DEFAULT_URL).rstrip("/")
         self.timeout = timeout
+        self._stylesheets: dict[Path, tuple[bytes, etree.XSLT]] = {}
         self.limiter = RateLimiter(1.0)  # 1 req/sec to avoid overload
 
     def is_available(self) -> bool:
@@ -160,6 +162,30 @@ class GROBIDClient:
             logger.error("GROBID request failed: %s", e)
             return None
 
+    def _stylesheet(self, xslt_path: Path | str) -> etree.XSLT:
+        """Reuse a standalone stylesheet until the file changes."""
+        path = Path(xslt_path).absolute()
+        if not path.is_file():
+            # Preserve the URI inputs understood by libxml2.
+            return etree.XSLT(etree.parse(str(xslt_path)))
+        contents = path.read_bytes()
+        if contents.startswith(b"\x1f\x8b"):
+            return etree.XSLT(etree.parse(str(path)))
+        cached = self._stylesheets.get(path)
+        if cached and cached[0] == contents:
+            return cached[1]
+
+        document = etree.parse(BytesIO(contents), base_url=path.as_uri())
+        transform = etree.XSLT(document)
+        # An included or imported stylesheet can change independently.
+        ns = "{http://www.w3.org/1999/XSL/Transform}"
+        if (
+            document.find(f"{ns}include") is None
+            and document.find(f"{ns}import") is None
+        ):
+            self._stylesheets[path] = (contents, transform)
+        return transform
+
     def tei_to_jats(self, tei_xml: str, xslt_path: Path | str) -> str | None:
         """Convert TEI XML to JATS XML via XSLT.
 
@@ -171,8 +197,7 @@ class GROBIDClient:
             JATS XML string or None on failure.
         """
         try:
-            xslt = etree.parse(str(xslt_path))
-            transform = etree.XSLT(xslt)
+            transform = self._stylesheet(xslt_path)
             tei_doc = etree.fromstring(tei_xml.encode("utf-8"))
             jats_doc = transform(tei_doc)
             return etree.tostring(jats_doc, encoding="unicode", pretty_print=True)
