@@ -341,9 +341,10 @@ class TestLoadCorpusIds:
         assert len(ids) == 2
         assert types["pmcid"] == 2
 
-    def test_loads_tar_gz_file(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("name", ["corpus.tar.gz", "corpus.tgz", "custom_name"])
+    def test_loads_tar_gz_file(self, tmp_path: Path, name: str) -> None:
         """Test loading from .tar.gz file."""
-        tarball_path = tmp_path / "corpus.tar.gz"
+        tarball_path = tmp_path / name
         manifest = {
             "files": [
                 {"path": "valid/PMC123456.xml", "pmcid": "PMC123456"},

@@ -137,7 +137,7 @@ def workspace_build(
         text-fetch workspace build ./my-corpus --out ./final \\
             --include-incomplete
     """
-    from ..common import build_provenance, embed_provenance
+    from ..common import build_provenance, embed_provenance, staged_tarball
     from ..workspace import Workspace, WorkspaceError
 
     try:
@@ -155,12 +155,6 @@ def workspace_build(
 
     click.echo(f"Building tarball from workspace: {ws.path}")
 
-    stats = ws.build_tarball(
-        output_path=tarball_path,
-        include_incomplete=include_incomplete,
-        compression=compression,
-    )
-
     # Embed provenance
     workspace_stats = ws.get_statistics()
     provenance = build_provenance(
@@ -177,13 +171,19 @@ def workspace_build(
         "search_ids": [s.id for s in search_records],
     }
 
-    embed_provenance(tarball_path, search_config, provenance)
+    with staged_tarball(tarball_path) as staged:
+        stats = ws.build_tarball(
+            output_path=staged,
+            include_incomplete=include_incomplete,
+            compression=compression,
+        )
+        embed_provenance(staged, search_config, provenance)
 
     click.echo(f"Created tarball: {tarball_path}")
     click.echo(f"  Files included: {stats['files_included']}")
     click.echo(f"  Valid: {stats['valid_count']}")
     click.echo(f"  Incomplete: {stats['incomplete_count']}")
-    click.echo(f"  Size: {stats['bytes']:,} bytes")
+    click.echo(f"  Size: {tarball_path.stat().st_size:,} bytes")
 
 
 @workspace.command(name="list-searches")

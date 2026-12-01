@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -768,7 +769,10 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         self, tmp_path: Path, requested: str, old_key: str
     ):
         _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
-        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{old_key}.xml")
+        # Windows cannot create a literal colon in a filename.
+        filename = old_key.replace(":", "_") if sys.platform == "win32" else old_key
+        old_entry = replace(exemplar, pmcid=old_key, filename=f"valid/{filename}.xml")
+        (tmp_path / old_entry.filename).write_text(self.COMPLETE_XML)
         path, _, entry = save_pmc_article(
             requested,
             self.COMPLETE_XML,
@@ -781,6 +785,7 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
     def test_uppercase_request_reuses_a_mixed_case_manifest_entry(self, tmp_path: Path):
         _, _, exemplar = save_pmc_article("PMC1", self.COMPLETE_XML, tmp_path)
         old_entry = replace(exemplar, pmcid="pMc123", filename="valid/pMc123.xml")
+        (tmp_path / old_entry.filename).write_text(self.COMPLETE_XML)
         write_manifest(tmp_path, {old_entry.pmcid: old_entry})
         path, _, entry = save_pmc_article(
             "PMC123",
@@ -859,6 +864,20 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         # Should be skipped (path is None)
         assert path2 is None
         assert entry2 == entry1  # Returns existing entry
+
+    def test_refetch_restores_xml_removed_after_archiving(self, tmp_path: Path):
+        saved, _, entry = save_pmc_article("PMC123", self.COMPLETE_XML, tmp_path)
+        assert saved is not None
+        write_manifest(tmp_path, {"PMC123": entry})
+        saved.unlink()
+        restored, _, _ = save_pmc_article(
+            "PMC123",
+            self.COMPLETE_XML,
+            tmp_path,
+            existing_manifest=read_manifest(tmp_path),
+        )
+        assert restored == saved
+        assert saved.read_text() == self.COMPLETE_XML
 
     def test_duplicate_with_different_content_saves(self, tmp_path: Path):
         """Same PMCID with different content is saved."""

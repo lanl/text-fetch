@@ -1,7 +1,7 @@
 """Corpus comparison utilities.
 
 This module provides functions for comparing two corpora to measure overlap
-and evaluate coverage. It supports text-fetch tarballs (.tar.gz) with
+and evaluate coverage. It supports text-fetch tarballs with
 manifest.json and plain text ID lists (.txt).
 """
 
@@ -283,7 +283,7 @@ def extract_ids_from_tarball(path: Path) -> tuple[set[str], dict[str, int]]:
     Priority: PMCID > DOI > filename parsing
 
     Args:
-        path: Path to .tar.gz tarball
+        path: Path to the corpus tarball
 
     Returns:
         Tuple of (set of normalized IDs, dict of ID type counts)
@@ -291,7 +291,7 @@ def extract_ids_from_tarball(path: Path) -> tuple[set[str], dict[str, int]]:
     ids: set[str] = set()
     type_counts: dict[str, int] = {"pmcid": 0, "doi": 0, "pmid": 0, "unknown": 0}
 
-    with tarfile.open(path, "r:gz") as tar:
+    with tarfile.open(path, "r:*") as tar:
         # Try to find manifest.json
         manifest_member = None
         for member in tar.getmembers():
@@ -362,8 +362,8 @@ def load_corpus_ids(path: Path) -> tuple[set[str], dict[str, int]]:
     """Load IDs from a corpus file (tarball or ID list).
 
     Auto-detects file type based on extension:
-    - .tar.gz or .gz: Treated as tarball with manifest.json
-    - Other: Treated as plain text ID list
+    - Standard archive extensions: treated as tarballs
+    - Other names: inspect the contents to distinguish an archive from an ID list
 
     Args:
         path: Path to corpus file (.tar.gz or .txt)
@@ -371,7 +371,9 @@ def load_corpus_ids(path: Path) -> tuple[set[str], dict[str, int]]:
     Returns:
         Tuple of (set of normalized IDs, dict of ID type counts)
     """
-    if path.suffix == ".gz" or str(path).endswith(".tar.gz"):
+    if path.suffix.lower() in {".tar", ".gz", ".bz2", ".tgz"} or tarfile.is_tarfile(
+        path
+    ):
         return extract_ids_from_tarball(path)
     else:
         return parse_id_list(path)

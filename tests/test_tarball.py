@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shlex
@@ -81,6 +82,81 @@ def unified_output_dir(tmp_path: Path) -> Path:
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
 
     return tmp_path
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_tarball_only_writers_keep_the_losing_input(
+    tmp_path, monkeypatch, existing
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import suppress
+
+    from click import ClickException
+    from text_fetch.cli import _common
+
+    destination = tmp_path / "shared.tar.gz"
+    if existing:
+        with tarfile.open(destination, "w:gz"):
+            pass
+    writers = [tmp_path / "first", tmp_path / "second"]
+    for root in writers:
+        valid = root / "pmc" / "valid"
+        valid.mkdir(parents=True)
+        (valid / f"{root.name}.xml").write_bytes(root.name.encode())
+
+    verified = threading.Barrier(2, timeout=10)
+    verify = _common.verify_tarball_articles
+
+    def both_verified(*args):
+        result = verify(*args)
+        verified.wait()
+        return result
+
+    monkeypatch.setattr(_common, "verify_tarball_articles", both_verified)
+
+    # Widen the interval between checking the destination and renaming.
+    # Without serialized publication, both writers pass the check.
+    replacing = threading.Barrier(2, timeout=0.5)
+    replace = Path.replace
+
+    def simultaneous_replace(path, target):
+        if target == destination:
+            with suppress(threading.BrokenBarrierError):
+                replacing.wait()
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", simultaneous_replace)
+
+    def fetch(root):
+        try:
+            _common.handle_tarball_creation(
+                str(root),
+                True,
+                str(destination),
+                {},
+                None,
+                "text-fetch fetch",
+                "pmc",
+                cleanup_sources=["pmc"],
+            )
+        except ClickException as exc:
+            assert "while writing" in str(exc)
+            return False
+        return True
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(fetch, writers))
+    assert sorted(results) == [False, True]
+    with tarfile.open(destination) as archive:
+        for root, published in zip(writers, results, strict=True):
+            name = f"pmc/valid/{root.name}.xml"
+            if published:
+                assert archive.extractfile(name).read() == root.name.encode()
+                assert not (root / name).exists()
+            else:
+                assert name not in archive.getnames()
+                assert (root / name).read_bytes() == root.name.encode()
 
 
 class TestCreateJatsTarball:
@@ -253,6 +329,58 @@ class TestEmbedProvenance:
             assert prov_file is not None
             embedded = json.load(prov_file)
             assert embedded["text_fetch_version"] == "0.1.9"
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+    @pytest.mark.parametrize("mode", [0o600, 0o640])
+    def test_metadata_rewrite_preserves_permissions(self, sample_output_dir, mode):
+        archive = sample_output_dir / "private.tar.gz"
+        create_jats_tarball(sample_output_dir, archive)
+        archive.chmod(mode)
+        embed_provenance(archive, None, {})
+        assert archive.stat().st_mode & 0o777 == mode
+        embed_validation_summary(archive, {})
+        assert archive.stat().st_mode & 0o777 == mode
+
+    def test_archive_cannot_replace_its_own_publication_lock(self, tmp_path):
+        from text_fetch.common import staged_tarball
+
+        destination = tmp_path / ".text-fetch-archive-publish.lock"
+        with (
+            pytest.raises(ValueError, match="publication lock"),
+            staged_tarball(destination),
+        ):
+            pytest.fail("reserved destination was accepted")
+        assert not destination.exists()
+
+    def test_existing_archive_changed_during_rewrite(
+        self, sample_output_dir, monkeypatch
+    ):
+        from text_fetch import common
+
+        archive = sample_output_dir / "corpus.tar.gz"
+        create_jats_tarball(sample_output_dir, archive)
+        finish_decoding = common._read_tar_trailer
+
+        def concurrent_update(old):
+            finish_decoding(old)
+            # Model another writer publishing an update before this one commits.
+            archive.write_bytes(b"concurrent update")
+
+        monkeypatch.setattr(common, "_read_tar_trailer", concurrent_update)
+        with pytest.raises(OSError, match="destination changed"):
+            embed_provenance(archive, None, {})
+        assert archive.read_bytes() == b"concurrent update"
+
+    def test_corrupt_compression_trailer_preserves_original(self, sample_output_dir):
+        archive = sample_output_dir / "damaged.tar.gz"
+        create_jats_tarball(sample_output_dir, archive)
+        damaged = archive.read_bytes()[:-4]
+        archive.write_bytes(damaged)
+        before = set(archive.parent.iterdir())
+        with pytest.raises(EOFError):
+            embed_validation_summary(archive, {})
+        assert archive.read_bytes() == damaged
+        assert set(archive.parent.iterdir()) == before
 
     def test_embed_provenance_with_search_config(
         self, sample_output_dir: Path, tmp_path: Path
@@ -770,6 +898,123 @@ class TestTarballCreateCLI:
         assert output.exists()
         assert "Tarball created successfully" in result.output
         assert f"  Size: {output.stat().st_size:,} bytes" in result.output.splitlines()
+
+    @pytest.mark.parametrize(
+        ("compression", "name", "read_mode"),
+        [
+            ("bz2", "x.tar.gz", "r:bz2"),
+            ("none", "y.tar.gz", "r:"),
+            ("gz", "z.tar.bz2", "r:gz"),
+        ],
+    )
+    def test_explicit_compression_survives_metadata_and_comparison(
+        self, cli_runner, tmp_path, compression, name, read_mode
+    ):
+        from text_fetch.compare import load_corpus_ids
+
+        xml = tmp_path / "PMC123.xml"
+        xml.write_text(VALID_JATS)
+        output = tmp_path / name
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(tmp_path),
+                "-o",
+                str(output),
+                "--compression",
+                compression,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        with tarfile.open(output, read_mode) as archive:
+            assert archive.extractfile(xml.name).read() == xml.read_bytes()
+            assert (
+                json.load(archive.extractfile(".text-fetch/validation_summary.json"))[
+                    "files_included"
+                ]
+                == 1
+            )
+        _, provenance = read_tarball_provenance(output)
+        assert provenance["statistics"]["files_included"] == 1
+        assert load_corpus_ids(output)[0] == {"PMC123"}
+
+    def test_metadata_rewrites_stay_on_the_destination_volume(
+        self, tmp_path, monkeypatch
+    ):
+        import tempfile
+
+        volume = tmp_path / "external"
+        volume.mkdir()
+        xml = volume / "PMC123.xml"
+        xml.write_text(VALID_JATS)
+        archive = volume / "corpus.tar.gz"
+        create_tarball_from_files([xml], archive)
+
+        # Model a system temp directory on a different device from the output.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        replace = os.replace
+
+        def replace_on_volume(src, dst):
+            if Path(src).is_relative_to(volume) != Path(dst).is_relative_to(volume):
+                raise OSError(errno.EXDEV, "Cross-device link")
+            replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace_on_volume)
+        embed_validation_summary(archive, {"files_included": 1})
+        embed_provenance(archive, {"author": "A"}, {"run": 1}, fetch_log=["done"])
+        embed_provenance(archive, None, {"run": 2})
+        with tarfile.open(archive) as tar:
+            assert set(tar.getnames()) == {
+                xml.name,
+                ".text-fetch/validation_summary.json",
+                ".text-fetch/provenance.json",
+            }
+            assert tar.extractfile(xml.name).read() == xml.read_bytes()
+        assert read_tarball_provenance(archive) == (None, {"run": 2})
+
+    def test_tarball_output_directory_can_become_a_workspace(
+        self, cli_runner, tmp_path
+    ):
+        from text_fetch.workspace import Workspace
+
+        source = tmp_path / "input"
+        source.mkdir()
+        (source / "PMC1.xml").write_text(VALID_JATS)
+        output = tmp_path / "library"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(source),
+                "-o",
+                str(output / "export.tar.gz"),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        ws = Workspace.init(output, name="Research library")
+        assert ws.manifest.name == "Research library"
+        assert ws.is_workspace()
+        assert (output / "valid").is_dir()
+
+    def test_workspace_build_bzip2_with_default_name(self, cli_runner, tmp_path):
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "library")
+        xml = ws.path / "valid" / "PMC123.xml"
+        xml.write_text(VALID_JATS)
+        result = cli_runner.invoke(
+            cli, ["workspace", "build", str(ws.path), "--compression", "bz2"]
+        )
+        assert result.exit_code == 0, result.output
+        output = ws.path / "library_corpus.tar.gz"
+        with tarfile.open(output, "r:bz2") as tar:
+            assert tar.extractfile("valid/PMC123.xml").read() == xml.read_bytes()
+        assert read_tarball_provenance(output)[0]["workspace"] == "library"
 
     def test_tarball_create_multiple_dirs(
         self, cli_runner: CliRunner, tmp_path: Path

@@ -8,6 +8,7 @@ on:
       - "tests/test_corpus.py"
       - "tests/test_corpus_pdf.py"
       - "tests/test_tarball.py"
+      - "tests/test_cli.py"
       - "tests/test_workspace_durability.py"
       - "tests/test_preprint_files.py"
       - "tests/fixtures/corpus/**"
@@ -39,3 +40,4 @@ jobs:
       - run: uv run --no-sync pytest -q tests/test_workspace_durability.py
       - run: uv run --no-sync pytest -q tests/test_preprint_files.py
       - run: uv run --no-sync pytest -q tests/test_tarball.py
+      - run: uv run --no-sync pytest -q tests/test_cli.py -k "tarball or archive"

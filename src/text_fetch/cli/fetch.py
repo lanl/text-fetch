@@ -111,7 +111,7 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 @click.option(
     "--tarball-only",
     is_flag=True,
-    help="Create tarball and remove raw XML files (saves storage)",
+    help="Archive valid and incomplete articles, then remove verified raw XML files",
 )
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
@@ -212,6 +212,7 @@ def unified_fetch_cmd(
             max_expansion=max_expansion,
             resume=resume,
             tarball=tarball,
+            tarball_only=tarball_only,
             tarball_name=tarball_name,
             verbose=verbose,
             yes=yes,
@@ -561,14 +562,18 @@ def unified_fetch_cmd(
     # Create tarball if requested (only if not using workspace)
     effective_tarball = tarball or tarball_only
     if not ws and effective_tarball:
-        import shutil
-
         if source_failed and all(
             s.get("search_error") or s.get("error") for s in source_results.values()
         ):
             click.echo("Skipping archive creation because all sources failed.")
             ctx.exit(1)
 
+        # Older expansion runs stored articles in top-level valid/ and incomplete/.
+        cleanup_sources = (
+            [*effective_sources, "."]
+            if has_expansion and "europepmc" in effective_sources
+            else effective_sources
+        )
         cmd = f"text-fetch fetch --config-file {config_source} --out {out}"
         handle_tarball_creation(
             output_dir=out,
@@ -579,28 +584,11 @@ def unified_fetch_cmd(
             command=cmd,
             source="unified",
             verbose=verbose,
+            cleanup_sources=cleanup_sources if tarball_only else None,
         )
-
-        # If --tarball-only, remove raw XML directories to save space
-        if tarball_only and source_failed:
-            click.echo("Keeping raw output because a source failed.")
-        elif tarball_only:
-            out_path = Path(out)
-            removed_size = 0
-            for source_dir in effective_sources:
-                source_path = out_path / source_dir
-                if source_path.exists():
-                    # Calculate size before removal
-                    for f in source_path.rglob("*"):
-                        if f.is_file():
-                            removed_size += f.stat().st_size
-                    shutil.rmtree(source_path)
-            if removed_size > 0:
-                saved_mb = removed_size / (1024 * 1024)
-                click.echo(f"Removed raw XML files (saved {saved_mb:.1f} MB)")
     elif ws and (tarball or tarball_only):
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
 
     if source_failed:
@@ -793,6 +781,7 @@ def _handle_from_plan(
     max_expansion: str | None,
     resume: bool,
     tarball: bool,
+    tarball_only: bool,
     tarball_name: str | None,
     verbose: bool,
     yes: bool,
@@ -958,18 +947,19 @@ def _handle_from_plan(
         click.echo(f"\nOutput: {out}/")
 
     # Create tarball if requested (only if not using workspace)
-    if not ws and tarball:
+    if not ws and (tarball or tarball_only):
         handle_tarball_creation(
             output_dir=out,
-            tarball=tarball,
+            tarball=True,
             tarball_name=tarball_name,
             stats=stats,
             search_config_dict={"from_plan": from_plan},
             command=f"text-fetch fetch --from-plan {from_plan} --out {out}",
             source="europepmc",
             verbose=verbose,
+            cleanup_sources=["europepmc", "."] if tarball_only else None,
         )
-    elif ws and tarball:
+    elif ws and (tarball or tarball_only):
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
