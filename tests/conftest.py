@@ -1,6 +1,7 @@
 """Pytest fixtures for text-fetch tests."""
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -312,3 +313,49 @@ def expansion_apis(requests_mock, no_rate_limit):
         return ExpansionApis(requests_mock, n_references)
 
     return make
+
+
+class FakeOCRmyPDF:
+    """Stands in for the `ocrmypdf` executable.
+
+    A successful run writes ``b"OCR:" + input`` to the output path, so a test can
+    tell OCR'd bytes from the original. `exit_codes` maps an input's bytes to the
+    exit codes of successive runs on it (0 once the list runs out).
+    """
+
+    def __init__(self) -> None:
+        self.argv: list[list[str]] = []
+        self.inputs: list[bytes] = []
+        self.exit_codes: dict[bytes, list[int]] = {}
+        self.write_output = True
+
+    def run(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        source, target = Path(argv[-2]), Path(argv[-1])
+        data = source.read_bytes()
+        self.argv.append(list(argv))
+        self.inputs.append(data)
+        codes = self.exit_codes.get(data)
+        code = codes.pop(0) if codes else 0
+        if code:
+            return subprocess.CompletedProcess(
+                argv, code, "", f"   INFO - working\n  ERROR - fake failure {code}\n"
+            )
+        if self.write_output:
+            target.write_bytes(b"OCR:" + data)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+@pytest.fixture
+def ocrmypdf_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make `ocrmypdf` look installed without running anything."""
+    monkeypatch.setattr("text_fetch.ocr.find_ocrmypdf", lambda: "/path/to/ocrmypdf")
+
+
+@pytest.fixture
+def fake_ocrmypdf(
+    monkeypatch: pytest.MonkeyPatch, ocrmypdf_on_path: None
+) -> FakeOCRmyPDF:
+    """Replace the OCRmyPDF subprocess with `FakeOCRmyPDF`."""
+    fake = FakeOCRmyPDF()
+    monkeypatch.setattr("text_fetch.ocr.subprocess.run", fake.run)
+    return fake

@@ -28,6 +28,7 @@ from lxml import etree as ET
 
 from text_fetch.common import clean, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
+from text_fetch.ocr import OCRFailedError, OCRUnavailableError, require_ocrmypdf
 from text_fetch.pmc import JATSValidator, ValidationStatus
 from text_fetch.preprint_files import (
     owns_legacy_pdf_name,
@@ -210,11 +211,17 @@ def process_pdf(
         jats_output_dir: Directory for JATS output (optional).
         prefer_fulltext: If True, use processFulltextDocument first.
         normalize_unicode: If True, convert Unicode to ASCII.
-        ocr: If True, enable OCR for scanned PDFs.
+        ocr: If True, run OCRmyPDF on the PDF before GROBID. If OCRmyPDF
+            can't process this file, GROBID gets the original, the result
+            carries an `ocr_failed` note, and the TEI isn't cached, so the next
+            run tries OCR again.
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
 
     Returns:
         PDFProcessingResult with the extracted or cached TEI in `tei_xml`.
+
+    Raises:
+        OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or can't run.
     """
     sha1 = sha1_of_file(str(pdf_path))
     result = PDFProcessingResult(
@@ -257,9 +264,20 @@ def process_pdf(
             logger.debug("Loaded TEI from cache: %s", candidate)
             return result
 
-    tei_xml = grobid_client.process_pdf(
-        pdf_path.read_bytes(), full_text=prefer_fulltext, ocr=ocr
-    )
+    pdf_content = pdf_path.read_bytes()
+    cache_tei = True
+    try:
+        tei_xml = grobid_client.process_pdf(
+            pdf_content, full_text=prefer_fulltext, ocr=ocr
+        )
+    except OCRFailedError as exc:
+        logger.warning("OCR failed for %s; sending the original PDF: %s", pdf_path, exc)
+        result.notes.append(f"ocr_failed:{exc}")
+        # The TEI didn't come from an OCR'd PDF, so don't cache it as one.
+        cache_tei = False
+        tei_xml = grobid_client.process_pdf(
+            pdf_content, full_text=prefer_fulltext, ocr=False
+        )
     if not tei_xml:
         result.notes.append("grobid_processing_failed")
         return result
@@ -271,7 +289,7 @@ def process_pdf(
         return result
     result.tei_xml = tei_xml
 
-    if tei_cache_path:
+    if tei_cache_path and cache_tei:
         _save_tei(result, tei_cache_path, tei_xml)
     return result
 
@@ -307,12 +325,16 @@ def process_pdf_batch(
         email: Email for NCBI API (required if resolve_ncbi).
         api_key: NCBI API key (optional).
         normalize_unicode: Convert Unicode to ASCII.
-        ocr: Enable OCR for scanned PDFs.
+        ocr: Run OCRmyPDF on each PDF before GROBID (see `process_pdf`).
         progress_callback: Optional callback(pdf_name, current, total).
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
 
     Returns:
         Dictionary with processing statistics and results.
+
+    Raises:
+        OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or stops
+            working, which would fail every remaining file the same way.
     """
     pdfs = find_pdfs(pdf_dir)
     total = len(pdfs)
@@ -326,6 +348,8 @@ def process_pdf_batch(
             "errors": 0,
             "results": [],
         }
+    if ocr:
+        require_ocrmypdf()
 
     # Set up directories based on workspace or output_dir
     if workspace:
@@ -494,6 +518,8 @@ def process_pdf_batch(
 
                 results.append(result.to_dict())
 
+            except OCRUnavailableError:
+                raise
             except Exception as e:
                 logger.error("Failed to process %s: %s", pdf_path, e)
                 error_count += 1

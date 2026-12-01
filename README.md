@@ -10,7 +10,8 @@ text-fetch provides a unified interface for acquiring full-text scientific liter
 
 - Python 3.12+
 - [uv](https://github.com/astral-sh/uv) package manager (recommended)
-- Docker (for GROBID-based PDF processing)
+- Docker, to run GROBID for PDF conversion (see [Setting up GROBID](#setting-up-grobid))
+- [OCRmyPDF](https://ocrmypdf.readthedocs.io/), only for scanned PDFs (see [OCR for scanned PDFs](#ocr-for-scanned-pdfs))
 
 ### Install with uv
 
@@ -25,6 +26,47 @@ uv sync --all-extras
 # Verify installation
 uv run text-fetch --version
 ```
+
+### Setting up GROBID
+
+text-fetch converts PDFs to JATS with [GROBID](https://github.com/grobidOrg/grobid),
+a service that runs in Docker. `pdf batch`, arXiv and ChemRxiv use it, and
+bioRxiv and medRxiv fall back to it for papers without JATS. Once Docker is
+running, start GROBID with:
+
+```bash
+./scripts/start_grobid.sh
+```
+
+The script runs the `grobid/grobid:0.8.2-crf` image on port 8070 and waits until
+it answers. Check it with `curl http://localhost:8070/api/isalive`, and stop it
+with `docker stop grobid`.
+
+**macOS.** Install Docker with [Colima](https://github.com/abiosoft/colima), which
+is free and open source:
+
+```bash
+brew install colima docker
+colima start --cpu 4 --memory 8 --vz-rosetta
+```
+
+Colima's default VM has 2 GB of memory, which is too little for GROBID. The
+GROBID 0.8.2 image is built for Intel processors only, so on Apple Silicon Docker
+runs it through Rosetta (`--vz-rosetta`). If Rosetta isn't installed, run
+`softwareupdate --install-rosetta --agree-to-license` first. On an Intel Mac,
+leave the flag off. If you already have a Colima VM, check its memory with
+`colima list`; to resize it, run `colima stop`, then
+`colima start --cpu 4 --memory 8`. Docker Desktop also works, but it needs a paid
+subscription for professional use in larger organizations and in government
+entities ([Docker's terms](https://docs.docker.com/subscription/desktop-license/)).
+
+**Linux.** Install Docker Engine from your distribution's packages or with
+[Docker's instructions](https://docs.docker.com/engine/install/). No VM is
+needed. Run the script as a user who can use Docker (a member of the `docker`
+group) or with `sudo`.
+
+**A shared GROBID server.** If your group runs GROBID elsewhere, you don't need
+Docker. Set `url` under `[grobid]` in `text-fetch.toml`, or pass `--grobid-url`.
 
 ## Configuration
 
@@ -100,7 +142,7 @@ Level the base.
 
 To convert one PDF, run `text-fetch corpus import ./manual.pdf --out ./manual.xml`. The importer uses the PDF metadata title or the filename stem. It looks for a labeled abstract, then for the first substantive paragraph, skipping contents entries and page numbers when selecting an excerpt. The JATS body contains a numbered section per physical page and preserves short paragraphs. For left-to-right two-column pages, the importer uses the gap between columns to infer reading order. Tables and irregular layouts may need inspection.
 
-PDF extraction uses the bundled `pdfminer.six` library. For an image-only PDF, the importer names the file and reports that OCR is needed. Add a searchable text layer with OCR before retrying, or use the [GROBID PDF workflow](#pdf-processing) for structured scientific papers.
+PDF extraction uses the bundled `pdfminer.six` library. For an image-only PDF, the importer names the file and reports that OCR is needed. Add a searchable text layer with OCRmyPDF before retrying (see [OCR for scanned PDFs](#ocr-for-scanned-pdfs)), or use the [GROBID PDF workflow](#pdf-processing) for structured scientific papers.
 
 ### PubMed Central
 
@@ -506,7 +548,8 @@ output/
 
 ### PDF Processing
 
-Process local PDFs via GROBID and convert to JATS XML:
+Process local PDFs via GROBID (see [Setting up GROBID](#setting-up-grobid)) and
+convert to JATS XML:
 
 ```bash
 # Start GROBID (requires Docker)
@@ -516,17 +559,53 @@ Process local PDFs via GROBID and convert to JATS XML:
 uv run text-fetch pdf batch --dir ./Manuscripts --out ./output
 ```
 
-#### OCR Support for Scanned PDFs
+#### OCR for scanned PDFs
 
-For scanned or image-based PDFs, you need the **full GROBID image** with Tesseract OCR:
+GROBID reads the text layer a PDF already has; it does no OCR, so a scanned page
+without a text layer yields no text. With `--ocr`, text-fetch first runs
+[OCRmyPDF](https://ocrmypdf.readthedocs.io/), which uses Tesseract to add a text
+layer to each page that lacks one. Pages that already have text are left as they
+are, so a folder can mix scanned and born-digital papers. Install OCRmyPDF, which
+also installs Tesseract:
 
 ```bash
-# Start GROBID WITH OCR support (~5GB image)
-./scripts/start_grobid_with_ocr.sh
+brew install ocrmypdf          # macOS
+sudo apt install ocrmypdf      # Debian, Ubuntu
+```
 
-# Process scanned PDFs
+Then start GROBID as usual and add `--ocr`:
+
+```bash
+./scripts/start_grobid.sh
 uv run text-fetch pdf batch --dir ./Manuscripts --out ./output --ocr
 ```
+
+text-fetch runs `ocrmypdf --skip-text --rotate-pages --deskew --output-type pdf`.
+It turns sideways pages upright, straightens tilted scans, and writes a plain PDF
+rather than PDF/A, whose conversion can change pages that already had good text.
+If OCRmyPDF isn't installed, or reports a problem that would stop it on every
+file (such as a missing Tesseract), the batch stops with an error. If it fails on
+one file, such as an encrypted PDF, GROBID gets the original file, the file's
+notes (in `--csv` output) include `ocr_failed`, and the next run tries OCR again.
+`--ocr` adds time even for PDFs that already have text, so use it for folders
+that contain scans.
+
+Tesseract reads English by default. For another language, or for old scans whose
+existing OCR layer is poor (`--ocr` keeps it), run OCRmyPDF yourself, write the
+results to a folder outside the originals (`pdf batch` also reads subfolders),
+and process that folder without `--ocr`:
+
+```bash
+mkdir -p ./ocr
+# German text: needs tesseract-lang (Homebrew) or tesseract-ocr-deu (apt)
+ocrmypdf -l deu --output-type pdf ./scans/paper.pdf ./ocr/paper.pdf
+# Replace a poor OCR layer
+ocrmypdf --redo-ocr --output-type pdf ./scans/old.pdf ./ocr/old.pdf
+uv run text-fetch pdf batch --dir ./ocr --out ./output
+```
+
+Expect weaker results from old scanned papers even after OCR, especially in
+reference lists.
 
 The TEI cache keeps separate entries for full text, header-only extraction, and
 each mode with OCR. You can rerun the same PDFs with `--ocr` or switch from
@@ -543,27 +622,6 @@ Older `<stem>.<hash>.tei.xml` files do not record how GROBID extracted them.
 If you know their original settings, add `--legacy-tei-mode fulltext`,
 `fulltext-ocr`, `header`, or `header-ocr` on the matching batch run. It can
 reuse those TEI files offline and saves mode-specific copies for future runs.
-
-**Important:** The `--ocr` flag **requires** the full GROBID image (`grobid:X.X.X-full`). 
-If you use `--ocr` with the standard GROBID image (`grobid:X.X.X-crf`), you will get an error:
-
-```
-Error: OCR requested but GROBID does not have OCR support.
-The standard GROBID image (grobid:X.X.X-crf) does not include Tesseract.
-Use the full image: ./scripts/start_grobid_with_ocr.sh
-```
-
-**When to use OCR:**
-- Scanned papers (image-only PDFs)
-- Older publications without embedded text
-- Documents with mixed text/image content
-
-**When standard GROBID is sufficient:**
-- Modern PDFs with embedded text (most recent publications)
-- Born-digital documents
-
-The standard GROBID image is faster to start (~2GB vs ~5GB) and processes faster, 
-so only use OCR when necessary.
 
 ## JATS Validation
 
@@ -728,9 +786,9 @@ ls output/pdfs/
 cat metadata.csv  # CSV with extracted metadata
 ```
 
-**Note:** The `--ocr` flag enables OCR processing for scanned PDFs. This improves
-extraction quality for older papers that are image-based. Without OCR, GROBID may
-fail to extract titles and abstracts from scanned documents.
+**Note:** For scanned PDFs, add `--ocr`, which needs OCRmyPDF (see
+[OCR for scanned PDFs](#ocr-for-scanned-pdfs)). Without it, GROBID extracts no
+text from pages that have no text layer.
 
 ### Workflow 5: Workspace Corpus
 

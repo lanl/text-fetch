@@ -600,7 +600,7 @@ with open("paper.pdf", "rb") as f:
 | Method | Description |
 |--------|-------------|
 | `is_available()` | Check if GROBID service is running |
-| `process_pdf(pdf_bytes, full_text)` | Convert PDF to TEI XML |
+| `process_pdf(pdf_bytes, full_text, ocr=False)` | Convert PDF to TEI XML; with `ocr=True`, run OCRmyPDF first (raises `OCRUnavailableError` or `OCRFailedError`) |
 | `tei_to_jats(tei_xml, xslt_path)` | Convert TEI to JATS via XSLT |
 | `pdf_to_jats(pdf_bytes, xslt_path)` | Full pipeline: PDF → TEI → JATS |
 

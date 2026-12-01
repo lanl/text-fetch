@@ -40,6 +40,7 @@ from .fetch import (
     unified_fetch,
 )
 from .grobid import GROBIDClient, GROBIDOCRError, get_default_xslt_path
+from .ocr import OCRError, OCRFailedError, OCRUnavailableError
 from .pdf import (
     PDFProcessingResult,
     find_pdfs,
@@ -75,6 +76,9 @@ __all__ = [
     "GROBIDOCRError",
     "IncompleteListError",
     "MEDRXIV_CATEGORIES",
+    "OCRError",
+    "OCRFailedError",
+    "OCRUnavailableError",
     "PDFProcessingResult",
     "SearchConfig",
     "SearchConfigError",

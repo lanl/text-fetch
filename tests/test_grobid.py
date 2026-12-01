@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from lxml import etree
 from text_fetch.grobid import GROBIDClient, GROBIDOCRError
+from text_fetch.ocr import OCRFailedError
 
 
 def _stylesheet(body):
@@ -178,130 +179,39 @@ class TestGROBIDClient:
         assert _article_text(client, main.as_uri(), "Third") == "B:Third"
 
 
-class TestGROBIDOCRDetection:
-    """Tests for OCR capability detection."""
+class TestGROBIDOCR:
+    """process_pdf(ocr=True) runs OCRmyPDF and sends its output to GROBID."""
 
-    def test_has_ocr_support_with_tesseract(self, requests_mock):
-        """has_ocr_support returns True when Tesseract is detected."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="grobid.engine=tesseract\ngrobid.version=0.8.2",
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is True
+    URL = "http://localhost:8070/api/processFulltextDocument"
 
-    def test_has_ocr_support_with_ocr_enabled(self, requests_mock):
-        """has_ocr_support returns True when 'ocr.enabled=true' in properties."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="some.property=value\nocr.enabled=true",
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is True
+    def test_sends_ocrmypdf_output_without_probing_or_an_ocr_field(
+        self, requests_mock, fake_ocrmypdf
+    ):
+        """GROBID gets the OCR'd PDF in a single request and no `ocr` field."""
+        requests_mock.post(self.URL, text="<TEI/>")
+        assert GROBIDClient().process_pdf(b"%PDF scan", ocr=True) == "<TEI/>"
+        assert fake_ocrmypdf.inputs == [b"%PDF scan"]
+        [request] = requests_mock.request_history
+        assert b"OCR:%PDF scan" in request.body
+        assert b'name="ocr"' not in request.body
 
-    def test_has_ocr_support_with_pdfalto_ocr(self, requests_mock):
-        """has_ocr_support returns True when 'pdfalto.ocr=' in properties."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="grobid.pdfalto.ocr=tesseract\ngrobid.version=0.8.2",
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is True
+    def test_without_ocr_sends_the_original(self, requests_mock, fake_ocrmypdf):
+        """Control: OCRmyPDF never runs unless OCR is requested."""
+        requests_mock.post(self.URL, text="<TEI/>")
+        GROBIDClient().process_pdf(b"%PDF born digital")
+        assert fake_ocrmypdf.inputs == []
+        assert b"%PDF born digital" in requests_mock.last_request.body
 
-    def test_has_ocr_support_full_in_version(self, requests_mock):
-        """has_ocr_support returns True when 'full' in version."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2-full")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="no.ocr.here=true",
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is True
+    def test_missing_ocrmypdf_raises_before_any_request(
+        self, requests_mock, monkeypatch
+    ):
+        monkeypatch.setattr("text_fetch.ocr.find_ocrmypdf", lambda: None)
+        with pytest.raises(GROBIDOCRError, match="OCRmyPDF"):
+            GROBIDClient().process_pdf(b"%PDF scan", ocr=True)
+        assert requests_mock.call_count == 0
 
-    def test_has_ocr_support_standard_image(self, requests_mock):
-        """has_ocr_support returns False for standard GROBID image."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="grobid.version=0.8.2\nother.property=value",
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is False
-
-    def test_has_ocr_support_version_error(self, requests_mock):
-        """has_ocr_support returns False on version endpoint error."""
-        requests_mock.get("http://localhost:8070/api/version", status_code=500)
-        client = GROBIDClient()
-        assert client.has_ocr_support() is False
-
-    def test_has_ocr_support_connection_error(self, requests_mock):
-        """has_ocr_support returns False on connection error."""
-        import requests
-
-        requests_mock.get(
-            "http://localhost:8070/api/version",
-            exc=requests.exceptions.ConnectionError,
-        )
-        client = GROBIDClient()
-        assert client.has_ocr_support() is False
-
-    def test_has_ocr_support_properties_error(self, requests_mock):
-        """has_ocr_support handles properties endpoint error."""
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            status_code=404,
-        )
-        client = GROBIDClient()
-        # Should return False since no indicators found
-        assert client.has_ocr_support() is False
-
-    def test_process_pdf_ocr_requested_not_available(self, requests_mock):
-        """process_pdf raises GROBIDOCRError when OCR unavailable."""
-        # Mock no OCR support (standard GROBID image)
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="grobid.version=0.8.2\ngrobid.some.other.property=value",
-        )
-        client = GROBIDClient()
-
-        with pytest.raises(GROBIDOCRError) as exc_info:
-            client.process_pdf(b"fake pdf", ocr=True)
-
-        assert "OCR requested but GROBID does not have OCR support" in str(
-            exc_info.value
-        )
-        assert "start_grobid_with_ocr.sh" in str(exc_info.value)
-
-    def test_process_pdf_ocr_available(self, requests_mock):
-        """process_pdf works when OCR is requested and available."""
-        # Mock OCR support
-        requests_mock.get("http://localhost:8070/api/version", text="0.8.2-full")
-        requests_mock.get(
-            "http://localhost:8070/service/properties",
-            text="grobid.pdfalto.ocr=tesseract",
-        )
-        tei_response = '<?xml version="1.0"?><TEI>...</TEI>'
-        requests_mock.post(
-            "http://localhost:8070/api/processFulltextDocument",
-            text=tei_response,
-        )
-        client = GROBIDClient()
-        result = client.process_pdf(b"fake pdf", ocr=True)
-        assert result == tei_response
-
-    def test_process_pdf_no_ocr_no_check(self, requests_mock):
-        """process_pdf skips OCR check when ocr=False."""
-        # Only mock the process endpoint, not version/properties
-        tei_response = '<?xml version="1.0"?><TEI>...</TEI>'
-        requests_mock.post(
-            "http://localhost:8070/api/processFulltextDocument",
-            text=tei_response,
-        )
-        client = GROBIDClient()
-        result = client.process_pdf(b"fake pdf", ocr=False)
-        assert result == tei_response
+    def test_ocr_failure_raises_before_any_request(self, requests_mock, fake_ocrmypdf):
+        fake_ocrmypdf.exit_codes[b"%PDF locked"] = [8]
+        with pytest.raises(OCRFailedError, match="code 8"):
+            GROBIDClient().process_pdf(b"%PDF locked", ocr=True)
+        assert requests_mock.call_count == 0

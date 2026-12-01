@@ -93,7 +93,8 @@ def pdf(ctx: click.Context) -> None:
 @click.option(
     "--ocr",
     is_flag=True,
-    help="Enable OCR for scanned PDFs (requires GROBID with Tesseract)",
+    help="OCR pages that have no text layer (scans) with OCRmyPDF before GROBID. "
+    "Needs ocrmypdf on PATH.",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
@@ -128,14 +129,26 @@ def pdf_batch(
 
         # Add to workspace for deduplication
         text-fetch pdf batch --dir ./PDFs --workspace ./my-corpus --out ./output
+
+        # Scanned PDFs: OCR pages without text first (needs OCRmyPDF)
+        text-fetch pdf batch --dir ./PDFs --out ./output --ocr
     """
     import csv
     import sys
     from pathlib import Path
 
     from text_fetch.grobid import get_default_xslt_path
+    from text_fetch.ocr import OCRUnavailableError, require_ocrmypdf
     from text_fetch.pdf import find_pdfs, process_pdf_batch
     from text_fetch.workspace import Workspace
+
+    # Check for OCRmyPDF before anything is created.
+    if ocr:
+        try:
+            require_ocrmypdf()
+        except OCRUnavailableError as exc:
+            click.echo(f"Error: {exc}", err=True)
+            raise SystemExit(1) from exc
 
     # Resolve XSLT path
     resolved_xslt = Path(xslt_path) if xslt_path else get_default_xslt_path()
@@ -178,28 +191,32 @@ def pdf_batch(
         click.echo(f"Output directory: {output_dir}")
     click.echo(f"GROBID URL: {grobid}")
     if ocr:
-        click.echo("OCR: enabled")
+        click.echo("OCR: OCRmyPDF, for pages without a text layer")
 
     def progress_callback(name: str, current: int, total: int) -> None:
         if verbose:
             click.echo(f"[{current}/{total}] Processing {name}")
 
-    result = process_pdf_batch(
-        pdf_dir=Path(pdf_dir),
-        output_dir=Path(output_dir),
-        workspace=ws,
-        grobid_url=grobid,
-        xslt_path=resolved_xslt,
-        prefer_fulltext=prefer_fulltext,
-        save_tei=save_tei,
-        legacy_tei_mode=legacy_tei_mode,
-        resolve_ncbi=resolve_ncbi,
-        email=email,
-        api_key=api_key,
-        normalize_unicode=normalize_unicode,
-        ocr=ocr,
-        progress_callback=progress_callback,
-    )
+    try:
+        result = process_pdf_batch(
+            pdf_dir=Path(pdf_dir),
+            output_dir=Path(output_dir),
+            workspace=ws,
+            grobid_url=grobid,
+            xslt_path=resolved_xslt,
+            prefer_fulltext=prefer_fulltext,
+            save_tei=save_tei,
+            legacy_tei_mode=legacy_tei_mode,
+            resolve_ncbi=resolve_ncbi,
+            email=email,
+            api_key=api_key,
+            normalize_unicode=normalize_unicode,
+            ocr=ocr,
+            progress_callback=progress_callback,
+        )
+    except OCRUnavailableError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1) from exc
 
     # Record search in workspace
     if ws:

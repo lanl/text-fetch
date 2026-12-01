@@ -13,14 +13,14 @@ import requests
 from lxml import etree
 
 from .common import RateLimiter
+from .ocr import OCRUnavailableError, ocr_pdf
 
 logger = logging.getLogger(__name__)
 
 
-class GROBIDOCRError(Exception):
-    """Raised when OCR is requested but GROBID does not have OCR support."""
-
-    pass
+# Older name for the error raised when OCR is requested and can't run. GROBID
+# itself does no OCR; text-fetch runs OCRmyPDF before sending the PDF.
+GROBIDOCRError = OCRUnavailableError
 
 
 def get_default_xslt_path() -> Path:
@@ -61,52 +61,6 @@ class GROBIDClient:
         except requests.RequestException:
             return False
 
-    def has_ocr_support(self) -> bool:
-        """Check if GROBID has OCR (Tesseract) support.
-
-        The -full GROBID image includes Tesseract for OCR.
-        The -crf image does not have OCR support.
-
-        This method queries the /api/version endpoint to detect the image type.
-
-        Returns:
-            True if GROBID has OCR support, False otherwise.
-        """
-        try:
-            resp = requests.get(f"{self.url}/api/version", timeout=5)
-            if resp.status_code != 200:
-                # Can't determine - assume no OCR to be safe
-                return False
-
-            # Check response for indicators of full image
-            # The version endpoint may contain info about Tesseract availability
-            version_info = resp.text.lower()
-
-            # Fallback: check if version contains "full" indicator
-            if "full" in version_info:
-                return True
-
-            # Try properties endpoint which lists available models
-            props_resp = requests.get(f"{self.url}/service/properties", timeout=5)
-            if props_resp.status_code == 200:
-                props = props_resp.text.lower()
-                # The full image typically has pdfalto with OCR support
-                # Check for specific OCR indicators (tesseract, or ocr= enabled)
-                if "tesseract" in props:
-                    return True
-                # Check for ocr=true or ocr.enabled=true patterns
-                # But avoid matching "no.ocr" or similar negations
-                if "ocr=true" in props or "ocr.enabled=true" in props:
-                    return True
-                # Check for pdfalto.ocr configuration (indicates OCR engine set)
-                if "pdfalto.ocr=" in props:
-                    return True
-
-            # Conservative default: assume no OCR
-            return False
-        except requests.RequestException:
-            return False
-
     def process_pdf(
         self,
         pdf_content: bytes,
@@ -119,22 +73,21 @@ class GROBIDClient:
         Args:
             pdf_content: PDF file bytes.
             full_text: If True, use processFulltextDocument endpoint.
-            ocr: If True, enable OCR for scanned PDFs (requires GROBID with Tesseract).
+            ocr: If True, run OCRmyPDF on the PDF first, so pages without a
+                text layer (scans) get one. GROBID itself does no OCR.
             consolidate_header: If True, consolidate header for better metadata.
 
         Returns:
             TEI XML string or None on failure.
 
         Raises:
-            GROBIDOCRError: If OCR is requested but GROBID does not have OCR support.
+            OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or
+                can't run (also importable as GROBIDOCRError).
+            OCRFailedError: If `ocr` is set and OCRmyPDF could not process
+                this PDF.
         """
-        # Check OCR capability if OCR is requested
-        if ocr and not self.has_ocr_support():
-            raise GROBIDOCRError(
-                "OCR requested but GROBID does not have OCR support. "
-                "The standard GROBID image (grobid:X.X.X-crf) does not include Tesseract. "
-                "Use the full image: ./scripts/start_grobid_with_ocr.sh"
-            )
+        if ocr:
+            pdf_content = ocr_pdf(pdf_content)
 
         self.limiter.wait()
         endpoint = "processFulltextDocument" if full_text else "processHeaderDocument"
@@ -144,8 +97,6 @@ class GROBIDClient:
         data: dict[str, str] = {}
         if consolidate_header:
             data["consolidateHeader"] = "1"
-        if ocr:
-            data["ocr"] = "true"
 
         try:
             resp = requests.post(
@@ -216,7 +167,7 @@ class GROBIDClient:
         Args:
             pdf_content: PDF file bytes.
             xslt_path: Path to tei2jats.xsl stylesheet.
-            ocr: If True, enable OCR for scanned PDFs.
+            ocr: If True, run OCRmyPDF on the PDF first (see `process_pdf`).
 
         Returns:
             JATS XML string or None on failure.

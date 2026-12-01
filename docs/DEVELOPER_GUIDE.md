@@ -113,6 +113,7 @@ text-fetch/
 │       ├── biorxiv.py        # BiorxivClient for bioRxiv/medRxiv
 │       ├── chemrxiv.py       # ChemrxivClient for ChemRxiv
 │       ├── pdf.py            # PDF batch processing via GROBID
+│       ├── ocr.py            # OCRmyPDF pass for scanned PDFs (pdf batch --ocr)
 │       └── data/
 │           └── tei2jats.xsl  # TEI→JATS XSLT stylesheet
 ├── scripts/
