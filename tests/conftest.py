@@ -163,3 +163,111 @@ def epmc_links_payload():
         }
 
     return build
+
+
+_EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+_JATS = (
+    "<pmc-articleset><article><front><article-meta><title-group>"
+    "<article-title>T</article-title></title-group></article-meta></front>"
+    "</article></pmc-articleset>"
+)
+
+
+@pytest.fixture
+def no_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the API rate limits' waits; the APIs are mocked."""
+    from text_fetch.common import RateLimiter
+
+    monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
+
+
+class ExpansionApis:
+    """Mocked Europe PMC and NCBI APIs for one seed and its references.
+
+    The seed is MED/1 (PMC1). Its references are MED records with no
+    ``pmcid`` field, as the live API returns them: PMID 10 + n has PMCID
+    PMC(10 + n), PMID 99 has none, and PPR9 is a preprint.
+    """
+
+    def __init__(self, requests_mock, n_references: int = 2) -> None:
+        import re
+        from urllib.parse import parse_qs, urlsplit
+
+        self.pmcids = {str(10 + n): f"PMC{10 + n}" for n in range(1, n_references + 1)}
+        self.references = [{"id": pmid, "source": "MED"} for pmid in self.pmcids]
+        self.references += [
+            {"id": "99", "source": "MED"},
+            {"id": "PPR9", "source": "PPR"},
+        ]
+        self.downloads: list[str] = []
+        self.fail_at: str | None = None  # PMCID whose download is interrupted
+        self.fail_lookup: set[str] = set()  # PMCIDs whose metadata lookup fails
+        seed = {
+            "id": "1",
+            "source": "MED",
+            "pmid": "1",
+            "pmcid": "PMC1",
+            "doi": "10.1/1",
+        }
+
+        def search(request, context):
+            query = parse_qs(urlsplit(request.url).query)["query"][0]
+            if query.startswith("EXT_ID:"):
+                ids = query.split("(", 1)[1].split(")", 1)[0].split(" OR ")
+                hits = [
+                    {"id": i, "source": "MED", "pmid": i, "pmcid": self.pmcids.get(i)}
+                    for i in ids
+                    if i in self.pmcids or i == "99"
+                ]
+            elif query.upper().startswith("PMCID:"):
+                wanted = query.split(":", 1)[1].upper()
+                if wanted in self.fail_lookup:
+                    context.status_code = 500
+                    return {}
+                hits = [{"id": wanted, "source": "PMC", "pmcid": wanted}]
+            else:
+                hits = [seed]
+            return {"hitCount": len(hits), "resultList": {"result": hits}}
+
+        def efetch(request, context):
+            pmcid = "PMC" + request.qs["id"][0]
+            if pmcid == self.fail_at:
+                raise KeyboardInterrupt
+            self.downloads.append(pmcid)
+            return _JATS
+
+        requests_mock.get(f"{_EPMC}/search", json=search)
+        requests_mock.get(
+            re.compile(r".*/references.*"),
+            json=lambda request, context: {
+                "hitCount": len(self.references),
+                "referenceList": {"reference": self.references},
+            },
+        )
+        requests_mock.get(_EFETCH, text=efetch)
+        self.mock = requests_mock
+
+    def expansion_requests(self) -> list[str]:
+        """URLs of the seed searches and reference-list requests made."""
+        from urllib.parse import parse_qs, urlsplit
+
+        urls = []
+        for request in self.mock.request_history:
+            if "/references" in request.url:
+                urls.append(request.url)
+            elif "/search" in request.url:
+                query = parse_qs(urlsplit(request.url).query)["query"][0]
+                if not query.upper().startswith(("PMCID:", "EXT_ID:")):
+                    urls.append(request.url)
+        return urls
+
+
+@pytest.fixture
+def expansion_apis(requests_mock, no_rate_limit):
+    """Make an ExpansionApis mock: ``expansion_apis(n_references=2)``."""
+
+    def make(n_references: int = 2) -> ExpansionApis:
+        return ExpansionApis(requests_mock, n_references)
+
+    return make

@@ -2431,3 +2431,176 @@ class TestFetchEuropepmc:
         assert sorted(p.name for p in (tmp_path / "valid").iterdir()) == ["PMC3.xml"]
         efetch = [r for r in requests_mock.request_history if "efetch" in r.url]
         assert [r.qs["id"] for r in efetch] == [["3"]]
+
+
+SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
+
+def _pmid_lookup(pmcids: dict[str, str | None]):
+    """A /search callback answering EXT_ID:(...) AND SRC:MED lookups.
+
+    ``pmcids`` maps each PMID Europe PMC knows to its PMCID (or None).
+    """
+
+    def search(request, context):
+        query = parse_qs(urlsplit(request.url).query)["query"][0]
+        wanted = query.split("(", 1)[1].split(")", 1)[0].split(" OR ")
+        hits = [
+            {"id": pmid, "source": "MED", "pmid": pmid, "pmcid": pmcids[pmid]}
+            for pmid in wanted
+            if pmid in pmcids
+        ]
+        return {"hitCount": len(hits), "resultList": {"result": hits}}
+
+    return search
+
+
+class TestLookupPmids:
+    """lookup_pmids reports PMIDs whose lookup request failed (#6)."""
+
+    def test_failed_batch_is_reported(self, requests_mock) -> None:
+        """A failed batch is listed as failed; the other batch is still found."""
+        lookup = _pmid_lookup({"1": "PMC10", "2": "PMC20", "3": "PMC30"})
+
+        def search(request, context):
+            if "3" in parse_qs(urlsplit(request.url).query)["query"][0]:
+                context.status_code = 500
+                return {}
+            return lookup(request, context)
+
+        requests_mock.get(SEARCH_URL, json=search)
+
+        found, failed = EuropePMCClient().lookup_pmids(["1", "2", "3"], batch_size=2)
+
+        assert {pmid: a.pmcid for pmid, a in found.items()} == {
+            "1": "PMC10",
+            "2": "PMC20",
+        }
+        assert failed == ["3"]
+
+
+class TestResolveExpandedPmcids:
+    """Expanded papers are resolved to PMCIDs, and the rest are counted (#6)."""
+
+    @staticmethod
+    def _papers(epmc_links_payload, kind: str, records) -> list[dict]:
+        payload = epmc_links_payload(kind, records)
+        papers: list[dict] = payload[f"{kind[:-1]}List"][kind[:-1]]
+        for paper in papers:
+            paper["_expansion_type"] = kind
+        return papers
+
+    def test_live_record_shapes(self, requests_mock, epmc_links_payload) -> None:
+        """MED IDs are looked up; PMC IDs are used; every paper is counted once."""
+        from text_fetch.europepmc import resolve_expanded_pmcids
+
+        lookup = requests_mock.get(
+            SEARCH_URL,
+            json=_pmid_lookup({"11": "pmc11", "12": None, "14": "PMC1", "15": "PMC20"}),
+        )
+        references = self._papers(
+            epmc_links_payload,
+            "references",
+            [
+                ("MED", "11"),  # found, PMC11
+                ("MED", "12"),  # found, no PMCID
+                ("MED", "13"),  # unknown to Europe PMC
+                ("PMC", "PMC20"),  # a PMC record's ID is its PMCID
+                ("MED", "abc"),  # not a PMID; never sent in a query
+            ],
+        )
+        citations = self._papers(
+            epmc_links_payload,
+            "citations",
+            [
+                ("PPR", "PPR9"),  # preprint: no PMCID
+                ("AGR", "AGR1"),  # Agricola: no PMCID
+                ("MED", "14"),  # the seed's PMCID
+                ("MED", "15"),  # same PMCID as PMC20 above
+            ],
+        )
+        papers = references + citations
+
+        result = resolve_expanded_pmcids(EuropePMCClient(), papers, exclude={"PMC1"})
+
+        assert result.pmcids == ["PMC11", "PMC20"]
+        assert result.by_direction == {"references": ["PMC11", "PMC20"]}
+        assert result.already_listed == 2
+        assert result.without_pmcid == {"references": 3, "citations": 2}
+        assert result.lookup_failed == 0
+        assert (
+            len(result.pmcids)
+            + result.already_listed
+            + result.total_without_pmcid
+            + result.lookup_failed
+            == len(papers)
+        )
+        # One batched lookup, holding only the numeric PMIDs
+        assert lookup.call_count == 1
+        query = lookup.last_request.qs["query"][0]
+        assert "abc" not in query
+        assert all(pmid in query for pmid in ("11", "12", "13", "14", "15"))
+
+    def test_failed_lookup_is_counted(self, requests_mock, epmc_links_payload) -> None:
+        """Papers whose lookup failed are counted apart from ones with no PMCID."""
+        from text_fetch.europepmc import resolve_expanded_pmcids
+
+        requests_mock.get(SEARCH_URL, status_code=500)
+        papers = self._papers(
+            epmc_links_payload,
+            "citations",
+            [("MED", "11"), ("MED", "12"), ("PMC", "PMC20"), ("PPR", "PPR9")],
+        )
+
+        result = resolve_expanded_pmcids(EuropePMCClient(), papers)
+
+        assert result.pmcids == ["PMC20"]
+        assert result.lookup_failed == 2
+        assert result.without_pmcid == {"citations": 1}
+
+    def test_nothing_to_look_up_makes_no_request(self, requests_mock) -> None:
+        """Records that carry their PMCID need no lookup."""
+        from text_fetch.europepmc import resolve_expanded_pmcids
+
+        papers = [{"id": "PMC7", "source": "PMC", "_expansion_type": "references"}]
+
+        result = resolve_expanded_pmcids(EuropePMCClient(), papers)
+
+        assert result.pmcids == ["PMC7"]
+        assert not requests_mock.request_history
+
+
+class TestFetchEuropepmcCheckpointName:
+    """A named checkpoint lets a fetch done in steps resume each step."""
+
+    def test_named_checkpoint_is_kept(self, tmp_path: Path, requests_mock) -> None:
+        """keep_checkpoint saves the named checkpoint even when all is done."""
+        requests_mock.get(
+            SEARCH_URL,
+            json={
+                "hitCount": 1,
+                "resultList": {
+                    "result": [{"id": "1", "source": "MED", "pmcid": "PMC1"}]
+                },
+            },
+        )
+        requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text="<pmc-articleset><article><front><article-meta><title-group>"
+            "<article-title>T</article-title></title-group></article-meta>"
+            "</front></article></pmc-articleset>",
+        )
+
+        stats = fetch_europepmc(
+            pmcids=["PMC1"],
+            output_dir=tmp_path,
+            email="user@example.com",
+            checkpoint_name="europepmc-seeds",
+            keep_checkpoint=True,
+        )
+
+        checkpoints = tmp_path / ".text-fetch"
+        assert [p.name for p in checkpoints.iterdir()] == [
+            "checkpoint-europepmc-seeds.json"
+        ]
+        assert stats["unfinished"] == 0

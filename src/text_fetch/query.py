@@ -50,6 +50,23 @@ def _result_limit(value: Any, field_name: str) -> int:
     return value
 
 
+def _flag(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise SearchConfigError(f"{field_name} must be true or false")
+    return value
+
+
+def _expansion_depth(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise SearchConfigError("expansion_depth must be a positive integer")
+    return value
+
+
+def _max_expansion(value: Any) -> int | None:
+    """None, or a positive cap; 0 means unlimited, like None."""
+    return _result_limit(value, "max_expansion") or None
+
+
 @dataclass
 class SourceOptions:
     """Source-specific options for multi-source queries."""
@@ -169,7 +186,8 @@ class SearchConfig:
     open_access_only: bool = True
     deduplicate_by_doi: bool = True
 
-    # Expansion configuration (europepmc only)
+    # Expansion configuration (europepmc only); max_expansion None means
+    # unlimited
     expand_references: bool = False
     expand_citations: bool = False
     expansion_depth: int = 1
@@ -264,10 +282,14 @@ class SearchConfig:
             ),
             open_access_only=data.get("open_access_only", True),
             deduplicate_by_doi=data.get("deduplicate_by_doi", True),
-            expand_references=data.get("expand_references", False),
-            expand_citations=data.get("expand_citations", False),
-            expansion_depth=data.get("expansion_depth", 1),
-            max_expansion=data.get("max_expansion"),
+            expand_references=_flag(
+                data.get("expand_references", False), "expand_references"
+            ),
+            expand_citations=_flag(
+                data.get("expand_citations", False), "expand_citations"
+            ),
+            expansion_depth=_expansion_depth(data.get("expansion_depth", 1)),
+            max_expansion=_max_expansion(data.get("max_expansion")),
             source_path=source_path,
         )
 

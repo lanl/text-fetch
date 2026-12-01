@@ -17,13 +17,15 @@ __all__ = [
     "EuropePMCArticle",
     "ExpansionResult",
     "IncompleteListError",
+    "PmcidResolution",
     "expand_papers",
     "fetch_europepmc",
+    "resolve_expanded_pmcids",
 ]
 
 import contextlib
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -494,13 +496,33 @@ class EuropePMCClient:
             >>> for pmid, article in results.items():
             ...     print(f"{pmid}: {article.pmcid}")
         """
-        if not pmids:
-            return {}
+        found, _failed = self.lookup_pmids(pmids, batch_size=batch_size)
+        return found
+
+    def lookup_pmids(
+        self,
+        pmids: list[str],
+        batch_size: int = 50,
+    ) -> tuple[dict[str, EuropePMCArticle], list[str]]:
+        """Look up PMIDs in batches, and report the ones that couldn't be.
+
+        Like :meth:`batch_lookup_pmids`, but a batch whose search request
+        fails is reported instead of looking like PMIDs Europe PMC doesn't
+        know.
+
+        Args:
+            pmids: PMID strings (without prefix).
+            batch_size: Number of IDs per API call.
+
+        Returns:
+            ``(found, failed)``: a dict mapping each PMID found to its
+            article, and the PMIDs whose lookup request failed.
+        """
+        found: dict[str, EuropePMCArticle] = {}
+        failed: list[str] = []
 
         # Remove duplicates while preserving order
         unique_pmids = list(dict.fromkeys(pmids))
-
-        results: dict[str, EuropePMCArticle] = {}
 
         for i in range(0, len(unique_pmids), batch_size):
             batch = unique_pmids[i : i + batch_size]
@@ -509,12 +531,17 @@ class EuropePMCClient:
             id_clause = " OR ".join(batch)
             query = f"EXT_ID:({id_clause}) AND SRC:MED"
 
-            # Search and collect results
-            for article in self.iter_search(query, max_results=len(batch)):
-                if article.pmid:
-                    results[article.pmid] = article
+            try:
+                for article in self.iter_search(
+                    query, max_results=len(batch), raise_on_error=True
+                ):
+                    if article.pmid:
+                        found[article.pmid] = article
+            except requests.RequestException as exc:
+                logger.warning("Lookup of %d PMIDs failed: %s", len(batch), exc)
+                failed.extend(pmid for pmid in batch if pmid not in found)
 
-        return results
+        return found, failed
 
     def get_by_doi(self, doi: str) -> EuropePMCArticle | None:
         """Fetch article metadata by DOI.
@@ -1174,6 +1201,108 @@ def expand_papers(
     )
 
 
+@dataclass
+class PmcidResolution:
+    """PMC IDs of expanded papers, as found by :func:`resolve_expanded_pmcids`.
+
+    Every paper is counted in exactly one of ``pmcids``, ``already_listed``,
+    ``without_pmcid`` and ``lookup_failed``.
+
+    Attributes:
+        pmcids: PMC IDs to download, each once, in the order found.
+        by_direction: The same PMC IDs, grouped by ``_expansion_type``
+            ("references" or "citations").
+        already_listed: Papers whose PMC ID is excluded (a seed's) or was
+            already found for another paper.
+        without_pmcid: Papers with no PMC ID, by ``_expansion_type``. Their
+            full text can't be downloaded.
+        lookup_failed: Papers whose PMID lookup request failed, so whether
+            they have a PMC ID is unknown.
+    """
+
+    pmcids: list[str] = field(default_factory=list)
+    by_direction: dict[str, list[str]] = field(default_factory=dict)
+    already_listed: int = 0
+    without_pmcid: dict[str, int] = field(default_factory=dict)
+    lookup_failed: int = 0
+
+    @property
+    def total_without_pmcid(self) -> int:
+        """Number of papers with no PMC ID, in every direction."""
+        return sum(self.without_pmcid.values())
+
+
+def resolve_expanded_pmcids(
+    client: EuropePMCClient,
+    papers: list[dict],
+    exclude: Collection[str] = (),
+) -> PmcidResolution:
+    """Find the PMC ID of each paper found by citation expansion.
+
+    Citation and reference records carry only ``source`` and ``id``: a
+    PMC-source record's ID is its PMC ID, and a MED-source record's ID is a
+    PMID, which is looked up in batches. Other records (preprints, Agricola)
+    have no PMC ID.
+
+    Args:
+        client: Europe PMC client for the PMID lookups.
+        papers: Expanded paper records, as in ``ExpansionResult.all_papers``.
+        exclude: Normalized PMC IDs already being fetched, such as the
+            seeds'.
+
+    Returns:
+        The PMC IDs to download and the count of every paper left out.
+    """
+    # (direction, PMC ID, PMID to look up) for each paper, in order
+    entries: list[tuple[str, str | None, str | None]] = []
+    for paper in papers:
+        direction = str(paper.get("_expansion_type") or "")
+        source = paper.get("source")
+        paper_id = paper.get("id")
+        pmcid = None
+        for candidate in (paper.get("pmcid"), paper_id if source == "PMC" else None):
+            if candidate:
+                with contextlib.suppress(ValueError):
+                    pmcid = normalize_pmcid(candidate)
+                    break
+        raw_pmid = paper.get("pmid") or (paper_id if source == "MED" else None)
+        pmid = str(raw_pmid).strip() if raw_pmid else ""
+        # Only a numeric PMID goes into the lookup query
+        if pmcid is None and pmid.isascii() and pmid.isdecimal():
+            entries.append((direction, None, pmid))
+        else:
+            entries.append((direction, pmcid, None))
+
+    pmids = [pmid for _, _, pmid in entries if pmid is not None]
+    found, failed = client.lookup_pmids(pmids) if pmids else ({}, [])
+    failed_set = set(failed)
+
+    resolution = PmcidResolution()
+    listed = set(exclude)
+    for direction, known_pmcid, lookup_pmid in entries:
+        pmcid = known_pmcid
+        if lookup_pmid is not None:
+            if lookup_pmid in failed_set:
+                resolution.lookup_failed += 1
+                continue
+            article = found.get(lookup_pmid)
+            if article is not None and article.pmcid:
+                with contextlib.suppress(ValueError):
+                    pmcid = normalize_pmcid(article.pmcid)
+        if pmcid is None:
+            resolution.without_pmcid[direction] = (
+                resolution.without_pmcid.get(direction, 0) + 1
+            )
+        elif pmcid in listed:
+            resolution.already_listed += 1
+        else:
+            listed.add(pmcid)
+            resolution.pmcids.append(pmcid)
+            resolution.by_direction.setdefault(direction, []).append(pmcid)
+
+    return resolution
+
+
 # =============================================================================
 # Fetch Function
 # =============================================================================
@@ -1196,6 +1325,8 @@ def fetch_europepmc(
     update: bool = False,
     email: str | None = None,
     api_key: str | None = None,
+    checkpoint_name: str = "europepmc",
+    keep_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1227,6 +1358,12 @@ def fetch_europepmc(
         update: Only fetch papers since last fetch (requires workspace).
         email: Email for NCBI API (required for PMC-source articles).
         api_key: Optional NCBI API key for higher rate limits.
+        checkpoint_name: Checkpoint to save progress in and resume from,
+            ``.text-fetch/checkpoint-<name>.json``. A fetch done in steps,
+            such as the seed and expanded papers of a citation expansion,
+            gives each step its own name.
+        keep_checkpoint: Save the checkpoint at the end even when every
+            paper is done, for a caller that removes it after its last step.
 
     Returns:
         Statistics dict with:
@@ -1241,6 +1378,8 @@ def fetch_europepmc(
         - errors: Number of errors (including entries of ``pmcids`` that
           aren't PMC IDs, which are skipped without a request)
         - resumed_from: Number of papers already completed (if resumed)
+        - unfinished: Number of papers with a PMC ID that are not done, so
+          ``--resume`` would retry them
     """
     from .checkpoint import (
         FetchCheckpoint,
@@ -1287,6 +1426,7 @@ def fetch_europepmc(
         "duplicates_skipped": 0,
         "errors": 0,
         "resumed_from": 0,
+        "unfinished": 0,
     }
 
     client = EuropePMCClient()
@@ -1380,10 +1520,10 @@ def fetch_europepmc(
 
     # Load or create checkpoint
     checkpoint = None
-    checkpoint_path = get_checkpoint_path(output_path, "europepmc")
+    checkpoint_path = get_checkpoint_path(output_path, checkpoint_name)
 
     if resume:
-        checkpoint = load_checkpoint_if_exists(output_path, "europepmc")
+        checkpoint = load_checkpoint_if_exists(output_path, checkpoint_name)
         if checkpoint:
             # Validate config hasn't changed
             if not checkpoint.validate_config(fetch_config):
@@ -1400,7 +1540,7 @@ def fetch_europepmc(
     if checkpoint is None:
         checkpoint = FetchCheckpoint.create(
             config=fetch_config,
-            source="europepmc",
+            source=checkpoint_name,
             total_expected=len(fetchable),
             output_path=output_path,
         )
@@ -1522,7 +1662,11 @@ def fetch_europepmc(
     # Keep the checkpoint until every paper is complete, so --resume
     # retries the failed and unfinished papers and skips the rest
     ids = [a.pmcid for a in fetchable if a.pmcid]
-    if finish_checkpoint(checkpoint, output_path, ids) and verbose:
+    completed = set(checkpoint.completed)
+    stats["unfinished"] = len({i for i in ids if i not in completed})
+    if keep_checkpoint:
+        checkpoint.save(checkpoint_path)
+    elif finish_checkpoint(checkpoint, output_path, ids) and verbose:
         logger.info("Fetch complete, checkpoint cleared")
 
     # Keep the update window open for unavailable full text.

@@ -1787,3 +1787,370 @@ class TestDryRunScope:
             )
 
         mock_fetch_plan.assert_not_called()
+
+
+class TestExpansionResolvesPmids:
+    """Expanded papers are found by PMID, as the live API lists them (#6)."""
+
+    def test_fetch_downloads_the_expanded_papers(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """References with a PMCID are downloaded; the others are counted."""
+        apis = expansion_apis()
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            expand_references=True,
+        )
+
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        assert stats["expansion"]["expanded_fetched"] == 2
+        assert stats["expansion"]["without_pmcid"] == 2
+        valid = tmp_path / "europepmc" / "valid"
+        assert sorted(p.name for p in valid.iterdir()) == [
+            "PMC1.xml",
+            "PMC11.xml",
+            "PMC12.xml",
+        ]
+        # Both checkpoints are gone once every paper is done
+        assert not list(tmp_path.rglob("checkpoint-*.json"))
+
+    def test_dry_run_plan_lists_the_expanded_papers(
+        self, tmp_path: Path, expansion_apis, capsys
+    ) -> None:
+        """The plan and the report show what will be downloaded and skipped."""
+        from text_fetch.cli.fetch import _display_dry_run_report
+
+        expansion_apis()
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            expand_references=True,
+            dry_run=True,
+        )
+        _display_dry_run_report(stats, str(tmp_path), True, False)
+
+        plan = ExpansionPlan.from_json(tmp_path / ".expansion_plan.json")
+        assert plan.seed_pmcids == ["PMC1"]
+        assert plan.expanded_pmcids == ["PMC11", "PMC12"]
+        out = capsys.readouterr().out
+        assert "With a PMCID (downloadable): 2" in out
+        assert "Without a PMCID (skipped): 2" in out
+        assert "Papers to download: 3" in out
+
+
+class TestExpansionResume:
+    """--resume picks up an interrupted expansion fetch where it stopped (#10)."""
+
+    @pytest.fixture(autouse=True)
+    def _save_every_paper(self, monkeypatch) -> None:
+        """Save checkpoints after each paper, so an interruption keeps them."""
+        from text_fetch.checkpoint import FetchCheckpoint
+
+        monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
+
+    @staticmethod
+    def _fetch(tmp_path: Path, resume: bool = False, **kwargs: Any) -> dict:
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+        if "workspace" not in kwargs:
+            kwargs["output_dir"] = tmp_path
+        return unified_fetch(
+            config=config,
+            email="user@example.com",
+            expand_references=True,
+            resume=resume,
+            **kwargs,
+        )
+
+    def test_resume_fetches_exactly_the_rest(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """The second run neither expands again nor repeats a download."""
+        apis = expansion_apis(n_references=5)
+        apis.fail_at = "PMC13"
+        with pytest.raises(KeyboardInterrupt):
+            self._fetch(tmp_path)
+
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        checkpoints = tmp_path / "europepmc" / ".text-fetch"
+        assert sorted(p.name for p in checkpoints.iterdir()) == [
+            "checkpoint-europepmc-expanded.json",
+            "checkpoint-europepmc-seeds.json",
+        ]
+
+        apis.fail_at = None
+        apis.downloads.clear()
+        before = len(apis.expansion_requests())
+        stats = self._fetch(tmp_path, resume=True)
+
+        assert apis.downloads == ["PMC13", "PMC14", "PMC15"]
+        assert len(apis.expansion_requests()) == before
+        assert stats["per_source"]["europepmc"]["resumed_from"] == 3
+        assert stats["expansion"]["plan_reused"] == str(
+            tmp_path / ".expansion_plan.json"
+        )
+        assert not checkpoints.exists() or not list(checkpoints.iterdir())
+
+    def test_plan_for_other_settings_is_not_reused(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """A saved plan made with another depth is replaced, not fetched."""
+        apis = expansion_apis()
+        self._fetch(tmp_path, expansion_depth=2)
+        apis.downloads.clear()
+        before = len(apis.expansion_requests())
+
+        self._fetch(tmp_path, resume=True)
+
+        assert len(apis.expansion_requests()) > before
+        plan = ExpansionPlan.from_json(tmp_path / ".expansion_plan.json")
+        assert plan.expansion_config["depth"] == 1
+
+    def test_without_resume_the_search_is_repeated(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """Only --resume reuses the saved plan."""
+        apis = expansion_apis()
+        self._fetch(tmp_path)
+        before = len(apis.expansion_requests())
+
+        self._fetch(tmp_path)
+
+        assert len(apis.expansion_requests()) == 2 * before
+
+    @pytest.mark.parametrize("fail_at", ["PMC1", "PMC12"], ids=["seeds", "expanded"])
+    def test_interrupted_step_resumes_from_the_plan(
+        self, tmp_path: Path, expansion_apis, fail_at: str
+    ) -> None:
+        """Interrupted in either step, the resumed run doesn't expand again."""
+        apis = expansion_apis()
+        apis.fail_at = fail_at
+        with pytest.raises(KeyboardInterrupt):
+            self._fetch(tmp_path)
+        done = list(apis.downloads)
+        apis.fail_at = None
+        apis.downloads.clear()
+        before = len(apis.expansion_requests())
+
+        self._fetch(tmp_path, resume=True)
+
+        assert len(apis.expansion_requests()) == before
+        assert done + apis.downloads == ["PMC1", "PMC11", "PMC12"]
+
+    def test_failed_lookup_keeps_both_checkpoints(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """A paper whose lookup failed is retried by the next --resume.
+
+        Its failure leaves it out of the step's checkpoint, so the
+        checkpoints must not be removed as if every paper were done.
+        """
+        apis = expansion_apis(n_references=4)
+        apis.fail_at = "PMC13"
+        with pytest.raises(KeyboardInterrupt):
+            self._fetch(tmp_path)
+        apis.fail_at = None
+        apis.fail_lookup = {"PMC14"}
+        apis.downloads.clear()
+
+        second = self._fetch(tmp_path, resume=True)
+
+        assert apis.downloads == ["PMC13"]
+        assert second["total_errors"] == 1
+        plan = ExpansionPlan.from_json(tmp_path / ".expansion_plan.json")
+        assert plan.fetched_at is None
+
+        apis.fail_lookup.clear()
+        apis.downloads.clear()
+        self._fetch(tmp_path, resume=True)
+
+        assert apis.downloads == ["PMC14"]
+
+    def test_fetched_plan_is_not_reused(self, tmp_path: Path, expansion_apis) -> None:
+        """After a complete fetch, --resume searches and expands again."""
+        apis = expansion_apis()
+        self._fetch(tmp_path)
+        plan = ExpansionPlan.from_json(tmp_path / ".expansion_plan.json")
+        assert plan.fetched_at is not None
+        apis.pmcids["13"] = "PMC13"
+        apis.references.insert(0, {"id": "13", "source": "MED"})
+        before = len(apis.expansion_requests())
+
+        self._fetch(tmp_path, resume=True)
+
+        assert len(apis.expansion_requests()) > before
+        assert "PMC13" in apis.downloads
+
+    def test_plan_from_an_older_version_is_not_reused(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """A plan without the seed limit can't be checked, so it's replaced."""
+        apis = expansion_apis()
+        apis.fail_at = "PMC11"
+        with pytest.raises(KeyboardInterrupt):
+            self._fetch(tmp_path)
+        plan_path = tmp_path / ".expansion_plan.json"
+        data = json.loads(plan_path.read_text())
+        del data["expansion_config"]["max_results"]
+        plan_path.write_text(json.dumps(data))
+        apis.fail_at = None
+        before = len(apis.expansion_requests())
+
+        self._fetch(tmp_path, resume=True)
+
+        assert len(apis.expansion_requests()) > before
+
+    def test_update_does_not_restart_the_seeds(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """--update with --resume skips the seeds saved before the interruption.
+
+        Finishing the seed step moves the workspace's update date; the
+        resumed seed step must not treat that as a changed search.
+        """
+        from text_fetch.workspace import Workspace
+
+        apis = expansion_apis()
+        ws = Workspace.init(tmp_path / "ws")
+        apis.fail_at = "PMC12"
+        with pytest.raises(KeyboardInterrupt):
+            self._fetch(tmp_path, workspace=ws, update=True)
+        apis.fail_at = None
+        apis.downloads.clear()
+
+        stats = self._fetch(tmp_path, resume=True, workspace=ws, update=True)
+
+        assert apis.downloads == ["PMC12"]
+        europepmc = stats["per_source"]["europepmc"]
+        assert europepmc["resumed_from"] == 2
+        assert europepmc["duplicates_skipped"] == 0
+
+    @pytest.mark.parametrize("same_plan", [True, False], ids=["same", "replaced"])
+    @patch("text_fetch.europepmc.fetch_europepmc")
+    def test_finished_plan_file_is_marked(
+        self, mock_fetch: MagicMock, tmp_path: Path, same_plan: bool
+    ) -> None:
+        """--from-plan marks its file fetched, unless it now holds another plan."""
+        mock_fetch.return_value = {"fetched": 1, "valid": 1}
+        plan = ExpansionPlan(
+            created_at="2025-01-25T12:00:00Z",
+            text_fetch_version="0.3.2",
+            config_file="test.json",
+            query="test",
+            sources=["europepmc"],
+            seed_pmcids=["PMC1"],
+            expanded_pmcids=[],
+        )
+        plan_path = plan.save(tmp_path)
+        loaded = ExpansionPlan.from_json(plan_path)
+        if not same_plan:
+            plan.created_at = "2026-01-01T00:00:00Z"
+            plan.save(tmp_path)
+
+        unified_fetch(
+            output_dir=tmp_path, email="user@example.com", expansion_plan=loaded
+        )
+
+        fetched_at = ExpansionPlan.from_json(plan_path).fetched_at
+        assert (fetched_at is not None) is same_plan
+
+    @patch("text_fetch.europepmc.fetch_europepmc")
+    def test_each_step_has_its_own_checkpoint(
+        self, mock_fetch: MagicMock, tmp_path: Path
+    ) -> None:
+        """Both steps get resume and their own checkpoint name."""
+        mock_fetch.return_value = {"fetched": 0, "valid": 0}
+        plan = ExpansionPlan(
+            created_at="2025-01-25T12:00:00Z",
+            text_fetch_version="0.3.2",
+            config_file="test.json",
+            query="test",
+            sources=["europepmc"],
+            seed_pmcids=["PMC1"],
+            expanded_pmcids=["PMC2"],
+        )
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+
+        unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            resume=True,
+            expansion_plan=plan,
+        )
+
+        calls = [c.kwargs for c in mock_fetch.call_args_list]
+        assert [c["pmcids"] for c in calls] == [["PMC1"], ["PMC2"]]
+        assert [c["checkpoint_name"] for c in calls] == [
+            "europepmc-seeds",
+            "europepmc-expanded",
+        ]
+        assert all(c["resume"] and c["keep_checkpoint"] for c in calls)
+
+
+class TestExpansionFromConfig:
+    """The config's expansion settings are used unless overridden (#25)."""
+
+    def test_config_turns_expansion_on(self, tmp_path: Path, expansion_apis) -> None:
+        """expand_references in the config expands without an argument."""
+        apis = expansion_apis()
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["europepmc"], "expand_references": True}
+        )
+
+        stats = unified_fetch(config=config, output_dir=tmp_path, email="a@b.org")
+
+        assert stats["expansion"]["expand_references"] is True
+        assert "PMC11" in apis.downloads
+
+    def test_argument_overrides_the_config(
+        self, tmp_path: Path, expansion_apis
+    ) -> None:
+        """An explicit False turns the config's expansion off."""
+        apis = expansion_apis()
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["europepmc"], "expand_references": True}
+        )
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="a@b.org",
+            expand_references=False,
+        )
+
+        assert stats["expansion"] is None
+        assert apis.downloads == ["PMC1"]
+
+    @patch("text_fetch.fetch._handle_europepmc_expansion")
+    def test_depth_and_cap_come_from_the_config(
+        self, mock_expansion: MagicMock, tmp_path: Path, requests_mock
+    ) -> None:
+        """expansion_depth and max_expansion are used; 0 overrides the cap."""
+        mock_expansion.return_value = {}
+        config = SearchConfig.from_dict(
+            {
+                "author": "x",
+                "sources": ["europepmc"],
+                "expand_citations": True,
+                "expansion_depth": 2,
+                "max_expansion": 50,
+            }
+        )
+
+        unified_fetch(config=config, output_dir=tmp_path, email="a@b.org")
+        unified_fetch(
+            config=config, output_dir=tmp_path, email="a@b.org", max_expansion=0
+        )
+
+        first, second = (c.kwargs for c in mock_expansion.call_args_list)
+        assert (first["expansion_depth"], first["max_expansion"]) == (2, 50)
+        assert second["max_expansion"] is None
+        assert first["expand_citations"] is True
+        assert first["expand_references"] is False

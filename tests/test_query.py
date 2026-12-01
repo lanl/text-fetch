@@ -236,6 +236,29 @@ class TestSearchConfigFromJson:
 class TestSearchConfigExpansion:
     """Tests for SearchConfig expansion fields."""
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("expand_references", "false"),
+            ("expand_citations", 1),
+            ("expansion_depth", 0),
+            ("expansion_depth", "2"),
+            ("expansion_depth", True),
+            ("max_expansion", -1),
+            ("max_expansion", "all"),
+        ],
+    )
+    def test_invalid_expansion_setting(self, field, value):
+        """A value that would be misread is refused; "false" isn't false (#25)."""
+        with pytest.raises(SearchConfigError, match=field):
+            SearchConfig.from_dict({"author": "test", field: value})
+
+    def test_zero_max_expansion_is_unlimited(self):
+        """max_expansion 0 means no cap, like leaving it out."""
+        config = SearchConfig.from_dict({"author": "test", "max_expansion": 0})
+        assert config.max_expansion is None
+        assert "max_expansion" not in config.to_dict()
+
     def test_expansion_defaults(self):
         """Should have expansion defaults."""
         config = SearchConfig(author="test")

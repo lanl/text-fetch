@@ -43,7 +43,8 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 @click.option(
     "--resume",
     is_flag=True,
-    help="Resume from checkpoints if interrupted",
+    help="Resume from checkpoints if interrupted. With expansion, fetch the saved "
+    "expansion plan if it matches, instead of expanding again.",
 )
 @click.option(
     "--update",
@@ -53,12 +54,14 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 @click.option(
     "--expand-references",
     is_flag=True,
-    help="Expand Europe PMC results by following references (papers seeds cite)",
+    help="Expand Europe PMC results by following references (papers seeds "
+    "cite). Also turned on by expand_references in the config.",
 )
 @click.option(
     "--expand-citations",
     is_flag=True,
-    help="Expand Europe PMC results by following citations (papers citing seeds)",
+    help="Expand Europe PMC results by following citations (papers citing "
+    "seeds). Also turned on by expand_citations in the config.",
 )
 @click.option(
     "--expand",
@@ -66,21 +69,29 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
     help="Expand both directions (--expand-references + --expand-citations)",
 )
 @click.option(
+    "--no-expand",
+    is_flag=True,
+    help="Don't expand, even if the config turns expansion on",
+)
+@click.option(
     "--expansion-depth",
-    type=int,
-    default=1,
-    help="Expansion depth / hops (default: 1)",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Expansion depth / hops. Overrides expansion_depth in the config "
+    "(default: 1).",
 )
 @click.option(
     "--max-expansion",
-    default="all",
-    help="Max expanded papers (number or 'all' for unlimited, default: all)",
+    default=None,
+    help="Max expanded papers (number or 'all' for unlimited). Overrides "
+    "max_expansion in the config (default: unlimited).",
 )
 @click.option(
     "--dry-run",
     is_flag=True,
     help="Preview a Europe PMC expansion and save its plan, then prompt before "
-    "fetching. Needs an expansion flag and europepmc as the only source.",
+    "fetching. Needs expansion (a flag or the config) and europepmc as the only "
+    "source.",
 )
 @click.option(
     "--yes",
@@ -119,8 +130,9 @@ def unified_fetch_cmd(
     expand_references: bool,
     expand_citations: bool,
     expand: bool,
-    expansion_depth: int,
-    max_expansion: str,
+    no_expand: bool,
+    expansion_depth: int | None,
+    max_expansion: str | None,
     dry_run: bool,
     yes: bool,
     from_plan: str | None,
@@ -195,6 +207,7 @@ def unified_fetch_cmd(
             email=email,
             api_key=api_key,
             max_expansion=max_expansion,
+            resume=resume,
             tarball=tarball,
             tarball_name=tarball_name,
             verbose=verbose,
@@ -275,9 +288,26 @@ def unified_fetch_cmd(
 
     effective_sources = search_config.sources or ["pmc"]
 
-    # Resolve expansion flags
-    do_expand_refs = expand_references or expand
-    do_expand_cites = expand_citations or expand
+    # Expansion: a flag overrides the config. The effective settings are
+    # written back, so the manifest and archive record what was run.
+    if no_expand and (expand_references or expand_citations or expand):
+        raise click.UsageError(
+            "--no-expand can't be used with --expand, --expand-references or "
+            "--expand-citations"
+        )
+    if no_expand:
+        search_config.expand_references = False
+        search_config.expand_citations = False
+    if expand_references or expand:
+        search_config.expand_references = True
+    if expand_citations or expand:
+        search_config.expand_citations = True
+    if expansion_depth is not None:
+        search_config.expansion_depth = expansion_depth
+    if max_expansion is not None:
+        search_config.max_expansion = _parse_max_expansion(max_expansion)
+    do_expand_refs = search_config.expand_references
+    do_expand_cites = search_config.expand_citations
     has_expansion = do_expand_refs or do_expand_cites
 
     # A dry run can only preview a Europe PMC expansion; refuse anything
@@ -285,8 +315,9 @@ def unified_fetch_cmd(
     if dry_run and not (has_expansion and set(effective_sources) == {"europepmc"}):
         raise click.UsageError(
             "--dry-run previews citation expansion, which only Europe PMC "
-            "supports. Use it with --expand, --expand-references or "
-            "--expand-citations, and with europepmc as the only source."
+            "supports. Use it with --expand, --expand-references, "
+            "--expand-citations or expansion turned on in the config, and "
+            "with europepmc as the only source."
         )
 
     # PMC and Europe PMC both download full text from NCBI
@@ -295,20 +326,6 @@ def unified_fetch_cmd(
             "NCBI email required for the pmc and europepmc sources, which "
             f"download full text from NCBI. {NCBI_EMAIL_HINT}"
         )
-
-    # Parse max_expansion (can be "all" or a number)
-    if max_expansion.lower() == "all":
-        effective_max_expansion = None  # None = unlimited
-    else:
-        try:
-            effective_max_expansion = int(max_expansion)
-            if effective_max_expansion <= 0:
-                effective_max_expansion = None
-        except ValueError:
-            raise click.UsageError(
-                f"Invalid --max-expansion value: {max_expansion}. "
-                "Use a number or 'all' for unlimited."
-            ) from None
 
     # Load or create workspace if specified (after the checks above, so a
     # rejected command doesn't create one)
@@ -342,8 +359,11 @@ def unified_fetch_cmd(
             exp_dirs.append("references")
         if do_expand_cites:
             exp_dirs.append("citations")
-        click.echo(f"Expansion: {' + '.join(exp_dirs)} (depth {expansion_depth})")
-        max_exp_display = effective_max_expansion if effective_max_expansion else "all"
+        click.echo(
+            f"Expansion: {' + '.join(exp_dirs)} "
+            f"(depth {search_config.expansion_depth})"
+        )
+        max_exp_display = search_config.max_expansion or "all"
         click.echo(f"Max expansion: {max_exp_display}")
         if dry_run:
             click.echo("Mode: DRY-RUN (preview only)")
@@ -423,10 +443,6 @@ def unified_fetch_cmd(
             progress_callback=progress_callback,
             resume=resume,
             update=update,
-            expand_references=do_expand_refs,
-            expand_citations=do_expand_cites,
-            expansion_depth=expansion_depth,
-            max_expansion=effective_max_expansion,
             dry_run=dry_run,
         )
     except requests.RequestException as exc:
@@ -447,7 +463,7 @@ def unified_fetch_cmd(
         if not yes and not click.confirm("\nContinue with fetch?"):
             click.echo("Fetch cancelled.")
             return
-        # Re-run without dry_run
+        # Fetch the plan just shown, without searching and expanding again
         click.echo("\nProceeding with fetch...")
         try:
             stats = unified_fetch(
@@ -461,11 +477,7 @@ def unified_fetch_cmd(
                 progress_callback=progress_callback,
                 resume=resume,
                 update=update,
-                expand_references=do_expand_refs,
-                expand_citations=do_expand_cites,
-                expansion_depth=expansion_depth,
-                max_expansion=effective_max_expansion,
-                dry_run=False,
+                expansion_plan=stats["expansion_result"]["expansion_plan"],
             )
         finally:
             if progress_bar[0] is not None:
@@ -510,12 +522,26 @@ def unified_fetch_cmd(
     click.echo(f"Total valid: {stats['total_valid']:,}")
     click.echo(f"Total incomplete: {stats['total_incomplete']:,}")
     click.echo(f"Total errors: {stats.get('total_errors', 0):,}")
-    lookup_failed = (stats.get("expansion") or {}).get("lookup_failed", 0)
+    expansion = stats.get("expansion") or {}
+    lookup_failed = expansion.get("lookup_failed", 0)
     if lookup_failed > 0:
         click.echo(
             f"⚠ {lookup_failed:,} citation/reference lists failed to load in "
             "full; some expanded papers may be missing"
         )
+    without_pmcid = expansion.get("without_pmcid", 0)
+    if without_pmcid > 0:
+        click.echo(
+            f"Expanded papers without a PMCID (not downloadable): {without_pmcid:,}"
+        )
+    pmid_lookup_failed = expansion.get("pmid_lookup_failed", 0)
+    if pmid_lookup_failed > 0:
+        click.echo(
+            f"⚠ {pmid_lookup_failed:,} expanded papers were left out because "
+            "their PMID lookup failed"
+        )
+    if expansion.get("plan_reused"):
+        click.echo(f"Used the saved expansion plan: {expansion['plan_reused']}")
     if ws:
         dupe_cnt = stats.get("duplicates_skipped", 0)
         click.echo(f"Duplicates skipped: {dupe_cnt:,}")
@@ -656,6 +682,24 @@ def _display_dry_run_report(
             "in full; counts above are incomplete"
         )
 
+    # Citation records carry PMIDs; only papers with a PMCID can be fetched
+    pmcid_lookup = expansion.get("pmcid_lookup", {})
+    expanded_downloadable = pmcid_lookup.get("downloadable", 0)
+    click.echo("\nEXPANDED PAPERS BY PMCID")
+    click.echo(f"  With a PMCID (downloadable): {expanded_downloadable:,}")
+    already_listed = pmcid_lookup.get("already_listed", 0)
+    if already_listed > 0:
+        click.echo(f"  Same PMCID as a seed or another paper: {already_listed:,}")
+    click.echo(
+        "  Without a PMCID (skipped): " f"{pmcid_lookup.get('without_pmcid', 0):,}"
+    )
+    pmid_lookup_failed = pmcid_lookup.get("lookup_failed", 0)
+    if pmid_lookup_failed > 0:
+        click.echo(
+            f"  ⚠ PMID lookup failed (skipped): {pmid_lookup_failed:,}; "
+            "run the dry run again to retry"
+        )
+
     # Layer breakdown
     layers = expansion.get("layers", [])
     if layers:
@@ -674,7 +718,7 @@ def _display_dry_run_report(
     downloadable_seeds = seed_stats.get(
         "downloadable", seeds_with_pmcid - seed_stats.get("invalid_pmcid", 0)
     )
-    total_papers = downloadable_seeds + total_unique
+    total_papers = downloadable_seeds + expanded_downloadable
 
     # Average JATS XML size: ~150 KB, compression ratio: ~10:1
     avg_xml_size_kb = 150
@@ -709,12 +753,29 @@ def _display_dry_run_report(
     # Show plan save info
     plan_path = expansion.get("plan_saved")
     if plan_path:
-        click.echo("\nEXPANSION PLAN SAVED")
+        if expansion.get("plan_reused"):
+            click.echo("\nSAVED EXPANSION PLAN USED (--resume)")
+        else:
+            click.echo("\nEXPANSION PLAN SAVED")
         click.echo(f"  Location: {plan_path}")
         click.echo("  To resume later without re-running expansion:")
         click.echo(f"    text-fetch fetch --from-plan {plan_path} --out <dir>")
 
     click.echo("\n" + "=" * 60)
+
+
+def _parse_max_expansion(value: str) -> int | None:
+    """Parse --max-expansion: a number, or 'all' for unlimited (None)."""
+    if value.lower() == "all":
+        return None
+    try:
+        limit = int(value)
+    except ValueError:
+        raise click.UsageError(
+            f"Invalid --max-expansion value: {value}. "
+            "Use a number or 'all' for unlimited."
+        ) from None
+    return limit if limit > 0 else None
 
 
 def _handle_from_plan(
@@ -723,7 +784,8 @@ def _handle_from_plan(
     workspace: str | None,
     email: str | None,
     api_key: str | None,
-    max_expansion: str,
+    max_expansion: str | None,
+    resume: bool,
     tarball: bool,
     tarball_name: str | None,
     verbose: bool,
@@ -799,19 +861,9 @@ def _handle_from_plan(
     orig_max = exp_cfg.get("max_expansion")
     click.echo(f"  Max expansion: {orig_max if orig_max else 'all'}")
 
-    # Parse max_expansion (can be "all" or a number)
-    if max_expansion.lower() == "all":
-        effective_max = None  # None = unlimited
-    else:
-        try:
-            effective_max = int(max_expansion)
-            if effective_max <= 0:
-                effective_max = None
-        except ValueError:
-            raise click.UsageError(
-                f"Invalid --max-expansion value: {max_expansion}. "
-                "Use a number or 'all' for unlimited."
-            ) from None
+    effective_max = (
+        _parse_max_expansion(max_expansion) if max_expansion is not None else None
+    )
 
     # Show override if specified
     if effective_max and effective_max < len(plan.expanded_pmcids):
@@ -878,6 +930,7 @@ def _handle_from_plan(
             verbose=verbose,
             progress_callback=progress_callback,
             max_expansion=effective_max,
+            resume=resume,
             expansion_plan=plan,
         )
     finally:
