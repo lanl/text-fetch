@@ -939,7 +939,7 @@ This will:
 
 ### Workflow 9: Create Tarball from Existing Files (v0.2.5)
 
-Create tarballs from existing JATS files without re-running a fetch:
+Create tarballs from existing JATS files without re-running a fetch. The archive puts each selected file at its root and names the optional CSV `metadata.csv`. If two names match after Unicode normalization and case folding, the command reports both paths and keeps any existing archive.
 
 ```bash
 # Scenario 1: Forgot to use --tarball during fetch

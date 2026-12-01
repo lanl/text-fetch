@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import wraps
+from itertools import chain
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -1021,6 +1022,8 @@ class Workspace:
         output_path: Path | str,
         include_incomplete: bool = False,
         compression: str = "gz",
+        *,
+        publish_path: Path | None = None,
     ) -> dict[str, Any]:
         """Build tarball from workspace contents.
 
@@ -1028,6 +1031,7 @@ class Workspace:
             output_path: Output tarball path.
             include_incomplete: If True, include incomplete files.
             compression: Compression type - "gz", "bz2", or "none".
+            publish_path: Final destination when writing to a staged file.
 
         Returns:
             Statistics dict with keys:
@@ -1038,13 +1042,18 @@ class Workspace:
         """
         from .common import create_jats_tarball
 
+        self._refresh_for_read()
         output_path = Path(output_path)
+        self._check_tarball_destinations(
+            (publish_path, output_path), include_incomplete
+        )
 
         stats = create_jats_tarball(
             self.path,
             output_path,
             include_incomplete=include_incomplete,
             compression=compression,
+            publish_path=publish_path,
         )
 
         logger.info(
@@ -1055,3 +1064,37 @@ class Workspace:
         )
 
         return stats
+
+    def _check_tarball_destinations(
+        self, destinations: tuple[Path | None, Path], include_incomplete: bool
+    ) -> None:
+        """Protect workspace state and papers omitted from the archive."""
+        identities = {}
+        for destination in destinations:
+            if destination is None:
+                continue
+            resolved = destination.resolve()
+            parent = destination.parent.resolve()
+            ancestors = {parent, *parent.parents, resolved, *resolved.parents}
+            # samefile also recognizes alternate case on macOS and Windows.
+            if any(p.is_dir() and p.samefile(self.meta_dir) for p in ancestors):
+                raise ValueError(
+                    f"Archive destination is inside workspace metadata: {destination}"
+                )
+            if destination.exists():
+                st = destination.stat()
+                identities[st.st_dev, st.st_ino] = destination
+        if not identities:
+            return
+        excluded = (
+            () if include_incomplete else iter_saved_articles(self.incomplete_dir)
+        )
+        for source in chain(self.meta_dir.rglob("*"), excluded):
+            try:
+                st = source.stat()
+            except FileNotFoundError:
+                continue  # A temporary metadata file may have been published.
+            if (destination := identities.get((st.st_dev, st.st_ino))) is not None:
+                raise ValueError(
+                    f"Archive destination {destination} aliases a workspace input: {source}"
+                )

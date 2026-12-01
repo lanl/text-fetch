@@ -171,13 +171,17 @@ def workspace_build(
         "search_ids": [s.id for s in search_records],
     }
 
-    with staged_tarball(tarball_path) as staged:
-        stats = ws.build_tarball(
-            output_path=staged,
-            include_incomplete=include_incomplete,
-            compression=compression,
-        )
-        embed_provenance(staged, search_config, provenance)
+    try:
+        with staged_tarball(tarball_path) as staged:
+            stats = ws.build_tarball(
+                output_path=staged,
+                include_incomplete=include_incomplete,
+                compression=compression,
+                publish_path=tarball_path,
+            )
+            embed_provenance(staged, search_config, provenance)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     click.echo(f"Created tarball: {tarball_path}")
     click.echo(f"  Files included: {stats['files_included']}")
