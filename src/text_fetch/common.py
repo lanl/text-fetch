@@ -38,11 +38,12 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
+from shutil import copymode
 from typing import Any, Literal
 
 from filelock import FileLock
@@ -98,6 +99,21 @@ def sha1_of_bytes(data: bytes) -> str:
         Hexadecimal SHA1 hash string.
     """
     return hashlib.sha1(data).hexdigest()
+
+
+@contextmanager
+def staged_file(path: Path) -> Iterator[Path]:
+    """Replace a writable file only after its staged output is complete."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        staged = Path(staging) / "pending"
+        yield staged
+        with suppress(FileNotFoundError):
+            # On POSIX, rename alone would let us overwrite a read-only file.
+            os.close(os.open(path, os.O_WRONLY))
+            copymode(path, staged)
+        staged.replace(path)
 
 
 def create_tarball(directory: str, output_file: str) -> None:

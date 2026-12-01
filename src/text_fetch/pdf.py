@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from lxml import etree as ET
 
-from text_fetch.common import clean, sha1_of_file
+from text_fetch.common import clean, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pmc import JATSValidator, ValidationStatus
 
@@ -102,10 +102,7 @@ def _parse_tei_metadata(
     """
     ns = {"tei": "http://www.tei-c.org/ns/1.0"}
 
-    try:
-        root = ET.fromstring(tei_xml.encode("utf-8"))
-    except ET.XMLSyntaxError:
-        return {}
+    root = ET.fromstring(tei_xml.encode("utf-8"))
 
     def tei_text(xpath: str) -> str:
         nodes = root.xpath(xpath, namespaces=ns)
@@ -224,45 +221,42 @@ def process_pdf(
     tei_cache_path, _ = _get_cache_paths(pdf_path, sha1, tei_cache_dir, jats_output_dir)
 
     # Check TEI cache
-    tei_xml: str | None = None
     if tei_cache_path:
         try:
-            tei_xml = tei_cache_path.read_text(encoding="utf-8")
+            cached_tei = tei_cache_path.read_text(encoding="utf-8")
+            result.metadata = _parse_tei_metadata(cached_tei, normalize_unicode)
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError, ET.XMLSyntaxError) as e:
+            result.notes.append(f"tei_cache_read_error:{e}")
+        else:
+            result.tei_xml = cached_tei
             result.source = "cache"
             result.tei_path = str(tei_cache_path)
             logger.debug("Loaded TEI from cache: %s", tei_cache_path)
-        except FileNotFoundError:
-            pass
-        except (OSError, UnicodeError) as e:
-            result.notes.append(f"tei_cache_read_error:{e}")
-
-    # Process with GROBID if not cached
-    if tei_xml is None:
-        pdf_bytes = pdf_path.read_bytes()
-        tei_xml = grobid_client.process_pdf(
-            pdf_bytes,
-            full_text=prefer_fulltext,
-            ocr=ocr,
-        )
-        if tei_xml:
-            result.source = "grobid-fulltext" if prefer_fulltext else "grobid-header"
-
-            # Save to cache
-            if tei_cache_path:
-                try:
-                    tei_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    tei_cache_path.write_text(tei_xml, encoding="utf-8")
-                    result.tei_path = str(tei_cache_path)
-                except (OSError, UnicodeError) as e:
-                    result.notes.append(f"tei_save_error:{e}")
-        else:
-            result.notes.append("grobid_processing_failed")
             return result
 
-    # Parse TEI metadata
+    tei_xml = grobid_client.process_pdf(
+        pdf_path.read_bytes(), full_text=prefer_fulltext, ocr=ocr
+    )
+    if not tei_xml:
+        result.notes.append("grobid_processing_failed")
+        return result
+    result.source = "grobid-fulltext" if prefer_fulltext else "grobid-header"
+    try:
+        result.metadata = _parse_tei_metadata(tei_xml, normalize_unicode)
+    except ET.XMLSyntaxError as e:
+        result.notes.append(f"invalid_tei_xml:{e}")
+        return result
     result.tei_xml = tei_xml
-    result.metadata = _parse_tei_metadata(tei_xml, normalize_unicode)
 
+    if tei_cache_path:
+        try:
+            with staged_file(tei_cache_path) as staged:
+                staged.write_text(tei_xml, encoding="utf-8")
+            result.tei_path = str(tei_cache_path)
+        except (OSError, UnicodeError) as e:
+            result.notes.append(f"tei_save_error:{e}")
     return result
 
 
@@ -418,7 +412,8 @@ def process_pdf_batch(
                     else:
                         dest_dir = valid_dir if is_valid else incomplete_dir
                         file_path = dest_dir / jats_filename
-                        file_path.write_text(jats_xml, encoding="utf-8")
+                        with staged_file(file_path) as staged:
+                            staged.write_text(jats_xml, encoding="utf-8")
 
                     if file_path is None:
                         duplicates_skipped += 1
