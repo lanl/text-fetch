@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from lxml import etree as ET
 
 from text_fetch.common import clean, sha1_of_file
-from text_fetch.grobid import GROBIDClient
+from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pmc import JATSValidator, ValidationStatus
 
 if TYPE_CHECKING:
@@ -44,6 +44,7 @@ class PDFProcessingResult:
     validation: ValidationStatus = ValidationStatus.INCOMPLETE
     metadata: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    tei_xml: str | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for manifest."""
@@ -212,7 +213,7 @@ def process_pdf(
         ocr: If True, enable OCR for scanned PDFs.
 
     Returns:
-        PDFProcessingResult with processing details.
+        PDFProcessingResult with the extracted or cached TEI in `tei_xml`.
     """
     sha1 = sha1_of_file(str(pdf_path))
     result = PDFProcessingResult(
@@ -224,13 +225,15 @@ def process_pdf(
 
     # Check TEI cache
     tei_xml: str | None = None
-    if tei_cache_path and tei_cache_path.exists():
+    if tei_cache_path:
         try:
             tei_xml = tei_cache_path.read_text(encoding="utf-8")
             result.source = "cache"
             result.tei_path = str(tei_cache_path)
             logger.debug("Loaded TEI from cache: %s", tei_cache_path)
-        except Exception as e:
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError) as e:
             result.notes.append(f"tei_cache_read_error:{e}")
 
     # Process with GROBID if not cached
@@ -250,15 +253,15 @@ def process_pdf(
                     tei_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     tei_cache_path.write_text(tei_xml, encoding="utf-8")
                     result.tei_path = str(tei_cache_path)
-                except Exception as e:
+                except (OSError, UnicodeError) as e:
                     result.notes.append(f"tei_save_error:{e}")
         else:
             result.notes.append("grobid_processing_failed")
             return result
 
     # Parse TEI metadata
-    metadata = _parse_tei_metadata(tei_xml, normalize_unicode)
-    result.metadata = metadata
+    result.tei_xml = tei_xml
+    result.metadata = _parse_tei_metadata(tei_xml, normalize_unicode)
 
     return result
 
@@ -268,7 +271,7 @@ def process_pdf_batch(
     output_dir: Path,
     workspace: Workspace | None = None,
     grobid_url: str = "http://localhost:8070",
-    xslt_path: Path | str = "tei2jats.xsl",
+    xslt_path: Path | str | None = None,
     prefer_fulltext: bool = True,
     save_tei: bool = True,
     resolve_ncbi: bool = False,
@@ -285,7 +288,8 @@ def process_pdf_batch(
         output_dir: Output directory for JATS files (if workspace is None).
         workspace: Optional workspace for deduplication.
         grobid_url: GROBID service URL.
-        xslt_path: Path to TEI→JATS stylesheet.
+        xslt_path: Path to TEI→JATS stylesheet. Defaults to tei2jats.xsl in
+            the working directory if present, otherwise the bundled stylesheet.
         prefer_fulltext: Use fulltext mode in GROBID.
         save_tei: Cache TEI XML files.
         resolve_ncbi: Resolve DOIs to PMID/PMCID.
@@ -326,8 +330,6 @@ def process_pdf_batch(
         incomplete_dir.mkdir(parents=True, exist_ok=True)
 
     tei_cache_dir = output_path / "tei_cache" if save_tei else None
-    if tei_cache_dir:
-        tei_cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize clients
     grobid = GROBIDClient(grobid_url)
@@ -339,9 +341,11 @@ def process_pdf_batch(
 
         ncbi = NCBIClient(email=email, api_key=api_key)
 
-    xslt = Path(xslt_path)
+    xslt = Path(xslt_path) if xslt_path is not None else Path("tei2jats.xsl")
+    if xslt_path is None and not xslt.is_file():
+        xslt = get_default_xslt_path()
 
-    results: list[PDFProcessingResult] = []
+    results: list[dict[str, Any]] = []
     valid_count = 0
     incomplete_count = 0
     duplicates_skipped = 0
@@ -388,23 +392,12 @@ def process_pdf_batch(
                 workspace.record_duplicate_skip(doi)
                 duplicates_skipped += 1
                 result.notes.append("duplicate_doi_skipped")
-                results.append(result)
+                results.append(result.to_dict())
                 continue
 
             # Convert TEI to JATS
-            tei_content: str | None = None
-            if result.tei_path:
-                tei_content = Path(result.tei_path).read_text(encoding="utf-8")
-            elif result.source.startswith("grobid"):
-                # Re-process to get TEI content (shouldn't happen often)
-                tei_content = grobid.process_pdf(
-                    pdf_path.read_bytes(),
-                    full_text=prefer_fulltext,
-                )
-
-            if tei_content:
-                # Note: TEI already has OCR results, no need to re-process
-                jats_xml = grobid.tei_to_jats(tei_content, xslt)
+            if result.tei_xml:
+                jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
 
                 if jats_xml:
                     # Validate
@@ -412,10 +405,8 @@ def process_pdf_batch(
                     result.validation = validation.status
                     is_valid = validation.status == ValidationStatus.VALID
 
-                    # Save to workspace or regular directory
+                    jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
                     if workspace:
-                        # Use workspace.add_file for proper tracking
-                        jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
                         file_path = workspace.add_file(
                             jats_content=jats_xml,
                             doi=doi,
@@ -424,36 +415,26 @@ def process_pdf_batch(
                             is_valid=is_valid,
                             filename=jats_filename,
                         )
-                        if file_path:
-                            result.jats_path = str(file_path)
-                            if is_valid:
-                                valid_count += 1
-                            else:
-                                incomplete_count += 1
-                        else:
-                            # File was skipped (duplicate)
-                            duplicates_skipped += 1
                     else:
-                        # Choose directory
+                        dest_dir = valid_dir if is_valid else incomplete_dir
+                        file_path = dest_dir / jats_filename
+                        file_path.write_text(jats_xml, encoding="utf-8")
+
+                    if file_path is None:
+                        duplicates_skipped += 1
+                    else:
+                        result.jats_path = str(file_path)
                         if is_valid:
-                            dest_dir = valid_dir
                             valid_count += 1
                         else:
-                            dest_dir = incomplete_dir
                             incomplete_count += 1
-
-                        # Save JATS
-                        jats_filename = f"{pdf_path.stem}.{result.sha1[:8]}.jats.xml"
-                        jats_path = dest_dir / jats_filename
-                        jats_path.write_text(jats_xml, encoding="utf-8")
-                        result.jats_path = str(jats_path)
                 else:
                     result.notes.append("jats_conversion_failed")
                     error_count += 1
             else:
                 error_count += 1
 
-            results.append(result)
+            results.append(result.to_dict())
 
         except Exception as e:
             logger.error("Failed to process %s: %s", pdf_path, e)
@@ -463,7 +444,7 @@ def process_pdf_batch(
                     pdf_path=str(pdf_path),
                     sha1="",
                     notes=[f"processing_error:{e}"],
-                )
+                ).to_dict()
             )
 
     # Clean up
@@ -476,5 +457,5 @@ def process_pdf_batch(
         "incomplete": incomplete_count,
         "duplicates_skipped": duplicates_skipped,
         "errors": error_count,
-        "results": [r.to_dict() for r in results],
+        "results": results,
     }
