@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -612,8 +613,10 @@ class TestValidateAndCollectStats:
         stats = validate_and_collect_stats(files, validate=True)
 
         assert stats["valid_count"] == 0
-        assert stats["invalid_count"] == 1
-        assert len(stats["invalid_files"]) == 1
+        assert stats["incomplete_count"] == 1
+        assert stats["incomplete_files"] == files
+        assert stats["invalid_count"] == 0
+        assert stats["invalid_files"] == []
 
     def test_skip_validation(self, tmp_path: Path) -> None:
         """Test that all files pass when validation is skipped."""
@@ -763,6 +766,7 @@ class TestTarballCreateCLI:
         assert result.exit_code == 0, result.output
         assert output.exists()
         assert "Tarball created successfully" in result.output
+        assert f"  Size: {output.stat().st_size:,} bytes" in result.output.splitlines()
 
     def test_tarball_create_multiple_dirs(
         self, cli_runner: CliRunner, tmp_path: Path
@@ -823,17 +827,22 @@ class TestTarballCreateCLI:
         assert result.exit_code == 0
         assert "No XML files found" in result.output
 
+    @pytest.mark.parametrize("include_incomplete", [False, True])
     def test_tarball_create_with_validation(
-        self, cli_runner: CliRunner, tmp_path: Path
+        self, cli_runner: CliRunner, tmp_path: Path, include_incomplete: bool
     ) -> None:
-        """Test with validation enabled."""
+        """Selection, diagnostics and the saved summary agree on each file."""
         xml_dir = tmp_path / "xml"
-        xml_dir.mkdir()
-
-        # Create one valid and one incomplete file
+        incomplete_dir = xml_dir / "incomplete"
+        incomplete_dir.mkdir(parents=True)
         (xml_dir / "valid.xml").write_text(VALID_JATS)
-        (xml_dir / "incomplete.xml").write_text(INCOMPLETE_JATS)
-
+        (xml_dir / "refs.xml").write_text(
+            "<article><back><ref-list><ref><mixed-citation>"
+            "<article-title>Cited paper</article-title>"
+            "</mixed-citation></ref></ref-list></back></article>"
+        )
+        (xml_dir / "broken.xml").write_text("<article>")
+        (incomplete_dir / "empty.xml").write_text(INCOMPLETE_JATS)
         output = tmp_path / "corpus.tar.gz"
 
         result = cli_runner.invoke(
@@ -845,12 +854,119 @@ class TestTarballCreateCLI:
                 str(xml_dir),
                 "--out",
                 str(output),
+                "--recursive",
+                "--verbose",
+                *(["--include-incomplete"] if include_incomplete else []),
             ],
         )
 
         assert result.exit_code == 0, result.output
-        assert "Valid: 1" in result.output
-        assert "Invalid: 1" in result.output
+        incomplete_count = 2 if include_incomplete else 1
+        for label, count in [
+            ("Valid", 1),
+            ("Incomplete", incomplete_count),
+            ("Invalid", 1),
+        ]:
+            assert f"  {label}: {count}" in result.output.splitlines()
+        assert "Incomplete: refs.xml" in result.output
+        assert "Invalid: broken.xml" in result.output
+
+        with tarfile.open(output) as archive:
+            xml_names = sorted(
+                name for name in archive.getnames() if name.endswith(".xml")
+            )
+            assert xml_names == (
+                ["empty.xml", "refs.xml", "valid.xml"]
+                if include_incomplete
+                else ["valid.xml"]
+            )
+            member = archive.extractfile(".text-fetch/validation_summary.json")
+            assert member is not None
+            summary = json.load(member)
+        excluded = ["broken.xml"] if include_incomplete else ["broken.xml", "refs.xml"]
+        assert summary["excluded_files"] == excluded
+        assert summary["files_included"] == len(xml_names)
+        assert summary["files_excluded"] == len(excluded)
+        assert summary["total_files_scanned"] == 2 + incomplete_count
+        assert summary["valid_count"] == 1
+        assert summary["incomplete_count"] == incomplete_count
+        assert summary["invalid_count"] == 1
+
+    def test_tarball_create_only_incomplete(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        (tmp_path / "empty.xml").write_text(INCOMPLETE_JATS)
+        output = tmp_path / "corpus.tar.gz"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(tmp_path),
+                "-o",
+                str(output),
+                "--include-incomplete",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        with tarfile.open(output) as archive:
+            assert "empty.xml" in archive.getnames()
+
+    def test_replay_selection_with_validation_disabled(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "my sources"
+        incomplete = source / "incomplete"
+        incomplete.mkdir(parents=True)
+        (incomplete / "broken.nxml").write_text("<article>")
+        (source / "other.xml").write_text(VALID_JATS)
+        csv = tmp_path / "my records.csv"
+        csv.write_text("id\n")
+        output = tmp_path / "output.tar.bz2"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(source),
+                "-o",
+                str(output),
+                "--csv",
+                str(csv),
+                "--compression",
+                "bz2",
+                "--pattern",
+                "*.nxml",
+                "--recursive",
+                "--no-validate",
+                "--include-incomplete",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        _, provenance = read_tarball_provenance(output)
+        assert provenance is not None
+        command = shlex.split(provenance["command"])
+        assert command[0] == "text-fetch"
+        output.unlink()
+        replay = cli_runner.invoke(cli, command[1:])
+        assert replay.exit_code == 0, replay.output
+        with tarfile.open(output, "r:bz2") as archive:
+            assert set(archive.getnames()) == {
+                "broken.nxml",
+                "metadata.csv",
+                ".text-fetch/provenance.json",
+                ".text-fetch/validation_summary.json",
+            }
+            member = archive.extractfile(".text-fetch/validation_summary.json")
+            assert member is not None
+            summary = json.load(member)
+        assert summary["validation_enabled"] is False
+        assert summary["files_included"] == 1
+        assert summary["files_excluded"] == 0
+        assert "valid_count" not in summary
 
     def test_tarball_create_has_provenance(
         self, cli_runner: CliRunner, tmp_path: Path

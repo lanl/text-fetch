@@ -88,7 +88,7 @@ class JATSValidator:
     """Validates JATS/NXML documents for completeness.
 
     Validation criteria for "valid" status (aligned with litkit requirements):
-    - Has non-empty <article-title> OR non-empty <abstract>, OR
+    - Has its own non-empty <article-title> OR non-empty <abstract>, OR
     - Has <body> with >= BODY_MIN_CHARS characters of content
 
     litkit uses title+abstract for Stage 1 embedding, but falls back to
@@ -113,11 +113,11 @@ class JATSValidator:
         """
         self.body_min_chars = body_min_chars
 
-    def validate(self, xml_content: str) -> ValidationResult:
+    def validate(self, xml_content: str | bytes) -> ValidationResult:
         """Validate JATS XML content.
 
         Args:
-            xml_content: JATS/NXML XML string.
+            xml_content: JATS/NXML text or encoded XML bytes.
 
         Returns:
             ValidationResult with status and field detection results.
@@ -127,7 +127,7 @@ class JATSValidator:
         # Try to parse XML
         try:
             root = ET.fromstring(xml_content)
-        except ET.ParseError as e:
+        except (ET.ParseError, LookupError, ValueError) as e:
             return ValidationResult(
                 status=ValidationStatus.INVALID,
                 has_title=False,
@@ -137,13 +137,32 @@ class JATSValidator:
                 errors=[f"XML parse error: {e}"],
             )
 
-        # Extract PMCID if available
-        pmcid = self._extract_pmcid(root)
-
-        # Check for required elements
-        has_title, title_text = self._check_title(root)
-        has_abstract, abstract_text = self._check_abstract(root)
-        has_body, body_chars = self._check_body(root)
+        # PMC EFetch returns the requested article inside a pmc-articleset.
+        article = (
+            root.find("{*}article")
+            if root.tag.rsplit("}", 1)[-1] == "pmc-articleset"
+            else root
+        )
+        has_title = has_abstract = False
+        pmcid = None
+        body_chars = 0
+        if article is not None and article.tag in ("article", f"{{{JATS_NS}}}article"):
+            ns = {"": JATS_NS} if article.tag != "article" else {}
+            meta = article.find("front/article-meta", ns)
+            if meta is not None:
+                has_title = any(
+                    self._get_all_text(title)
+                    for title in meta.iterfind("title-group/article-title", ns)
+                )
+                has_abstract = any(
+                    self._get_all_text(abstract)
+                    for abstract in meta.iterfind("abstract", ns)
+                )
+                pmcid = self._extract_pmcid(meta, ns)
+            body = article.find("body", ns)
+            if body is not None:
+                body_chars = len(self._get_all_text(body))
+        has_body = body_chars >= self.body_min_chars
 
         # Build error list for incomplete documents
         if not has_title:
@@ -189,7 +208,7 @@ class JATSValidator:
         """
         path = Path(path)
         try:
-            xml_content = path.read_text(encoding="utf-8")
+            xml_content = path.read_bytes()
         except OSError as e:
             return ValidationResult(
                 status=ValidationStatus.INVALID,
@@ -200,95 +219,22 @@ class JATSValidator:
             )
         return self.validate(xml_content)
 
-    def _extract_pmcid(self, root: ET.Element) -> str | None:
-        """Extract PMCID from article-id elements."""
-        # Try various paths for article-id with pmcid type
-        for article_id in root.iter("article-id"):
-            pub_id_type = article_id.get("pub-id-type", "").lower()
-            if pub_id_type == "pmcid" and article_id.text:
-                return article_id.text.strip()
+    @staticmethod
+    def _extract_pmcid(meta: ET.Element, ns: dict[str, str]) -> str | None:
+        """Read the PMC identifier from the article's own metadata."""
+        for article_id in meta.iterfind("article-id", ns):
+            if (
+                article_id.get("pub-id-type", "").lower() in ("pmc", "pmcid")
+                and article_id.text
+            ):
+                with suppress(ValueError):
+                    return normalize_pmcid(article_id.text)
         return None
 
-    def _check_title(self, root: ET.Element) -> tuple[bool, str]:
-        """Check for non-empty article-title.
-
-        Returns:
-            Tuple of (has_valid_title, title_text).
-        """
-        # Try to find article-title anywhere in document
-        # Check both non-namespaced and JATS-namespaced elements
-        for title_el in self._iter_element(root, "article-title"):
-            text = self._get_all_text(title_el)
-            if text:
-                return True, text
-        return False, ""
-
-    def _check_abstract(self, root: ET.Element) -> tuple[bool, str]:
-        """Check for non-empty abstract.
-
-        Returns:
-            Tuple of (has_valid_abstract, abstract_text).
-        """
-        # Check both non-namespaced and JATS-namespaced elements
-        for abstract_el in self._iter_element(root, "abstract"):
-            text = self._get_all_text(abstract_el)
-            if text:
-                return True, text
-        return False, ""
-
-    def _check_body(self, root: ET.Element) -> tuple[bool, int]:
-        """Check for body with sufficient content.
-
-        Returns:
-            Tuple of (has_valid_body, body_char_count).
-        """
-        total_chars = 0
-        # Check both non-namespaced and JATS-namespaced elements
-        for body_el in self._iter_element(root, "body"):
-            text = self._get_all_text(body_el)
-            total_chars += len(text)
-
-        has_valid_body = total_chars >= self.body_min_chars
-        return has_valid_body, total_chars
-
-    def _iter_element(self, root: ET.Element, tag: str) -> list[ET.Element]:
-        """Find elements by tag name, handling both namespaced and non-namespaced.
-
-        Searches for:
-        1. Non-namespaced: <tag>
-        2. JATS-namespaced: <j:tag> or {http://jats.nlm.nih.gov}tag
-
-        Args:
-            root: Root element to search from.
-            tag: Local tag name (e.g., "article-title").
-
-        Returns:
-            List of matching elements.
-        """
-        elements: list[ET.Element] = []
-
-        # 1. Try non-namespaced
-        elements.extend(root.iter(tag))
-
-        # 2. Try JATS namespace
-        namespaced_tag = f"{{{JATS_NS}}}{tag}"
-        elements.extend(root.iter(namespaced_tag))
-
-        return elements
-
-    def _get_all_text(self, element: ET.Element) -> str:
-        """Extract all text content from element and descendants.
-
-        Normalizes whitespace (collapses runs of whitespace to single space).
-        """
-        texts = []
-        if element.text:
-            texts.append(element.text)
-        for child in element:
-            texts.append(self._get_all_text(child))
-            if child.tail:
-                texts.append(child.tail)
-        return " ".join(" ".join(texts).split())
+    @staticmethod
+    def _get_all_text(element: ET.Element) -> str:
+        """Extract descendant text, collapsing whitespace to single spaces."""
+        return " ".join(" ".join(element.itertext()).split())
 
 
 @dataclass

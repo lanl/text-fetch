@@ -536,59 +536,49 @@ def validate_and_collect_stats(
 
     Returns:
         Statistics dict with keys:
-            - valid_files: List of valid file paths
-            - invalid_files: List of invalid file paths
-            - total_files: Total number of files checked
-            - valid_count: Number of valid files
-            - invalid_count: Number of invalid files
+            - valid_files, incomplete_files, invalid_files: Paths in each class
+            - valid_count, incomplete_count, invalid_count: Size of each class
+            - total_files: Number of files checked
             - total_bytes: Total size of all files in bytes
+
+        With validation disabled, valid_files contains all paths whose size
+        could be read. Filesystem errors are counted as invalid.
     """
     from .pmc import JATSValidator, ValidationStatus
 
-    valid_files: list[Path] = []
-    invalid_files: list[Path] = []
-    total_bytes = 0
+    if verbose:
+        import click
 
+    by_status: dict[ValidationStatus, list[Path]] = {
+        status: [] for status in ValidationStatus
+    }
+    total_bytes = 0
     validator = JATSValidator()
 
-    for f in files:
+    for path in files:
         try:
-            file_size = f.stat().st_size
-            total_bytes += file_size
-
-            if validate:
-                content = f.read_text(encoding="utf-8")
-                result = validator.validate(content)
-                if result.status == ValidationStatus.VALID:
-                    valid_files.append(f)
-                else:
-                    invalid_files.append(f)
-                    if verbose:
-                        # Import click only when needed for verbose output
-                        import click
-
-                        issues = (
-                            ", ".join(result.errors) if result.errors else "unknown"
-                        )
-                        click.echo(f"  Invalid: {f.name} - {issues}")
-            else:
-                # Skip validation - include all files
-                valid_files.append(f)
-        except Exception as e:
-            invalid_files.append(f)
+            total_bytes += path.stat().st_size
+        except OSError as e:
+            by_status[ValidationStatus.INVALID].append(path)
             if verbose:
-                import click
+                click.echo(f"  Error reading {path.name}: {e}")
+            continue
 
-                click.echo(f"  Error reading {f.name}: {e}")
+        if not validate:
+            by_status[ValidationStatus.VALID].append(path)
+            continue
 
-    return {
-        "valid_files": valid_files,
-        "invalid_files": invalid_files,
-        "total_files": len(files),
-        "valid_count": len(valid_files),
-        "invalid_count": len(invalid_files),
-        "total_bytes": total_bytes,
-    }
+        result = validator.validate_file(path)
+        by_status[result.status].append(path)
+        if verbose and result.status != ValidationStatus.VALID:
+            issues = ", ".join(result.errors)
+            click.echo(f"  {result.status.value.capitalize()}: {path.name} - {issues}")
+
+    stats: dict[str, Any] = {"total_files": len(files), "total_bytes": total_bytes}
+    for status, paths in by_status.items():
+        stats[f"{status.value}_files"] = paths
+        stats[f"{status.value}_count"] = len(paths)
+    return stats
 
 
 def create_tarball_from_files(

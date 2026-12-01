@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import click
@@ -40,7 +41,7 @@ def tarball(ctx: click.Context) -> None:
 @click.option(
     "--include-incomplete",
     is_flag=True,
-    help="Include files from incomplete/ directories",
+    help="Include incomplete articles and scan incomplete/ directories",
 )
 @click.option(
     "--validate/--no-validate",
@@ -178,27 +179,42 @@ def tarball_create(
 
     if validate:
         click.echo(f"  Valid: {stats['valid_count']}")
+        click.echo(f"  Incomplete: {stats['incomplete_count']}")
         click.echo(f"  Invalid: {stats['invalid_count']}")
 
-    if not stats["valid_files"]:
-        click.echo("No valid files to include in tarball.")
+    excluded_files = set(stats["invalid_files"])
+    if not include_incomplete:
+        excluded_files.update(stats["incomplete_files"])
+    included_files = [path for path in files if path not in excluded_files]
+    if not included_files:
+        click.echo("No files to include in tarball.")
         return
 
     # Create tarball
     click.echo(f"Creating tarball: {output_path}")
     tarball_stats = create_tarball_from_files(
-        files=stats["valid_files"],
+        files=included_files,
         output_path=output_path,
         csv_path=csv_file,
         compression=compression,
     )
 
     # Build and embed provenance
-    dir_list = " ".join(f"--xml-dir {d}" for d in xml_dirs)
-    cmd = f"text-fetch tarball create {dir_list} --out {out}"
+    args = ["text-fetch", "tarball", "create"]
+    for directory in xml_dirs:
+        args.extend(["--xml-dir", directory])
+    args.extend(["--out", out, "--compression", compression, "--pattern", pattern])
+    if csv_path:
+        args.extend(["--csv", csv_path])
+    if recursive:
+        args.append("--recursive")
+    if include_incomplete:
+        args.append("--include-incomplete")
+    if not validate:
+        args.append("--no-validate")
     provenance = build_provenance(
         stats=tarball_stats,
-        command=cmd,
+        command=shlex.join(args),
         sources_queried=None,
     )
     embed_provenance(output_path, None, provenance)
@@ -207,21 +223,24 @@ def tarball_create(
     validation_summary = {
         "source_directories": [str(d) for d in directories],
         "total_files_scanned": stats["total_files"],
-        "files_included": stats["valid_count"],
-        "files_excluded": stats["invalid_count"],
+        "files_included": len(included_files),
+        "files_excluded": len(excluded_files),
         "validation_enabled": validate,
         "pattern_used": pattern,
         "recursive": recursive,
         "include_incomplete": include_incomplete,
         # Excluded files (capped at 20 for readability)
-        "excluded_files": [f.name for f in stats.get("invalid_files", [])][:20],
+        "excluded_files": [path.name for path in sorted(excluded_files)[:20]],
     }
+    if validate:
+        for status in ("valid_count", "incomplete_count", "invalid_count"):
+            validation_summary[status] = stats[status]
     embed_validation_summary(output_path, validation_summary)
 
     # Summary
     click.echo("\nTarball created successfully!")
     click.echo(f"  Files included: {tarball_stats['files_included']}")
-    click.echo(f"  Size: {tarball_stats['bytes']:,} bytes")
+    click.echo(f"  Size: {output_path.stat().st_size:,} bytes")
     if csv_file:
         click.echo(f"  Metadata: {csv_file.name}")
     click.echo(f"  Output: {output_path}")

@@ -384,7 +384,7 @@ Downloaded articles are automatically sorted by completeness:
 
 ```
 output/
-├── valid/           # Complete JATS (title + abstract + body≥1000 chars)
+├── valid/           # Meets at least one completeness criterion
 │   ├── PMC123456.xml
 │   ├── arxiv:2301.12345v1.xml
 │   └── ...
@@ -394,10 +394,11 @@ output/
 └── manifest.json    # Tracks contents + validation results
 ```
 
-**Validation criteria for "valid":**
-- ✅ Has `<article-title>` (non-empty)
-- ✅ Has `<abstract>` (non-empty)
-- ✅ Has `<body>` with ≥1000 characters of content
+An article qualifies as valid with any one of these fields:
+
+- A nonempty title in `front/article-meta/title-group/article-title`
+- A nonempty abstract in `front/article-meta/abstract`
+- At least 800 characters of normalized text in the article's own `body` by default
 
 ## External Services
 
