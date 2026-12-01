@@ -13,20 +13,31 @@ __all__ = [
 
 import json
 import logging
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import wraps
+from itertools import chain
 from pathlib import Path
+from shutil import copymode
 from threading import RLock
 from typing import Any
+from unicodedata import normalize
 
 from filelock import FileLock
 
 from .common import iter_saved_articles, staged_file
 
 logger = logging.getLogger(__name__)
+
+
+def _stored_article_name(name: str) -> str:
+    """Read relative coordinates written by older Windows workspaces."""
+    if name.startswith(("valid\\", "incomplete\\")):
+        return name.replace("\\", "/")
+    return name
 
 
 class WorkspaceError(Exception):
@@ -43,12 +54,8 @@ def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
 class SourceFetchRecord:
     """Record of the last complete fetch from a specific source.
 
-    ``--update`` starts from the date of ``last_fetch``. Europe PMC then
-    selects the papers whose full text it received since that date (its
-    ``FT_CDATE``), and the preprint servers the papers posted since then.
-    PMC repeats the whole search and skips the papers already in the
-    workspace, because no PubMed date says when PMC received a paper's full
-    text, which is often months after the paper was published.
+    Each search has its own completion date. The source-wide date is a
+    summary for status displays and older readers.
 
     Attributes:
         source: Source name (e.g., "europepmc", "biorxiv").
@@ -63,6 +70,8 @@ class SourceFetchRecord:
     last_fetch: str
     last_config_hash: str
     papers_fetched: int
+    search_dates: dict[str, str] = field(default_factory=dict)
+    expansion_retries: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -71,6 +80,8 @@ class SourceFetchRecord:
             "last_fetch": self.last_fetch,
             "last_config_hash": self.last_config_hash,
             "papers_fetched": self.papers_fetched,
+            "search_dates": self.search_dates,
+            "expansion_retries": self.expansion_retries,
         }
 
     @classmethod
@@ -81,6 +92,8 @@ class SourceFetchRecord:
             last_fetch=data.get("last_fetch", ""),
             last_config_hash=data.get("last_config_hash", ""),
             papers_fetched=data.get("papers_fetched", 0),
+            search_dates=dict(data.get("search_dates", {})),
+            expansion_retries=dict(data.get("expansion_retries", {})),
         )
 
 
@@ -370,7 +383,8 @@ class Workspace:
         self._state_lock = RLock()
         self._write_lock = FileLock(self.meta_dir / "workspace.lock", mode=0o666)
         self._pending_path = self.meta_dir / "pending-articles.json"
-        self._pending_dois: dict[str, dict[str, Any]] = {}
+        self._publication_path = self.meta_dir / "publishing-article.json"
+        self._pending_dois: dict[str, dict[str, Any] | None] = {}
         self._pending_count = 0
         self._batch_depth = 0
         self._versions: tuple | None = None
@@ -394,6 +408,7 @@ class Workspace:
             self.meta_dir / self.DOI_INDEX_FILE,
             self.meta_dir / self.MANIFEST_FILE,
             self._pending_path,
+            self._publication_path,
         ):
             try:
                 stat = path.stat()
@@ -402,16 +417,19 @@ class Workspace:
                 versions.append(None)
         return tuple(versions)
 
-    def _read_pending(self) -> dict[str, Any]:
+    def _read_pending(self, path: Path) -> dict[str, Any]:
         try:
-            with self._pending_path.open(encoding="utf-8") as stream:
+            with path.open(encoding="utf-8") as stream:
                 pending = json.load(stream)
             if not (
                 isinstance(pending, dict)
                 and isinstance(pending.get("count"), int)
                 and pending["count"] > 0
                 and isinstance(pending.get("dois"), dict)
-                and all(isinstance(record, dict) for record in pending["dois"].values())
+                and all(
+                    record is None or isinstance(record, dict)
+                    for record in pending["dois"].values()
+                )
                 and isinstance(pending.get("statistics"), dict)
                 and all(isinstance(n, int) for n in pending["statistics"].values())
                 and isinstance(pending.get("updated"), str)
@@ -422,12 +440,79 @@ class Workspace:
             raise
         except (OSError, ValueError, RecursionError) as exc:
             raise WorkspaceError(
-                f"Cannot load pending article changes {self._pending_path}: {exc}"
+                f"Cannot load pending article changes {path}: {exc}"
             ) from exc
+
+    def _article_path(self, relative: str) -> Path:
+        parts = Path(_stored_article_name(relative)).parts
+        if len(parts) < 2 or parts[0] not in ("valid", "incomplete") or ".." in parts:
+            raise WorkspaceError(f"Invalid workspace article path: {relative}")
+        path = self.path.joinpath(*parts)
+        if not path.resolve().is_relative_to((self.path / parts[0]).resolve()):
+            raise WorkspaceError(f"Article path leaves the workspace: {relative}")
+        if any(
+            part.rstrip(" .").casefold() == ".text-fetch-article.stage"
+            for part in parts[1:]
+        ):
+            raise WorkspaceError(f"Reserved workspace article name: {relative}")
+        return path
+
+    def _existing_spelling(self, path: Path) -> Path:
+        """Resolve actual directory entries on case/Unicode-insensitive volumes."""
+        folder, *parts = path.relative_to(self.path).parts
+        current = self.path / folder
+        for part in parts:
+            candidate = current / part
+            if candidate.exists():
+                names = os.listdir(current)
+                if part not in names:
+                    folded = normalize("NFC", part).casefold()
+                    for name in names:
+                        if normalize(
+                            "NFC", name
+                        ).casefold() == folded and candidate.samefile(current / name):
+                            candidate = current / name
+                            break
+            current = candidate
+        return current
+
+    def _finish_publication(self, pending: dict[str, Any]) -> None:
+        # The write lock covers the stage, article rename, old class, and journal.
+        # Each step can run again after the process stops at any rename.
+        name = pending.get("article")
+        if not isinstance(name, str) or not isinstance(
+            pending.get("reclassified"), bool
+        ):
+            raise WorkspaceError(
+                f"Invalid article publication in {self._publication_path}"
+            )
+        target = self._article_path(name)
+        staged = target.with_name(".text-fetch-article.stage")
+        if staged.is_file():
+            staged.replace(target)
+        elif not target.is_file():
+            raise WorkspaceError(f"Cannot recover missing workspace article: {target}")
+        if pending.get("reclassified"):
+            other = (
+                self.incomplete_dir
+                if target.is_relative_to(self.valid_dir)
+                else self.valid_dir
+            )
+            relative = Path(other.name, *target.relative_to(self.path).parts[1:])
+            self._article_path(str(relative)).unlink(missing_ok=True)
+        self._publication_path.replace(self._pending_path)
 
     def _refresh_metadata(self) -> None:
         versions = self._metadata_versions()
         while versions != self._versions:
+            if versions[3] is not None:
+                with self._write_lock:
+                    if self._publication_path.exists():
+                        self._finish_publication(
+                            self._read_pending(self._publication_path)
+                        )
+                versions = self._metadata_versions()
+                continue
             # The pending file changes on every add. Retain the much larger
             # base index until a writer publishes a new snapshot.
             index = self._doi_index
@@ -437,7 +522,11 @@ class Workspace:
                 index._index = index._load()
             manifest = self._read_manifest()
             try:
-                pending = self._read_pending() if versions[2] is not None else {}
+                pending = (
+                    self._read_pending(self._pending_path)
+                    if versions[2] is not None
+                    else {}
+                )
             except FileNotFoundError:
                 # A writer finished publishing this batch after the stat.
                 versions = self._metadata_versions()
@@ -450,7 +539,11 @@ class Workspace:
             self._pending_dois = pending.get("dois", {})
             self._pending_count = pending.get("count", 0)
             if pending:
-                index._index.update(self._pending_dois)
+                for doi, record in self._pending_dois.items():
+                    if record is None:
+                        index._index.pop(doi, None)
+                    else:
+                        index._index[doi] = record
                 manifest.statistics.update(pending["statistics"])
                 manifest.updated = pending["updated"]
             self._doi_index = index
@@ -482,19 +575,25 @@ class Workspace:
             self._pending_dois = {}
             self._pending_count = 0
 
-    def _save_article_change(self) -> None:
+    def _save_article_change(
+        self, target: Path | None = None, reclassified: bool = False
+    ) -> None:
         self._pending_count += 1
         # Keep only this batch's DOI entries and absolute counters. Replay
         # is safe even after a stop between publishing the two snapshots.
-        _write_json_atomically(
-            self._pending_path,
-            {
-                "count": self._pending_count,
-                "dois": self._pending_dois,
-                "statistics": self.manifest.statistics,
-                "updated": self.manifest.updated,
-            },
-        )
+        pending = {
+            "count": self._pending_count,
+            "dois": self._pending_dois,
+            "statistics": self.manifest.statistics,
+            "updated": self.manifest.updated,
+        }
+        if target is None:
+            _write_json_atomically(self._pending_path, pending)
+        else:
+            pending["article"] = target.relative_to(self.path).as_posix()
+            pending["reclassified"] = reclassified
+            _write_json_atomically(self._publication_path, pending)
+            self._finish_publication(pending)
         if self._batch_depth and self._pending_count < self.BATCH_SIZE:
             return
         self._flush_articles()
@@ -668,6 +767,18 @@ class Workspace:
         """
         return self.doi_index.contains(doi)
 
+    def has_other_pdf_source(self, doi: str, filename: str, pdf_sha1: str) -> bool:
+        """Check whether a DOI belongs to an article other than this local PDF."""
+        entry = self.doi_index.get(doi)
+        if entry is None:
+            return False
+        return (
+            entry.get("source") != "pdf"
+            or Path(_stored_article_name(entry.get("file", ""))).name != filename
+            # Older entries identify a PDF by its stem and eight hash digits.
+            or entry.get("pdf_sha1", pdf_sha1) != pdf_sha1
+        )
+
     @_workspace_write
     def record_duplicate_skip(self, doi: str) -> None:
         """Record that a duplicate DOI was skipped.
@@ -696,6 +807,8 @@ class Workspace:
         search_id: str,
         is_valid: bool,
         filename: str | None = None,
+        *,
+        pdf_sha1: str | None = None,
     ) -> Path | None:
         """Add a JATS file to the workspace.
 
@@ -706,12 +819,21 @@ class Workspace:
             search_id: ID of the search that fetched this file.
             is_valid: True if file passes validation.
             filename: Optional filename (auto-generated if not provided).
+            pdf_sha1: Full input digest when updating the extraction of a local PDF.
 
         Returns:
             Path to written file, or None if skipped (duplicate DOI).
         """
         # Check for duplicate DOI
-        if doi and self.has_doi(doi):
+        if (
+            doi
+            and self.has_doi(doi)
+            and (
+                pdf_sha1 is None
+                or filename is None
+                or self.has_other_pdf_source(doi, filename, pdf_sha1)
+            )
+        ):
             logger.debug("Skipping duplicate DOI: %s", doi)
             self._record_duplicate_skip(doi)
             return None
@@ -730,33 +852,81 @@ class Workspace:
                 ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
                 filename = f"{source}_{ts}.xml"
 
-        # Write file
-        target_path = target_dir / filename
-        with staged_file(target_path) as staged:
-            staged.write_text(jats_content, encoding="utf-8")
+        target_path = self._existing_spelling(
+            self._article_path((Path(target_dir.name) / filename).as_posix())
+        )
+        target_exists = target_path.is_file()
+        opposite = self.incomplete_dir if is_valid else self.valid_dir
+        reclassified = pdf_sha1 is not None and (opposite / filename).is_file()
+        if (
+            doi
+            and pdf_sha1
+            and self.has_doi(doi)
+            and target_exists
+            and not reclassified
+            and target_path.read_bytes()
+            == jats_content.replace("\n", os.linesep).encode("utf-8")
+        ):
+            self._record_duplicate_skip(doi)
+            return None
 
-        # Update DOI index
+        # Stage the bytes fully before publishing the recovery record. The old
+        # target remains visible until we can finish both XML and metadata.
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        staged = target_path.with_name(".text-fetch-article.stage")
+        staged.unlink(missing_ok=True)
+        try:
+            staged.write_text(jats_content, encoding="utf-8")
+            if target_path.exists():
+                os.close(os.open(target_path, os.O_WRONLY))
+                copymode(target_path, staged)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+
+        rel_path = target_path.relative_to(self.path).as_posix()
+        if target_exists or reclassified:
+            replaced = {target_path}
+            if reclassified:
+                replaced.add(self._existing_spelling(opposite / filename))
+            aliases = {
+                normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
+                for path in replaced
+            }
+            index = self.doi_index._index
+            removed = []
+            for key, record in index.items():
+                stored = _stored_article_name(record.get("file", ""))
+                if (
+                    normalize("NFC", stored).casefold() in aliases
+                    and self._existing_spelling(self.path / stored) in replaced
+                ):
+                    removed.append(key)
+            for key in removed:
+                del index[key]
+                self._pending_dois[key] = None
         if doi:
-            rel_path = target_path.relative_to(self.path)
             key = self.doi_index._normalize_doi(doi)
-            entry = self.doi_index._entry(str(rel_path), source, search_id)
+            entry = self.doi_index._entry(rel_path, source, search_id)
+            if pdf_sha1 is not None:
+                entry["pdf_sha1"] = pdf_sha1
             self._pending_dois[key] = self.doi_index._index[key] = entry
 
-        # Update statistics
-        if is_valid:
-            self.manifest.statistics["total_valid"] = (
-                self.manifest.statistics.get("total_valid", 0) + 1
-            )
-        else:
-            self.manifest.statistics["total_incomplete"] = (
-                self.manifest.statistics.get("total_incomplete", 0) + 1
-            )
-
-        if doi:
-            self.manifest.statistics["unique_dois"] = len(self.doi_index)
-
+        stats = self.manifest.statistics
+        if not target_exists:
+            count = "total_valid" if is_valid else "total_incomplete"
+            stats[count] = stats.get(count, 0) + 1
+        if reclassified:
+            old_count = "total_incomplete" if is_valid else "total_valid"
+            stats[old_count] = max(0, stats.get(old_count, 0) - 1)
+        stats["unique_dois"] = len(self.doi_index)
         self.manifest.updated = datetime.now(UTC).isoformat()
-        self._save_article_change()
+        try:
+            self._save_article_change(target_path, reclassified)
+        except BaseException:
+            if not self._publication_path.exists():
+                staged.unlink(missing_ok=True)
+            raise
 
         logger.debug("Added file to workspace: %s", target_path)
         return target_path
@@ -846,6 +1016,7 @@ class Workspace:
             - duplicates_skipped: Number of duplicates skipped
         """
         # Recount files to ensure accuracy
+        self._refresh_for_read()
         valid_count = sum(1 for _ in iter_saved_articles(self.valid_dir))
         incomplete_count = sum(1 for _ in iter_saved_articles(self.incomplete_dir))
 
@@ -870,6 +1041,7 @@ class Workspace:
         Returns:
             True if either folder has the file.
         """
+        self._refresh_for_read()
         return (self.valid_dir / filename).is_file() or (
             self.incomplete_dir / filename
         ).is_file()
@@ -948,17 +1120,20 @@ class Workspace:
         papers_fetched: int,
         config_hash: str | None = None,
         searched_at: str | None = None,
+        *,
+        retry_pmcids: tuple[list[str], list[str]] | None = None,
     ) -> None:
         """Update or create a source fetch record.
 
         Call this after a complete fetch from a source: its search
         succeeded and every paper it found was saved or already in the
-        workspace. ``--update`` starts from the date of its search.
+        workspace. Each query's update window overlaps its last search by a week.
 
         Args:
             source: Source name (e.g., "europepmc", "biorxiv").
             papers_fetched: Number of papers fetched in this operation.
-            config_hash: Optional config hash for change detection.
+            config_hash: Hash of the original search, before adding update dates.
+            retry_pmcids: Previously pending and still failing expansion seeds.
             searched_at: ISO timestamp of when the fetch's search ran.
                 Defaults to now.
         """
@@ -966,21 +1141,26 @@ class Workspace:
         now = datetime.now(UTC).isoformat()
         last_fetch = searched_at or now
 
-        if source in self.manifest.source_records:
-            # Update existing record
-            record = self.manifest.source_records[source]
+        record = self.manifest.source_records.setdefault(
+            source, SourceFetchRecord(source, "", "", 0)
+        )
+        if last_fetch >= record.last_fetch:
             record.last_fetch = last_fetch
-            record.papers_fetched += papers_fetched
-            if config_hash:
-                record.last_config_hash = config_hash
-        else:
-            # Create new record
-            self.manifest.source_records[source] = SourceFetchRecord(
-                source=source,
-                last_fetch=last_fetch,
-                last_config_hash=config_hash or "",
-                papers_fetched=papers_fetched,
-            )
+            record.last_config_hash = config_hash or ""
+        record.papers_fetched += papers_fetched
+        if config_hash:
+            previous = record.search_dates.get(config_hash, "")
+            record.search_dates[config_hash] = max(last_fetch, previous)
+            if retry_pmcids is not None:
+                attempted, failed = retry_pmcids
+                pending = set(record.expansion_retries.get(config_hash, []))
+                if last_fetch >= previous:
+                    pending.difference_update(attempted)
+                pending.update(failed)
+                if pending:
+                    record.expansion_retries[config_hash] = sorted(pending)
+                else:
+                    record.expansion_retries.pop(config_hash, None)
 
         self.manifest.updated = now
         self._save_manifest()
@@ -1016,11 +1196,25 @@ class Workspace:
             return record.last_fetch[:10]
         return None
 
+    def get_update_since(self, source: str, config_hash: str) -> str | None:
+        """Overlap the previous complete search by a week for indexing delays.
+
+        Older workspaces only kept a source-wide date. Replaying each search
+        once establishes its own date without skipping another search's papers.
+        """
+        record = self.get_source_record(source)
+        last = record.search_dates.get(config_hash) if record else None
+        if last:
+            return (date.fromisoformat(last[:10]) - timedelta(days=7)).isoformat()
+        return None
+
     def build_tarball(
         self,
         output_path: Path | str,
         include_incomplete: bool = False,
         compression: str = "gz",
+        *,
+        publish_path: Path | None = None,
     ) -> dict[str, Any]:
         """Build tarball from workspace contents.
 
@@ -1028,6 +1222,7 @@ class Workspace:
             output_path: Output tarball path.
             include_incomplete: If True, include incomplete files.
             compression: Compression type - "gz", "bz2", or "none".
+            publish_path: Final destination when writing to a staged file.
 
         Returns:
             Statistics dict with keys:
@@ -1038,13 +1233,18 @@ class Workspace:
         """
         from .common import create_jats_tarball
 
+        self._refresh_for_read()
         output_path = Path(output_path)
+        self._check_tarball_destinations(
+            (publish_path, output_path), include_incomplete
+        )
 
         stats = create_jats_tarball(
             self.path,
             output_path,
             include_incomplete=include_incomplete,
             compression=compression,
+            publish_path=publish_path,
         )
 
         logger.info(
@@ -1055,3 +1255,44 @@ class Workspace:
         )
 
         return stats
+
+    def _check_tarball_destinations(
+        self, destinations: tuple[Path | None, Path], include_incomplete: bool
+    ) -> None:
+        """Protect workspace state and papers omitted from the archive."""
+        from .fetch import _PLAN_FILENAME
+
+        plan_path = self.path / _PLAN_FILENAME
+        identities = {}
+        for destination in destinations:
+            if destination is None:
+                continue
+            resolved = destination.resolve()
+            if resolved == plan_path:
+                raise ValueError(
+                    f"Archive destination is the workspace expansion plan: {destination}"
+                )
+            parent = destination.parent.resolve()
+            ancestors = {parent, *parent.parents, resolved, *resolved.parents}
+            # samefile also recognizes alternate case on macOS and Windows.
+            if any(p.is_dir() and p.samefile(self.meta_dir) for p in ancestors):
+                raise ValueError(
+                    f"Archive destination is inside workspace metadata: {destination}"
+                )
+            if destination.exists():
+                st = destination.stat()
+                identities[st.st_dev, st.st_ino] = destination
+        if not identities:
+            return
+        excluded = (
+            () if include_incomplete else iter_saved_articles(self.incomplete_dir)
+        )
+        for source in chain((plan_path,), self.meta_dir.rglob("*"), excluded):
+            try:
+                st = source.stat()
+            except FileNotFoundError:
+                continue  # A temporary metadata file may have been published.
+            if (destination := identities.get((st.st_dev, st.st_ino))) is not None:
+                raise ValueError(
+                    f"Archive destination {destination} aliases a workspace input: {source}"
+                )

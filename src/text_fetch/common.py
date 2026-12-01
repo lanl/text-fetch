@@ -242,11 +242,41 @@ def iter_saved_articles(directory: Path) -> Iterator[Path]:
                 yield file
 
 
+def _check_archive_members(
+    members: list[tuple[Path, str]], output: Path, publish_path: Path | None
+) -> None:
+    """Check member names and both write destinations before opening the archive."""
+    destinations = {}
+    for path in (output, publish_path):
+        if path is not None:
+            with suppress(FileNotFoundError):
+                destinations[path] = path.stat()
+    names: dict[str, Path] = {}
+    for source, name in members:
+        # Flat archives can be extracted on case-insensitive and
+        # Unicode-normalizing filesystems, regardless of the writer's OS.
+        key = unicodedata.normalize("NFC", name.casefold())
+        if key in names:
+            raise ValueError(
+                f"Archive member {name!r} has conflicting inputs: {names[key]} and {source}"
+            )
+        names[key] = source
+        if destinations:
+            source_stat = source.stat()
+            for path, dest_stat in destinations.items():
+                if os.path.samestat(source_stat, dest_stat):
+                    raise ValueError(
+                        f"Archive destination {path} is an input: {source}"
+                    )
+
+
 def create_jats_tarball(
     output_dir: str | Path,
     tarball_path: str | Path,
     include_incomplete: bool = False,
     compression: str = "gz",
+    *,
+    publish_path: Path | None = None,
 ) -> dict[str, Any]:
     """Create tarball from JATS output directory.
 
@@ -258,6 +288,7 @@ def create_jats_tarball(
         tarball_path: Output tarball path.
         include_incomplete: If True, include incomplete/ directory.
         compression: Compression type - "gz", "bz2", or "none".
+        publish_path: Final destination when writing to a staged file.
 
     Returns:
         Statistics dict with keys:
@@ -286,31 +317,33 @@ def create_jats_tarball(
         "incomplete_count": 0,
     }
 
-    with tarfile.open(tarball_path, mode, dereference=True) as tar:
-        # Add manifest.json if it exists at root
-        manifest_path = output_dir / "manifest.json"
-        if manifest_path.exists():
-            tar.add(manifest_path, arcname="manifest.json")
+    members: list[tuple[Path, str]] = []
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.exists():
+        members.append((manifest_path, "manifest.json"))
 
-        # A single-source output or workspace stores articles at the root.
-        # A unified fetch stores them under one directory per source.
-        sources = [output_dir]
-        sources.extend(
-            path
-            for path in output_dir.iterdir()
-            if path.is_dir() and path.name not in ("valid", "incomplete", "_duplicates")
-        )
-        statuses = ("valid", "incomplete") if include_incomplete else ("valid",)
-        for source in sources:
-            if (source / "valid").is_dir():
-                stats["sources"].append("root" if source == output_dir else source.name)
-            for status in statuses:
-                for xml_file in iter_saved_articles(source / status):
-                    tar.add(
-                        xml_file, arcname=xml_file.relative_to(output_dir).as_posix()
-                    )
-                    stats["files_included"] += 1
-                    stats[f"{status}_count"] += 1
+    # Single-source output stores articles at the root; unified output uses
+    # one subdirectory per source.
+    sources = [output_dir]
+    sources.extend(
+        path
+        for path in output_dir.iterdir()
+        if path.is_dir() and path.name not in ("valid", "incomplete", "_duplicates")
+    )
+    statuses = ("valid", "incomplete") if include_incomplete else ("valid",)
+    for source in sources:
+        if (source / "valid").is_dir():
+            stats["sources"].append("root" if source == output_dir else source.name)
+        for status in statuses:
+            for xml_file in iter_saved_articles(source / status):
+                members.append((xml_file, xml_file.relative_to(output_dir).as_posix()))
+                stats["files_included"] += 1
+                stats[f"{status}_count"] += 1
+
+    _check_archive_members(members, tarball_path, publish_path)
+    with tarfile.open(tarball_path, mode, dereference=True) as tar:
+        for path, name in members:
+            tar.add(path, arcname=name)
 
     # Get final tarball size
     stats["bytes"] = tarball_path.stat().st_size
@@ -741,6 +774,8 @@ def create_tarball_from_files(
     output_path: Path,
     csv_path: Path | None = None,
     compression: str = "gz",
+    *,
+    publish_path: Path | None = None,
 ) -> dict[str, Any]:
     """Create tarball from a list of XML files.
 
@@ -751,6 +786,7 @@ def create_tarball_from_files(
         output_path: Output tarball path.
         csv_path: Optional CSV file to include as metadata.csv.
         compression: Compression type - "gz", "bz2", or "none".
+        publish_path: Final destination when writing to a staged file.
 
     Returns:
         Statistics dict with keys:
@@ -767,20 +803,18 @@ def create_tarball_from_files(
     mode = mode_map.get(compression, "w:gz")
 
     total_uncompressed = 0
+    members = [(path, path.name) for path in files]
+    if csv_path and csv_path.exists():
+        members.append((csv_path, "metadata.csv"))
+    _check_archive_members(members, output_path, publish_path)
 
     # Ensure output directory exists
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with tarfile.open(output_path, mode) as tar:
-        for f in files:
-            # Use flat structure (filename only, no directory)
-            tar.add(f, arcname=f.name)
-            total_uncompressed += f.stat().st_size
-
-        # Include CSV if provided
-        if csv_path and csv_path.exists():
-            tar.add(csv_path, arcname="metadata.csv")
-            total_uncompressed += csv_path.stat().st_size
+    with tarfile.open(output_path, mode, dereference=True) as tar:
+        for path, name in members:
+            tar.add(path, arcname=name)
+            total_uncompressed += path.stat().st_size
 
     return {
         "files_included": len(files),

@@ -30,6 +30,7 @@ from xml.etree import ElementTree as ET
 
 from .checkpoint import (
     FetchCheckpoint,
+    compute_config_hash,
     finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
@@ -567,6 +568,7 @@ def fetch_pmc(
     # Update mode repeats the whole search and skips the papers already in
     # the workspace. A date filter would miss full text released late.
     effective_query = str(pubmed_query) if pubmed_query else ""
+    search_key = compute_config_hash({"query": effective_query})
     skip_saved = update and workspace is not None
     if skip_saved and verbose:
         logger.info("Update mode: skipping papers already in the workspace")
@@ -610,6 +612,11 @@ def fetch_pmc(
             logger.error(stats["search_error"])
             return stats
         stats["pmids_found"] = len(pmids)
+        complete_search = len(pmids) >= stats["pmids_matched"]
+        if workspace and not complete_search:
+            logger.warning(
+                "PubMed search was limited. The workspace update date will stay unchanged."
+            )
 
         if verbose:
             logger.info(
@@ -621,8 +628,10 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace:
-                workspace.update_source_record("pmc", 0, searched_at=searched_at)
+            if workspace and complete_search:
+                workspace.update_source_record(
+                    "pmc", 0, config_hash=search_key, searched_at=searched_at
+                )
             return stats
 
         # Step 2: Convert PMIDs to PMCIDs
@@ -643,8 +652,10 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace:
-                workspace.update_source_record("pmc", 0, searched_at=searched_at)
+            if workspace and complete_search:
+                workspace.update_source_record(
+                    "pmc", 0, config_hash=search_key, searched_at=searched_at
+                )
             return stats
 
         # Build config for checkpoint
@@ -793,8 +804,15 @@ def fetch_pmc(
         write_manifest(output_path, manifest, metadata={"query": effective_query})
 
     # Keep the update window open for unavailable full text.
-    if workspace and stats["errors"] == 0 and not has_unavailable_full_text:
-        workspace.update_source_record("pmc", stats["fetched"], searched_at=searched_at)
+    if (
+        workspace
+        and complete_search
+        and stats["errors"] == 0
+        and not has_unavailable_full_text
+    ):
+        workspace.update_source_record(
+            "pmc", stats["fetched"], config_hash=search_key, searched_at=searched_at
+        )
 
     if verbose:
         logger.info(

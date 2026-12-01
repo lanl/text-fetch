@@ -227,18 +227,22 @@ def tarball_create(
             validation_summary[status] = stats[status]
     click.echo(f"Creating tarball: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with staged_tarball(output_path) as staged:
-        tarball_stats = create_tarball_from_files(
-            files=included_files,
-            output_path=staged,
-            csv_path=csv_file,
-            compression=compression,
-        )
-        provenance = build_provenance(stats=tarball_stats, command=shlex.join(args))
-        provenance["argv"] = args
-        embed_provenance(
-            staged, None, provenance, validation_summary=validation_summary
-        )
+    try:
+        with staged_tarball(output_path) as staged:
+            tarball_stats = create_tarball_from_files(
+                files=included_files,
+                output_path=staged,
+                csv_path=csv_file,
+                compression=compression,
+                publish_path=output_path,
+            )
+            provenance = build_provenance(stats=tarball_stats, command=shlex.join(args))
+            provenance["argv"] = args
+            embed_provenance(
+                staged, None, provenance, validation_summary=validation_summary
+            )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     # Summary
     click.echo("\nTarball created successfully!")

@@ -18,11 +18,14 @@ import requests
 
 from .checkpoint import (
     FetchCheckpoint,
+    compute_config_hash,
     finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
+    trim_search_results,
 )
 from .common import MAX_RETRY_WAIT, RateLimiter, retry_after_seconds
+from .preprint_files import preprint_filename
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -120,12 +123,15 @@ class ArxivClient:
         """Initialize arXiv client."""
         self.limiter = RateLimiter(1.0 / self.RATE_LIMIT)  # 1 req per 3 sec
         self.session = requests.Session()
+        self.window_truncated = False
 
     def search(
         self,
         query: str,
         max_results: int = 100,
         start: int = 0,
+        *,
+        strict_records: bool = False,
     ) -> list[ArxivArticle]:
         """Search arXiv and return list of articles.
 
@@ -133,6 +139,7 @@ class ArxivClient:
             query: arXiv query string (see build_query for syntax).
             max_results: Maximum results, or 0 for the full API result window.
             start: Starting index for pagination.
+            strict_records: Raise if a returned entry could not be parsed.
 
         Returns:
             List of ArxivArticle objects.
@@ -144,11 +151,14 @@ class ArxivClient:
         if start < 0 or max_results < 0:
             raise ValueError("start and max_results must be nonnegative")
         articles: list[ArxivArticle] = []
+        self.window_truncated = False
         while start < self.RESULT_WINDOW:
             size = min(self.PAGE_SIZE, self.RESULT_WINDOW - start)
             if max_results:
                 size = min(size, max_results - len(articles))
             page, count, total = self._search_page(query, start, size)
+            if strict_records and len(page) != count:
+                raise ET.ParseError("Unparseable entry in arXiv search results")
             articles.extend(
                 page[: max_results - len(articles)] if max_results else page
             )
@@ -164,6 +174,7 @@ class ArxivClient:
                     )
                 return articles
 
+        self.window_truncated = True
         logger.warning(
             "arXiv limits each query to %d results. Narrow the query to retrieve more.",
             self.RESULT_WINDOW,
@@ -376,8 +387,8 @@ def fetch_arxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(arxiv_id, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers submitted since the workspace's last
-            complete arXiv fetch (requires workspace).
+        update: Overlap the last complete run of this search by seven days
+            of arXiv submissions (requires workspace).
 
     Returns:
         Statistics dict with search/fetch/conversion results.
@@ -407,8 +418,9 @@ def fetch_arxiv(
 
     # Handle update mode - add date filter to query
     effective_query = str(arxiv_query) if arxiv_query else ""
+    search_key = compute_config_hash({"query": effective_query})
     if update and workspace:
-        last_fetch = workspace.get_last_fetch_date("arxiv")
+        last_fetch = workspace.get_update_since("arxiv", search_key)
         if last_fetch:
             # The API answers an open range, [YYYYMMDD TO *], with HTTP 500.
             # It takes YYYYMMDDHHMM bounds. A fixed upper bound keeps the
@@ -463,12 +475,19 @@ def fetch_arxiv(
     # Search arXiv. The next update starts from when this search runs.
     searched_at = datetime.now(UTC).isoformat()
     try:
-        articles = arxiv_client.search(effective_query, max_results=max_results)
+        articles = arxiv_client.search(
+            effective_query,
+            max_results=max_results + 1 if workspace and max_results else max_results,
+            strict_records=workspace is not None,
+        )
     except (requests.RequestException, ET.ParseError) as e:
         stats["errors"] = 1
         stats["search_error"] = f"arXiv search failed: {e}"
         logger.error(stats["search_error"])
         return stats
+    limited = (
+        trim_search_results(articles, max_results) or arxiv_client.window_truncated
+    )
     stats["articles_found"] = len(articles)
 
     if verbose:
@@ -477,7 +496,9 @@ def fetch_arxiv(
     if not articles:
         # Update workspace source record even if no results
         if workspace:
-            workspace.update_source_record("arxiv", 0, searched_at=searched_at)
+            workspace.update_source_record(
+                "arxiv", 0, config_hash=search_key, searched_at=searched_at
+            )
         return stats
 
     # Build config for checkpoint
@@ -537,6 +558,17 @@ def fetch_arxiv(
                 checkpoint.mark_complete(article.arxiv_id)
                 continue
 
+            if (
+                update
+                and workspace
+                and workspace.has_file(
+                    preprint_filename(output_path, "arxiv", article.arxiv_id, workspace)
+                )
+            ):
+                stats["skipped"] += 1
+                checkpoint.mark_complete(article.arxiv_id)
+                continue
+
             try:
                 # Download PDF
                 pdf_bytes = arxiv_client.download_pdf(article)
@@ -590,9 +622,12 @@ def fetch_arxiv(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0:
+    if workspace and stats["errors"] == 0 and not limited:
         workspace.update_source_record(
-            "arxiv", stats["valid"] + stats["incomplete"], searched_at=searched_at
+            "arxiv",
+            stats["valid"] + stats["incomplete"],
+            config_hash=search_key,
+            searched_at=searched_at,
         )
 
     if verbose:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,7 +12,7 @@ import click
 from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 
 if TYPE_CHECKING:
-    from ..europepmc import ExpansionResult
+    from ..fetch import ExpansionPlan
 
 
 def _validate_pmcids(
@@ -54,7 +53,10 @@ def europepmc(ctx: click.Context) -> None:
     help="Specific PMC IDs to fetch",
 )
 @click.option(
-    "--max-results", default=None, type=int, help="Maximum results (default: unlimited)"
+    "--max-results",
+    default=None,
+    type=click.IntRange(min=0),
+    help="Maximum results (default: unlimited)",
 )
 @click.option("--include-non-oa", is_flag=True, help="Include non-open-access")
 @click.option("--out", required=True, help="Output directory")
@@ -71,8 +73,8 @@ def europepmc(ctx: click.Context) -> None:
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers whose full text Europe PMC received since the "
-    "last complete Europe PMC fetch (requires workspace)",
+    help="Update this search by full-text availability date, with a seven-day overlap "
+    "(requires workspace)",
 )
 # NCBI options (full text is downloaded from NCBI)
 @click.option(
@@ -142,7 +144,7 @@ def europepmc_fetch(
     date_from: str | None,
     date_to: str | None,
     pmcid: tuple[str, ...],
-    max_results: int,
+    max_results: int | None,
     include_non_oa: bool,
     out: str,
     workspace: str | None,
@@ -204,21 +206,17 @@ def europepmc_fetch(
         text-fetch europepmc fetch --author "hlavacek ws" \\
             --email your@email.com --workspace ./my-corpus --out ./output
     """
-    import contextlib
     import logging
     import sys
+    from contextlib import ExitStack
 
     import requests
 
     from ..common import normalize_pmcid
     from ..config import get_ncbi_api_key, get_setting, load_config
-    from ..europepmc import (
-        EuropePMCClient,
-        expand_papers,
-        fetch_europepmc,
-        filter_full_text_since,
-        resolve_expanded_pmcids,
-    )
+    from ..europepmc import EuropePMCClient, fetch_europepmc
+    from ..fetch import _handle_europepmc_expansion
+    from ..query import SearchConfig
     from ..workspace import Workspace
 
     # Validate update flag
@@ -253,391 +251,147 @@ def europepmc_fetch(
         ws = Workspace.load_or_init(ws_path)
         if verbose:
             click.echo(f"Using workspace: {ws_path}")
-    # The expansion's seed search below must use the same update date as
-    # the seed fetch
-    update_since = ws.get_last_fetch_date("europepmc") if update and ws else None
-    # With expansion, the update date is set here once the expanded papers
-    # are fetched too, to when the seed search ran
-    expanding = do_expand_refs or do_expand_cites
-    searched_at = datetime.now(UTC).isoformat()
-    expansion_complete = True
+    start = time.monotonic()
+    expansion = {}
+    expanded = False
+    download_label = "Downloading seeds"
+    with ExitStack() as bars:
+        progress_bar = None
+        phase = ""
 
-    # ==========================================================================
-    # TIMING TRACKING
-    # ==========================================================================
-    timing: dict[str, float] = {}
-    t_start = time.monotonic()
+        def progress(label: str, current: int, total: int) -> None:
+            nonlocal progress_bar, phase
+            if label != phase or progress_bar is None:
+                bars.close()
+                phase = label
+                progress_bar = bars.enter_context(
+                    click.progressbar(length=total, label=label, show_pos=True)
+                )
+            progress_bar.update(max(0, current - progress_bar.pos))
 
-    # ==========================================================================
-    # SEED PAPERS SECTION
-    # ==========================================================================
-    click.echo("=" * 50)
-    click.echo("SEED PAPERS")
-    click.echo("=" * 50)
+        def download_progress(article: str, current: int, total: int) -> None:
+            progress(download_label, current + 1, total)
 
-    # Progress bar for seed fetch
-    progress_bar = None
-
-    def progress_callback(pmcid_str: str, current: int, total: int) -> None:
-        nonlocal progress_bar
-        if progress_bar is None:
-            progress_bar = click.progressbar(
-                length=total,
-                label="Downloading seeds",
-                show_pos=True,
-                show_percent=True,
-            )
-            progress_bar.__enter__()
-        progress_bar.update(1)
-
-    try:
-        # First, fetch seed papers
-        stats = fetch_europepmc(
-            query=query,
-            author=author,
-            keywords=list(keyword) if keyword else None,
-            date_from=date_from,
-            date_to=date_to,
-            pmcids=list(pmcid) if pmcid else None,
-            output_dir=out,
-            workspace=ws,
-            max_results=max_results,
-            open_access_only=not include_non_oa,
-            verbose=verbose,
-            progress_callback=progress_callback,
-            resume=resume,
-            update=update,
-            email=resolved_email,
-            api_key=resolved_api_key,
-            set_update_date=not expanding,
-        )
-    finally:
-        if progress_bar is not None:
-            progress_bar.__exit__(None, None, None)
-
-    # Show seed papers summary with clear breakdown
-    if stats.get("search_error"):
-        raise click.ClickException(stats["search_error"])
-    articles_found = stats["articles_found"]
-    with_pmcid = stats["full_text_available"]
-    without_pmcid = articles_found - with_pmcid
-
-    click.echo(f"\nQuery matched: {articles_found} articles")
-    click.echo(f"  With PMCIDs: {with_pmcid}")
-    if without_pmcid > 0:
-        click.echo(f"  Without PMCIDs (skipped):   {without_pmcid}")
-
-    click.echo(f"\nDownloaded: {stats['fetched']}")
-    click.echo(f"  Valid:      {stats['valid']}")
-    click.echo(f"  Incomplete: {stats['incomplete']}")
-    if stats.get("skipped"):
-        click.echo(f"  Skipped:    {stats['skipped']}")
-    if stats.get("errors", 0) > 0:
-        click.echo(f"  Errors:     {stats['errors']}")
-    if stats.get("duplicates_skipped", 0) > 0:
-        click.echo(f"  Duplicates: {stats['duplicates_skipped']}")
-
-    timing["seeds"] = time.monotonic() - t_start
-
-    # ==========================================================================
-    # CITATION EXPANSION SECTION
-    # ==========================================================================
-    expansion_result = None
-    expanded_refs_downloaded = 0
-    expanded_cites_downloaded = 0
-    expanded_refs_discovered = 0
-    expanded_cites_discovered = 0
-
-    if (do_expand_refs or do_expand_cites) and stats["full_text_available"] > 0:
-        click.echo("\n" + "=" * 50)
-        click.echo("CITATION EXPANSION")
-        click.echo("=" * 50)
-
-        client = EuropePMCClient()
-
-        # Get seed articles for expansion
-        if pmcid:
-            # Direct PMCID lookup for seeds
-            seeds = []
-            for pmcid_val in pmcid:
-                article = client.get_by_pmcid(pmcid_val)
-                if article and article.pmcid:
-                    seeds.append(article)
-        else:
-            # Build query to get seed articles
-            if query:
-                seed_query = query
+        def plan_progress(source: str, article: str, current: int, total: int) -> None:
+            if article.startswith("search:"):
+                progress("Retrieving seed metadata", current, total)
+            elif article.startswith("expand:"):
+                progress("Expanding citations and references", current, total)
             else:
+                download_progress(article, current, total)
+
+        def confirm(plan: ExpansionPlan) -> bool:
+            nonlocal expanded, download_label
+            bars.close()
+            download_label = "Downloading expanded papers"
+            if not plan.seed_pmcids:
+                click.echo("No seed papers with a PMCID available for expansion.")
+                return True
+            if dry_run:
+                _display_expansion_report(plan)
+                if not yes and not click.confirm("\nContinue with expansion?"):
+                    click.echo("Expansion cancelled.")
+                    return False
+            expanded = True
+            _report_expansion(plan, Path(out))
+            return True
+
+        if do_expand_refs or do_expand_cites:
+            seed_ids = list(dict.fromkeys(normalize_pmcid(i) for i in pmcid)) or None
+            seed_query = "" if seed_ids else query
+            if seed_query is None:
                 seed_query = EuropePMCClient.build_query(
                     author=author,
-                    keywords=list(keyword) if keyword else None,
+                    keywords=list(keyword),
                     date_from=date_from,
                     date_to=date_to,
                     open_access_only=not include_non_oa,
-                    has_full_text=False,
                 )
-
-            seed_query = filter_full_text_since(seed_query, update_since)
             try:
-                seeds = list(
-                    client.iter_search(
-                        seed_query, max_results=max_results, raise_on_error=True
-                    )
+                expansion = _handle_europepmc_expansion(
+                    config=SearchConfig(max_results_per_source=max_results or 0),
+                    seed_query=seed_query,
+                    seed_pmcids=seed_ids,
+                    output_dir=Path(out),
+                    plan_dir=ws.path if ws else Path(out),
+                    workspace=ws,
+                    email=resolved_email,
+                    api_key=resolved_api_key,
+                    expand_references=do_expand_refs,
+                    expand_citations=do_expand_cites,
+                    expansion_depth=expansion_depth,
+                    max_expansion=effective_max_expansion,
+                    dry_run=False,
+                    verbose=verbose,
+                    progress_callback=plan_progress,
+                    resume=resume,
+                    update=update,
+                    confirm_expansion=confirm,
                 )
             except requests.RequestException as exc:
-                click.echo(f"  ⚠ The search for the seeds to expand failed: {exc}")
-                seeds = []
-                expansion_complete = False
-            seeds = [s for s in seeds if s.pmcid]
-
-        # A seed with a malformed PMCID was counted as an error when seeds
-        # were fetched; don't send it to the citation API either
-        valid_seeds = []
-        for s in seeds:
-            with contextlib.suppress(ValueError):
-                normalize_pmcid(s.pmcid or "")
-                valid_seeds.append(s)
-        seeds = valid_seeds
-
-        if not seeds:
-            if expansion_complete:
-                click.echo("No seed papers with PMCID available for expansion.")
+                raise click.ClickException(str(exc)) from exc
+            if expansion.get("plan_reused"):
+                click.echo(f"Resumed expansion plan: {expansion['plan_reused']}")
+            stats = {
+                "source": "europepmc",
+                "articles_found": expansion["seed_stats"]["articles_found"],
+                "full_text_available": expansion["seed_stats"]["with_pmcid"],
+            }
+            for key in (
+                "fetched",
+                "valid",
+                "incomplete",
+                "skipped",
+                "errors",
+                "duplicates_skipped",
+                "resumed_from",
+                "unfinished",
+            ):
+                stats[key] = expansion.get(f"seeds_{key}", 0)
+            for key in ("fetched", "valid", "errors"):
+                stats[f"expanded_{key}"] = expansion.get(f"expanded_{key}", 0)
+            stats["expanded_duplicates"] = expansion.get(
+                "expanded_duplicates_skipped", 0
+            )
         else:
-            directions = []
-            if do_expand_refs:
-                directions.append("references")
-            if do_expand_cites:
-                directions.append("citations")
+            stats = fetch_europepmc(
+                query=query,
+                author=author,
+                keywords=list(keyword) if keyword else None,
+                date_from=date_from,
+                date_to=date_to,
+                pmcids=list(pmcid) if pmcid else None,
+                output_dir=out,
+                workspace=ws,
+                max_results=max_results,
+                open_access_only=not include_non_oa,
+                verbose=verbose,
+                progress_callback=download_progress,
+                resume=resume,
+                update=update,
+                email=resolved_email,
+                api_key=resolved_api_key,
+            )
+        if stats.get("search_error"):
+            raise click.ClickException(stats["search_error"])
 
-            click.echo(f"\nExpanding from {len(seeds)} seed papers...")
-            click.echo(f"  Directions: {' + '.join(directions)}")
-            click.echo(f"  Depth: {expansion_depth}")
-            if effective_max_expansion:
-                click.echo(f"  Max expansion: {effective_max_expansion:,}")
+    click.echo("\nSEED PAPERS")
+    click.echo(f"Query matched: {stats['articles_found']} articles")
+    click.echo(f"  With PMCIDs: {stats['full_text_available']}")
+    without_pmcid = stats["articles_found"] - stats["full_text_available"]
+    if without_pmcid:
+        click.echo(f"  Without PMCIDs (skipped): {without_pmcid}")
+    click.echo(f"Downloaded: {stats['fetched']}")
+    click.echo(f"  Valid:      {stats['valid']}")
+    click.echo(f"  Incomplete: {stats['incomplete']}")
+    for key, label in (
+        ("skipped", "Skipped"),
+        ("errors", "Errors"),
+        ("duplicates_skipped", "Duplicates"),
+    ):
+        if stats.get(key):
+            click.echo(f"  {label}: {stats[key]}")
 
-            # Dry-run mode: preview and prompt
-            if dry_run:
-                click.echo("\nDry-run mode: gathering expansion statistics...")
-
-                def expansion_progress(stage: str, current: int, total: int) -> None:
-                    if stage == "expanding":
-                        click.echo(f"  Checking seed {current}/{total}...", nl=False)
-                        click.echo("\r", nl=False)
-
-                expansion_result = expand_papers(
-                    client=client,
-                    seeds=seeds,
-                    expand_references=do_expand_refs,
-                    expand_citations=do_expand_cites,
-                    depth=expansion_depth,
-                    max_expansion=effective_max_expansion,
-                    progress_callback=expansion_progress,
-                )
-
-                _display_expansion_report(expansion_result)
-
-                if not yes and not click.confirm("\nContinue with expansion?"):
-                    click.echo("Expansion cancelled.")
-                    expansion_result = None
-                    expansion_complete = False
-            else:
-                click.echo("\nExpanding...")
-
-                def expansion_progress(stage: str, current: int, total: int) -> None:
-                    click.echo(
-                        f"\r  Processing seed {current}/{total}...",
-                        nl=False,
-                    )
-
-                expansion_result = expand_papers(
-                    client=client,
-                    seeds=seeds,
-                    expand_references=do_expand_refs,
-                    expand_citations=do_expand_cites,
-                    depth=expansion_depth,
-                    max_expansion=effective_max_expansion,
-                    progress_callback=expansion_progress,
-                )
-                click.echo()
-
-            # Warn about lists that failed to load, even if nothing was
-            # expanded: a total failure must not look like "no citations"
-            if expansion_result:
-                lookup_failed = len(expansion_result.id_issues.get("lookup_failed", []))
-                if lookup_failed > 0:
-                    expansion_complete = False
-                    click.echo(
-                        f"  ⚠ {lookup_failed:,} citation/reference lists failed to "
-                        "load in full; some papers may be missing"
-                    )
-
-            # Save expansion manifest, also when nothing was expanded, so a
-            # run whose lists all failed says so on disk
-            if expansion_result:
-                output_path = Path(out)
-                output_path.mkdir(parents=True, exist_ok=True)
-                manifest_path = output_path / "expansion_manifest.json"
-                manifest_data = {
-                    "expansion_config": expansion_result.config,
-                    "seed_coverage": expansion_result.seed_coverage,
-                    "expansion_stats": expansion_result.expansion_stats,
-                    "id_issues": {
-                        "no_id_count": len(expansion_result.id_issues.get("no_id", [])),
-                        "lookup_failed_count": len(
-                            expansion_result.id_issues.get("lookup_failed", [])
-                        ),
-                    },
-                    "layers": expansion_result.layers,
-                }
-                manifest_path.write_text(json.dumps(manifest_data, indent=2))
-
-            # Process expansion results
-            if expansion_result and expansion_result.total_expanded > 0:
-                # Get discovered counts by type
-                expanded_refs_discovered = expansion_result.expansion_stats.get(
-                    "references_found", 0
-                )
-                expanded_cites_discovered = expansion_result.expansion_stats.get(
-                    "citations_found", 0
-                )
-                total_unique = expansion_result.expansion_stats.get("total_unique", 0)
-                duplicates = expansion_result.expansion_stats.get(
-                    "duplicates_skipped", 0
-                )
-
-                # Show discovered summary
-                click.echo("\nDiscovered in citation graph:")
-                if do_expand_refs:
-                    click.echo(
-                        f"  References (papers seeds cite):   {expanded_refs_discovered:,}"
-                    )
-                if do_expand_cites:
-                    click.echo(
-                        f"  Citations (papers citing seeds):  {expanded_cites_discovered:,}"
-                    )
-                if duplicates > 0:
-                    click.echo(f"  Duplicates removed:               {duplicates:,}")
-                click.echo(f"  Unique papers to look up:         {total_unique:,}")
-
-                timing["expansion"] = time.monotonic() - t_start
-
-                # Citation and reference records carry PMIDs, not PMCIDs;
-                # look them up in batches
-                t_lookup_start = time.monotonic()
-                click.echo("\nLooking up PMCIDs...")
-                resolution = resolve_expanded_pmcids(
-                    client,
-                    expansion_result.all_papers,
-                    exclude={normalize_pmcid(s.pmcid or "") for s in seeds},
-                )
-                ref_pmcids = resolution.by_direction.get("references", [])
-                cite_pmcids = resolution.by_direction.get("citations", [])
-                refs_no_pmcid = resolution.without_pmcid.get("references", 0)
-                cites_no_pmcid = resolution.without_pmcid.get("citations", 0)
-
-                timing["lookup"] = time.monotonic() - t_lookup_start
-
-                # Show PMCID lookup results
-                click.echo("\nPMCID lookup results:")
-                if do_expand_refs:
-                    click.echo(
-                        f"  References: {len(ref_pmcids):,} downloadable, "
-                        f"{refs_no_pmcid:,} without full-text"
-                    )
-                if do_expand_cites:
-                    click.echo(
-                        f"  Citations:  {len(cite_pmcids):,} downloadable, "
-                        f"{cites_no_pmcid:,} without full-text"
-                    )
-                if resolution.lookup_failed:
-                    expansion_complete = False
-                    click.echo(
-                        f"  ⚠ {resolution.lookup_failed:,} papers left out "
-                        "because their PMID lookup failed"
-                    )
-
-                # Combine and download
-                all_expanded_pmcids = resolution.pmcids
-
-                if all_expanded_pmcids:
-                    click.echo(
-                        f"\nFetching {len(all_expanded_pmcids):,} expanded papers..."
-                    )
-
-                    exp_progress_bar = None
-
-                    def exp_progress_cb(
-                        pmcid_str: str, current: int, total: int
-                    ) -> None:
-                        nonlocal exp_progress_bar
-                        if exp_progress_bar is None:
-                            exp_progress_bar = click.progressbar(
-                                length=total,
-                                label="Downloading expanded",
-                                show_pos=True,
-                                show_percent=True,
-                            )
-                            exp_progress_bar.__enter__()
-                        exp_progress_bar.update(1)
-
-                    try:
-                        exp_stats = fetch_europepmc(
-                            pmcids=all_expanded_pmcids,
-                            output_dir=out,
-                            workspace=ws,
-                            open_access_only=not include_non_oa,
-                            verbose=verbose,
-                            progress_callback=exp_progress_cb,
-                            resume=resume,
-                            email=resolved_email,
-                            api_key=resolved_api_key,
-                            # Its own checkpoint, so it doesn't overwrite
-                            # the seeds' or those of `text-fetch fetch`
-                            checkpoint_name="europepmc-command-expanded",
-                        )
-                    finally:
-                        if exp_progress_bar is not None:
-                            exp_progress_bar.__exit__(None, None, None)
-
-                    if exp_stats.get("errors") or exp_stats.get("unfinished"):
-                        expansion_complete = False
-                    stats["expanded_fetched"] = exp_stats["fetched"]
-                    stats["expanded_valid"] = exp_stats["valid"]
-                    stats["expanded_errors"] = exp_stats["errors"]
-                    stats["expanded_duplicates"] = exp_stats.get(
-                        "duplicates_skipped", 0
-                    )
-
-                    # Track counts for summary
-                    expanded_refs_downloaded = len(ref_pmcids)
-                    expanded_cites_downloaded = len(cite_pmcids)
-
-                    click.echo(f"\nDownloaded: {exp_stats['fetched']:,}")
-                    click.echo(f"  Valid:      {exp_stats['valid']:,}")
-                    if exp_stats.get("errors", 0) > 0:
-                        click.echo(f"  Errors:     {exp_stats['errors']:,}")
-                    if exp_stats.get("duplicates_skipped"):
-                        click.echo(f"  Duplicates: {exp_stats['duplicates_skipped']:,}")
-
-                    timing["expanded"] = (
-                        time.monotonic() - t_start - timing.get("expansion", 0)
-                    )
-
-    timing["total"] = time.monotonic() - t_start
-
-    # A search whose seeds and expanded papers are all done sets the date
-    # the next --update starts from
-    seeds_complete = not (
-        stats.get("search_error") or stats.get("errors") or stats.get("unfinished")
-    )
-    if ws and expanding and not pmcid and seeds_complete and expansion_complete:
-        ws.update_source_record(
-            "europepmc",
-            stats["fetched"] + stats.get("expanded_fetched", 0),
-            searched_at=searched_at,
-        )
-
-    # ==========================================================================
     # RECORD SEARCH IN WORKSPACE
     # ==========================================================================
     if ws:
@@ -670,42 +424,14 @@ def europepmc_fetch(
     click.echo("CORPUS SUMMARY")
     click.echo("=" * 50)
 
-    seed_valid = stats["valid"]
-    total_corpus = seed_valid
-
-    click.echo(f"\nSeeds:      {seed_valid:,} papers")
-
-    if expansion_result and expansion_result.total_expanded > 0:
-        exp_valid = stats.get("expanded_valid", 0)
-        total_corpus += exp_valid
-
-        if do_expand_refs and expanded_refs_discovered > 0:
-            click.echo(
-                f"References: {expanded_refs_downloaded:,} papers "
-                f"(from {expanded_refs_discovered:,} discovered)"
-            )
-        if do_expand_cites and expanded_cites_discovered > 0:
-            click.echo(
-                f"Citations:  {expanded_cites_downloaded:,} papers "
-                f"(from {expanded_cites_discovered:,} discovered)"
-            )
-
-    click.echo("-" * 30)
-    click.echo(f"TOTAL:      {total_corpus:,} papers")
-
-    # Display timing
-    click.echo("\nTiming:")
-    if "seeds" in timing:
-        click.echo(f"  Seed download:      {_format_duration(timing['seeds'])}")
-    if "expansion" in timing:
-        exp_time = timing["expansion"] - timing.get("seeds", 0)
-        click.echo(f"  Citation expansion: {_format_duration(exp_time)}")
-    if "lookup" in timing:
-        click.echo(f"  PMCID lookup:       {_format_duration(timing['lookup'])}")
-    if "expanded" in timing:
-        click.echo(f"  Expanded download:  {_format_duration(timing['expanded'])}")
-    click.echo("  ─────────────────────")
-    click.echo(f"  Total:              {_format_duration(timing.get('total', 0))}")
+    click.echo(f"Seeds:      {stats['valid']:,} valid papers")
+    if expanded:
+        click.echo(f"Expanded:   {stats['expanded_valid']:,} valid papers")
+        if stats["expanded_errors"]:
+            click.echo(f"  Errors: {stats['expanded_errors']:,}")
+    total = stats["valid"] + stats.get("expanded_valid", 0)
+    click.echo(f"TOTAL:      {total:,} papers")
+    click.echo(f"Time: {_format_duration(time.monotonic() - start)}")
 
     if ws:
         click.echo(f"\nWorkspace: {ws.path}")
@@ -745,7 +471,53 @@ def _format_duration(seconds: float) -> str:
     return f"{hours}:{mins:02d}:{secs:02d}"
 
 
-def _display_expansion_report(result: ExpansionResult) -> None:
+def _report_expansion(plan: ExpansionPlan, output_dir: Path) -> None:
+    """Report the citation graph and save its metadata for unattended runs."""
+    stats = plan.stats
+    graph = stats.get("expansion_stats", {})
+    lookup = stats.get("pmcid_lookup", {})
+    failed = graph.get("lookup_failed", 0)
+    if failed:
+        click.echo(
+            f"  ⚠ {failed:,} citation/reference lists failed to load in full; some papers may be missing"
+        )
+    if lookup.get("lookup_failed"):
+        click.echo(
+            f"  ⚠ {lookup['lookup_failed']:,} papers left out because their PMID lookup failed"
+        )
+    for direction in ("references", "citations"):
+        if plan.expansion_config.get(f"expand_{direction}"):
+            available = lookup.get("downloadable_by_direction", {}).get(direction, 0)
+            unavailable = lookup.get("without_pmcid_by_direction", {}).get(direction, 0)
+            click.echo(
+                f"{direction.title()}: {graph.get(f'{direction}_found', 0):,} discovered, "
+                f"{available:,} downloadable, {unavailable:,} without full-text"
+            )
+    manifest = {
+        "expansion_config": {
+            key: plan.expansion_config.get(key)
+            for key in (
+                "expand_references",
+                "expand_citations",
+                "depth",
+                "max_expansion",
+            )
+        },
+        "seed_coverage": stats.get("seed_coverage", {}),
+        "expansion_stats": graph,
+        "id_issues": {
+            "no_id_count": stats.get("no_id_count", 0),
+            "lookup_failed_count": failed,
+        },
+        "layers": stats.get("layers", []),
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "expansion_manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+
+
+def _display_expansion_report(plan: ExpansionPlan) -> None:
     """Display dry-run expansion report."""
 
     click.echo("\n" + "=" * 60)
@@ -753,7 +525,7 @@ def _display_expansion_report(result: ExpansionResult) -> None:
     click.echo("=" * 60)
 
     # Seed coverage
-    sc = result.seed_coverage
+    sc = plan.stats.get("seed_coverage", {})
     click.echo("\nSEED COVERAGE:")
     click.echo(f"  Total seeds found:        {sc.get('total_seeds', 0):>6}")
     click.echo(
@@ -771,7 +543,7 @@ def _display_expansion_report(result: ExpansionResult) -> None:
     )
 
     # Expansion stats
-    es = result.expansion_stats
+    es = plan.stats.get("expansion_stats", {})
     click.echo("\nEXPANSION RESULTS:")
     click.echo(f"  References found:         {es.get('references_found', 0):>6}")
     click.echo(f"  Citations found:          {es.get('citations_found', 0):>6}")
@@ -779,8 +551,8 @@ def _display_expansion_report(result: ExpansionResult) -> None:
     click.echo(f"  Duplicates skipped:       {es.get('duplicates_skipped', 0):>6}")
 
     # ID issues
-    no_id_count = len(result.id_issues.get("no_id", []))
-    lookup_failed = len(result.id_issues.get("lookup_failed", []))
+    no_id_count = plan.stats.get("no_id_count", 0)
+    lookup_failed = es.get("lookup_failed", 0)
     if no_id_count > 0 or lookup_failed > 0:
         click.echo("\nID ISSUES:")
         if no_id_count > 0:
@@ -790,7 +562,7 @@ def _display_expansion_report(result: ExpansionResult) -> None:
 
     # Layers
     click.echo("\nLAYERS:")
-    for layer in result.layers:
+    for layer in plan.stats.get("layers", []):
         depth = layer.get("depth", 0)
         ltype = layer.get("type", "")
         count = layer.get("count", 0)

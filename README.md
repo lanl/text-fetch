@@ -276,35 +276,29 @@ uv run text-fetch medrxiv fetch --days 30 --workspace ./my-corpus --update
 
 ### ChemRxiv
 
-Fetch preprints from ChemRxiv (requires GROBID - no native JATS available):
+Search ChemRxiv registrations in Crossref by bibliographic terms and inclusive
+posting dates. Start GROBID to convert downloaded PDFs to JATS.
 
 ```bash
-# Start GROBID (requires Docker)
 ./scripts/start_grobid.sh
 
-# Search by term
-uv run text-fetch chemrxiv fetch --term "catalysis" --out ./output
+# Find an X-ray microscopy preprint by term and posting date
+uv run text-fetch chemrxiv fetch --term chemomechanical --date-from 2026-05-08 --date-to 2026-05-08 --out ./output
 
-# Filter by category
-uv run text-fetch chemrxiv fetch --category organic_chemistry --out ./output
+# Fetch the same version by DOI or its ChemRxiv article URL
+uv run text-fetch chemrxiv fetch --item-id 10.26434/chemrxiv.15002900/v1 --out ./output
 
-# Date range
-uv run text-fetch chemrxiv fetch --date-from 2024-01-01 --date-to 2024-12-31 --out ./output
-
-# Specific item IDs
-uv run text-fetch chemrxiv fetch --item-id item_2024-abc123 --out ./output
-
-# Combined filters
-uv run text-fetch chemrxiv fetch --term "synthesis" --category organic_chemistry --max-results 50 --out ./output
-
-# Resume interrupted fetch
-uv run text-fetch chemrxiv fetch --term "catalysis" --out ./output --resume
-
-# Update mode: fetch only new papers since last fetch
-uv run text-fetch chemrxiv fetch --term "catalysis" --workspace ./my-corpus --update
+# Resume an interrupted search or update an existing corpus
+uv run text-fetch chemrxiv fetch --term catalysis --out ./output --resume
+uv run text-fetch chemrxiv fetch --term catalysis --workspace ./my-corpus --out ./output --update
 ```
 
-**Categories:** See `CHEMRXIV_CATEGORIES` in the code for all 22 supported categories (e.g., `organic_chemistry`, `inorganic_chemistry`, `biochemistry`, `catalysis`).
+Crossref supplies DOI versions, bibliographic metadata, and publisher file links.
+It does not expose ChemRxiv category filters or the old Engage platform's opaque
+article IDs. Use the DOI for those articles. When the publisher PDF is unavailable,
+text-fetch checks open repository locations from OpenAlex. It accepts a mirror
+whose own record identifies the exact version DOI and links to the PDF.
+A paper without a downloadable PDF is reported as an error.
 
 ### Europe PMC
 
@@ -519,7 +513,7 @@ Process local PDFs via GROBID and convert to JATS XML:
 ./scripts/start_grobid.sh
 
 # Process PDFs
-uv run text-fetch pdf ./Manuscripts --out ./output
+uv run text-fetch pdf batch --dir ./Manuscripts --out ./output
 ```
 
 #### OCR Support for Scanned PDFs
@@ -533,6 +527,22 @@ For scanned or image-based PDFs, you need the **full GROBID image** with Tessera
 # Process scanned PDFs
 uv run text-fetch pdf batch --dir ./Manuscripts --out ./output --ocr
 ```
+
+The TEI cache keeps separate entries for full text, header-only extraction, and
+each mode with OCR. You can rerun the same PDFs with `--ocr` or switch from
+`--header-only` to full text. The batch updates the existing JATS article and
+moves it between `valid/` and `incomplete/` when its classification changes.
+Workspaces continue to skip a DOI owned by another PDF or source.
+New JATS files use the full PDF digest. To update an older short-hash JATS
+file, text-fetch checks the original PDF digest in workspace search records
+or its DOI index. A matching indexed DOI can also identify a single legacy
+input. If ownership is unclear, the batch preserves the older article and
+saves the new extraction under its full digest.
+
+Older `<stem>.<hash>.tei.xml` files do not record how GROBID extracted them.
+If you know their original settings, add `--legacy-tei-mode fulltext`,
+`fulltext-ocr`, `header`, or `header-ocr` on the matching batch run. It can
+reuse those TEI files offline and saves mode-specific copies for future runs.
 
 **Important:** The `--ocr` flag **requires** the full GROBID image (`grobid:X.X.X-full`). 
 If you use `--ocr` with the standard GROBID image (`grobid:X.X.X-crf`), you will get an error:
@@ -823,10 +833,10 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
 - **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. With citation expansion, `text-fetch fetch --resume` also reuses the saved expansion plan instead of expanding again.
-- **Per-source tracking** - Each source keeps the date of its last complete fetch: the search succeeded and every paper it found was saved. A failed or partly failed fetch keeps the earlier date, so the next update tries again.
-- **Selection by availability** - `--update` fetches what became available since that date, not what was published since then: Europe PMC goes by when it received the full text, and arXiv, bioRxiv, medRxiv and ChemRxiv by posting date. No PubMed date says when PMC received the full text, so PMC repeats the whole search and skips the papers already in the workspace. With citation expansion, an update expands only from the new seeds, so it doesn't find new papers that cite seeds fetched earlier; a fetch without `--update` does.
-- **Config validation** - Changing search criteria resets the checkpoint
-- **Workspace integration** - `--update` requires `--workspace` for date tracking. `workspace update` repeats each source's most recent search, including searches made with `text-fetch fetch`. `workspace clear` forgets the dates, so the next update repeats each search in full.
+- **Search dates** — Each distinct search keeps its own completion date. Europe PMC filters on full-text availability, and the preprint sources filter on posting date. Each update starts seven days early to catch late indexing. PMC repeats the original search because PubMed does not expose the full-text availability date.
+- **Result limits** — A search that leaves matches beyond the result limit keeps its earlier date. Raise the limit or use an unlimited search to include the remaining papers. A citation expansion that exhausts its expansion budget also keeps its earlier date.
+- **Citation expansion** — Updates retry seeds with failed citation or identifier lookups alongside the new seeds. To discover new citations to older, successfully expanded seeds, repeat the search without `--update`. Fetching an explicit plan or ID list leaves search dates alone.
+- **Workspace history** — `workspace update` replays every distinct recorded search, including searches made with `text-fetch fetch`. The first update of a workspace created with source-wide dates replays each search in full. `workspace clear` resets these dates.
 
 ### Workflow 8: Citation Expansion from Seed Papers (v0.3.0)
 
@@ -888,12 +898,15 @@ uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" \
 **Output structure with expansion:**
 ```
 output/
+├── .expansion_plan.json      # Seed and expanded PMCIDs for --resume
 ├── valid/                    # Seed and expanded papers that pass validation
 ├── incomplete/               # Seed and expanded papers that don't
 └── expansion_manifest.json   # Expansion metadata
 ```
 
 `text-fetch fetch --expand` saves the same papers in `output/europepmc/valid/` and `output/europepmc/incomplete/`, with a `manifest.json` for the whole run.
+
+If `europepmc fetch --expand` is interrupted, repeat the command with `--resume`. It loads the saved plan for the same search and expansion settings, skips the citation and reference requests, and fetches the remaining papers. With `--workspace`, the plan and download checkpoints live in the workspace.
 
 **Expansion manifest includes:**
 - `expansion_config` - Options used for expansion
@@ -945,7 +958,7 @@ This will:
 
 ### Workflow 9: Create Tarball from Existing Files (v0.2.5)
 
-Create tarballs from existing JATS files without re-running a fetch:
+Create tarballs from existing JATS files without re-running a fetch. The archive puts each selected file at its root and names the optional CSV `metadata.csv`. If two names match after Unicode normalization and case folding, the command reports both paths and keeps any existing archive.
 
 ```bash
 # Scenario 1: Forgot to use --tarball during fetch

@@ -162,6 +162,41 @@ def test_concurrent_tarball_only_writers_keep_the_losing_input(
 class TestCreateJatsTarball:
     """Tests for create_jats_tarball function."""
 
+    @pytest.mark.parametrize("layout", ["jats", "flat"])
+    @pytest.mark.parametrize("alias", ["same-path", "hard-link", "symbolic-link"])
+    @pytest.mark.parametrize("sidecar", [False, True], ids=["article", "sidecar"])
+    def test_destination_must_not_alias_an_input(
+        self, tmp_path, layout, alias, sidecar
+    ):
+        articles = tmp_path / "valid"
+        articles.mkdir()
+        xml = articles / "PMC1.xml"
+        xml.write_bytes(b"<article>Only copy</article>")
+        metadata = tmp_path / ("manifest.json" if layout == "jats" else "notes.csv")
+        metadata.write_bytes(b"{}" if layout == "jats" else b"title\nOnly copy\n")
+        source = metadata if sidecar else xml
+        original = source.read_bytes()
+        destination = tmp_path / "alias.tar.gz"
+        if alias == "same-path":
+            destination = source
+        elif alias == "hard-link":
+            destination.hardlink_to(source)
+        else:
+            try:
+                destination.symlink_to(source)
+            except OSError as exc:
+                pytest.skip(f"Symlinks unavailable: {exc}")
+
+        with pytest.raises(ValueError, match="Archive destination") as error:
+            if layout == "jats":
+                create_jats_tarball(tmp_path, destination)
+            else:
+                create_tarball_from_files([xml], destination, csv_path=metadata)
+
+        assert str(source) in str(error.value)
+        assert source.read_bytes() == destination.read_bytes() == original
+        assert destination.samefile(source)
+
     def test_basic_tarball_creation(
         self, sample_output_dir: Path, tmp_path: Path
     ) -> None:
@@ -773,6 +808,38 @@ class TestValidateAndCollectStats:
 class TestCreateTarballFromFiles:
     """Tests for create_tarball_from_files function."""
 
+    @pytest.mark.parametrize("link_type", ["symbolic", "hard"])
+    def test_linked_inputs_are_self_contained(self, tmp_path, link_type):
+        papers = tmp_path / "inputs"
+        papers.mkdir()
+        source = papers / "source.xml"
+        source.write_text(VALID_JATS)
+        alias = tmp_path / "alias.xml"
+        if link_type == "hard":
+            alias.hardlink_to(source)
+        else:
+            try:
+                alias.symlink_to(source)
+            except OSError as exc:
+                pytest.skip(f"Symlinks unavailable: {exc}")
+        archive = tmp_path / "corpus.tar.gz"
+        create_tarball_from_files([source, alias], archive)
+        with tarfile.open(archive) as tar:
+            for member in (source.name, alias.name):
+                assert tar.getmember(member).isfile()
+                assert tar.extractfile(member).read() == source.read_bytes()
+
+    def test_rejects_member_named_like_metadata_sidecar(self, tmp_path):
+        selected = tmp_path / "metadata.csv"
+        sidecar = tmp_path / "source.csv"
+        selected.write_text("selected article")
+        sidecar.write_text("title\nPaper\n")
+        output = tmp_path / "out.tar"
+        with pytest.raises(ValueError, match="conflicting inputs") as error:
+            create_tarball_from_files([selected], output, csv_path=sidecar)
+        assert str(selected) in str(error.value) and str(sidecar) in str(error.value)
+        assert not output.exists()
+
     def test_basic_tarball(self, tmp_path: Path) -> None:
         """Test basic tarball creation."""
         xml1 = tmp_path / "file1.xml"
@@ -1015,6 +1082,156 @@ class TestTarballCreateCLI:
         with tarfile.open(output, "r:bz2") as tar:
             assert tar.extractfile("valid/PMC123.xml").read() == xml.read_bytes()
         assert read_tarball_provenance(output)[0]["workspace"] == "library"
+
+    def test_create_rejects_output_linked_to_csv(self, cli_runner, tmp_path):
+        (tmp_path / "paper.xml").write_text(VALID_JATS)
+        metadata = tmp_path / "source.csv"
+        metadata.write_text("title\nPaper\n")
+        output = tmp_path / "export.tar.gz"
+        output.hardlink_to(metadata)
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(tmp_path),
+                "--csv",
+                str(metadata),
+                "-o",
+                str(output),
+            ],
+        )
+        assert result.exit_code == 1
+        assert str(metadata) in result.output
+        assert output.samefile(metadata)
+        assert output.read_text() == "title\nPaper\n"
+
+    @pytest.mark.parametrize("destination_name", ["valid/PMC1.xml", "export.tar.gz"])
+    def test_workspace_build_rejects_input_destination(
+        self, cli_runner, tmp_path, destination_name
+    ):
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "library")
+        xml = ws.path / "valid" / "PMC1.xml"
+        xml.write_bytes(VALID_JATS.encode())
+        destination = ws.path / destination_name
+        if destination != xml:
+            destination.hardlink_to(xml)
+
+        result = cli_runner.invoke(
+            cli, ["workspace", "build", str(ws.path), "--tarball", destination_name]
+        )
+
+        assert result.exit_code == 1
+        assert str(xml) in result.output
+        assert xml.read_bytes() == VALID_JATS.encode()
+        assert destination.samefile(xml)
+
+    @pytest.mark.parametrize(
+        "target",
+        [".text-fetch/workspace.json", "incomplete/draft.xml", ".expansion_plan.json"],
+    )
+    @pytest.mark.parametrize("link", ["direct", "hard", "symbolic", "linked-input"])
+    def test_workspace_build_protects_metadata_and_excluded_articles(
+        self, cli_runner, tmp_path, target, link
+    ):
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.init(tmp_path / "ws")
+        ws.add_file(
+            "<article>Draft</article>", "10.1234/draft", "pmc", "s", False, "draft.xml"
+        )
+        source = ws.path / target
+        if target == ".expansion_plan.json":
+            source.write_text('{"seed_pmcids": ["PMC1"]}', encoding="utf-8")
+        original = source.read_bytes()
+        destination = source
+        if link != "direct":
+            destination = tmp_path / "alias.tar.gz"
+            if link == "hard":
+                destination.hardlink_to(source)
+            else:
+                try:
+                    if link == "linked-input":
+                        source.rename(destination)
+                        source.symlink_to(destination)
+                    else:
+                        destination.symlink_to(source)
+                except OSError as exc:
+                    pytest.skip(f"Symlinks unavailable: {exc}")
+
+        result = cli_runner.invoke(
+            cli, ["workspace", "build", str(ws.path), "--tarball", str(destination)]
+        )
+        assert result.exit_code == 1
+        assert str(destination) in result.output
+        assert destination.samefile(source)
+        assert source.read_bytes() == original
+        assert Workspace.load(ws.path).has_doi("10.1234/draft")
+
+    @pytest.mark.parametrize("recursive", [False, True])
+    def test_rejects_conflicting_member_names(self, cli_runner, tmp_path, recursive):
+        first = tmp_path / "valid" / "paper.xml"
+        second = tmp_path / "incomplete" / "paper.xml"
+        for article in (first, second):
+            article.parent.mkdir()
+            article.write_text(
+                VALID_JATS.replace("Test Article Title", article.parent.name)
+            )
+        output = tmp_path / "archive.tar.gz"
+        create_tarball_from_files([first], output)
+        previous = output.read_bytes()
+        args = (
+            ["-d", str(tmp_path), "--recursive"]
+            if recursive
+            else ["-d", str(first.parent), "-d", str(second.parent)]
+        )
+
+        result = cli_runner.invoke(
+            cli, ["tarball", "create", *args, "--include-incomplete", "-o", str(output)]
+        )
+
+        assert result.exit_code == 1
+        assert str(first) in result.output and str(second) in result.output
+        assert output.read_bytes() == previous
+        with tarfile.open(output) as archive:
+            assert archive.getnames() == ["paper.xml"]
+            assert archive.extractfile("paper.xml").read() == first.read_bytes()
+
+    @pytest.mark.parametrize(
+        ("first_name", "second_name"),
+        [("Paper.xml", "paper.xml"), ("café.xml", "cafe\u0301.xml")],
+    )
+    def test_member_names_must_be_distinct_on_mac_and_windows(
+        self, cli_runner, tmp_path, first_name, second_name
+    ):
+        inputs = []
+        for directory, name in (("a", first_name), ("b", second_name)):
+            path = tmp_path / directory / name
+            path.parent.mkdir()
+            path.write_text(VALID_JATS)
+            inputs.append(path)
+        output = tmp_path / "corpus.tar.gz"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "tarball",
+                "create",
+                "-d",
+                str(inputs[0].parent),
+                "-d",
+                str(inputs[1].parent),
+                "-o",
+                str(output),
+            ],
+        )
+        assert result.exit_code == 1
+        assert "conflicting inputs" in result.output
+        for path in inputs:
+            assert str(path.parent) in result.output
+        assert not output.exists()
 
     def test_tarball_create_multiple_dirs(
         self, cli_runner: CliRunner, tmp_path: Path

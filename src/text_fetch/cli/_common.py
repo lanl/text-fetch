@@ -76,7 +76,10 @@ def handle_tarball_creation(
         with staged_tarball(tarball_path) as staged:
             previous_articles = existing_archive_articles(tarball_path)
             tarball_stats = create_jats_tarball(
-                out_path, staged, include_incomplete=cleanup_sources is not None
+                out_path,
+                staged,
+                include_incomplete=cleanup_sources is not None,
+                publish_path=tarball_path,
             )
             if not tarball_stats["files_included"] and tarball_path.exists():
                 raise ValueError(
@@ -96,10 +99,6 @@ def handle_tarball_creation(
                     tarball_stats["files_included"],
                     previous_articles,
                 )
-                if tarball_path.resolve() in verified:
-                    raise ValueError(
-                        f"Archive destination is an input article: {tarball_path}"
-                    )
     except Exception as exc:
         raise click.ClickException(f"Failed to create tarball: {exc}") from exc
 

@@ -59,6 +59,11 @@ def pdf(ctx: click.Context) -> None:
     help="Cache TEI XML files",
 )
 @click.option(
+    "--legacy-tei-mode",
+    type=click.Choice(["fulltext", "fulltext-ocr", "header", "header-ocr"]),
+    help="Reuse older unmarked TEI caches created with this extraction mode.",
+)
+@click.option(
     "--resolve-ncbi",
     is_flag=True,
     help="Resolve DOIs to PMID/PMCID via NCBI",
@@ -103,6 +108,7 @@ def pdf_batch(
     xslt_path: str | None,
     prefer_fulltext: bool,
     save_tei: bool,
+    legacy_tei_mode: str | None,
     resolve_ncbi: bool,
     email: str | None,
     api_key: str | None,
@@ -186,6 +192,7 @@ def pdf_batch(
         xslt_path=resolved_xslt,
         prefer_fulltext=prefer_fulltext,
         save_tei=save_tei,
+        legacy_tei_mode=legacy_tei_mode,
         resolve_ncbi=resolve_ncbi,
         email=email,
         api_key=api_key,

@@ -2766,7 +2766,7 @@ class TestFetchEuropepmcUpdate:
         from text_fetch.workspace import Workspace
 
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": query})
         search = requests_mock.get(SEARCH_URL, json=self._results())
 
         stats = fetch_europepmc(
@@ -2774,7 +2774,7 @@ class TestFetchEuropepmcUpdate:
         )
 
         sent = parse_qs(urlsplit(search.last_request.url).query)["query"]
-        assert sent == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert sent == [f"({query}) AND FT_CDATE:[2025-05-25 TO *]"]
         assert stats["errors"] == 0
 
     def test_skipped_papers_keep_the_update_date(
@@ -2784,7 +2784,7 @@ class TestFetchEuropepmcUpdate:
         from text_fetch.workspace import Workspace
 
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
         requests_mock.get(SEARCH_URL, json=self._results("PMC1", "PMC2"))
 
         stats = fetch_europepmc(query="x", workspace=ws, update=True)
@@ -2843,7 +2843,7 @@ class TestFetchEuropepmcUpdate:
 
         monkeypatch.setattr(FetchCheckpoint, "should_save", lambda self: True)
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
         requests_mock.get(SEARCH_URL, json=self._results("PMC1", "PMC2"))
         downloads: list[str] = []
         interrupt = ["PMC2"]

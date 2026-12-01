@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -951,6 +952,50 @@ class TestWorkspaceUpdateCLI:
     def _update(self, ws_path: Path, *options: str):
         return self._invoke("workspace", "update", str(ws_path), *options)
 
+    def test_update_repeats_distinct_queries_with_their_own_dates(
+        self, tmp_path, requests_mock, set_update_date
+    ):
+        epmc = _EuropePMC(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        for query, day in [("alpha", "2025-06-10"), ("beta", "2025-06-20")]:
+            set_update_date(ws, "europepmc", day, {"query": query})
+            ws.record_search({"source": "europepmc", "query": query}, "fetch", {})
+        ws.record_search(
+            {"source": "europepmc", "query": "alpha"}, "fetch --update", {}
+        )
+        ws.record_search({"source": "europepmc", "pmcids": ["PMC1"]}, "fetch by ID", {})
+
+        result = self._update(ws.path, "--email", "a@b.org")
+
+        assert result.exit_code == 0, result.output
+        assert sorted(epmc.queries) == [
+            "(alpha) AND FT_CDATE:[2025-06-03 TO *]",
+            "(beta) AND FT_CDATE:[2025-06-13 TO *]",
+        ]
+        assert epmc.downloads == ["PMC1"]
+
+    def test_update_keeps_date_until_all_matches_fit(
+        self, tmp_path, requests_mock, set_update_date
+    ):
+        from text_fetch.europepmc import fetch_europepmc
+
+        epmc = _EuropePMC(requests_mock)
+        epmc.found = ["PMC1", "PMC2"]
+        ws = Workspace.init(tmp_path / "ws")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
+        options = dict(query="x", email="a@b.org", workspace=ws, update=True)
+
+        first = fetch_europepmc(**options, max_results=1)
+        assert first["articles_found"] == 1
+        assert ws.get_last_fetch_date("europepmc") == "2025-06-01"
+        assert epmc.downloads == ["PMC1"]
+
+        second = fetch_europepmc(**options, max_results=2)
+        assert second["articles_found"] == 2
+        assert epmc.queries == ["(x) AND FT_CDATE:[2025-05-25 TO *]"] * 2
+        assert epmc.downloads == ["PMC1", "PMC2"]
+        assert ws.get_last_fetch_date("europepmc") > "2025-06-01"
+
     def test_updates_a_workspace_built_by_fetch(
         self, tmp_path: Path, requests_mock
     ) -> None:
@@ -971,7 +1016,7 @@ class TestWorkspaceUpdateCLI:
             "a@b.org",
         )
         assert first.exit_code == 0, first.output
-        since = Workspace.load(ws_path).get_last_fetch_date("europepmc")
+        since = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
         query = SearchConfig.from_json(config).to_europepmc_query()
         # The record holds the search, so the file isn't needed
         config.unlink()
@@ -1036,7 +1081,9 @@ class TestWorkspaceUpdateCLI:
 
         assert result.exit_code == 0, result.output
         query = SearchConfig.from_json(config).to_europepmc_query()
-        assert epmc.queries == [f"({query}) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert epmc.queries == [
+            query
+        ]  # Legacy source-wide date has no search identity.
         assert epmc.downloads == ["PMC1"]
 
     def test_europepmc_search_downloads_with_the_email(
@@ -1045,7 +1092,14 @@ class TestWorkspaceUpdateCLI:
         """Europe PMC full text comes from NCBI, which needs the email."""
         epmc = _EuropePMC(requests_mock)
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(
+            ws,
+            "europepmc",
+            "2025-06-01",
+            {
+                "query": 'AUTH:"smith j" AND FIRST_PDATE:[2020-01-01 TO *] AND OPEN_ACCESS:Y AND HAS_FT:Y'
+            },
+        )
         search = {
             "source": "europepmc",
             "query": None,
@@ -1064,7 +1118,7 @@ class TestWorkspaceUpdateCLI:
         assert result.exit_code == 0, result.output
         assert epmc.queries == [
             '(AUTH:"smith j" AND FIRST_PDATE:[2020-01-01 TO *] AND OPEN_ACCESS:Y '
-            "AND HAS_FT:Y) AND FT_CDATE:[2025-06-01 TO *]"
+            "AND HAS_FT:Y) AND FT_CDATE:[2025-05-25 TO *]"
         ]
         assert epmc.downloads == ["PMC1"]
 
@@ -1077,7 +1131,7 @@ class TestWorkspaceUpdateCLI:
         """
         epmc = _EuropePMC(requests_mock)
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
         ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
         ws.record_search(
             {"source": "europepmc", "query": None, "pmcids": ["PMC5"]}, "cmd", {}
@@ -1086,29 +1140,24 @@ class TestWorkspaceUpdateCLI:
         result = self._update(ws.path, "--email", "a@b.org")
 
         assert result.exit_code == 0, result.output
-        assert epmc.queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert epmc.queries == ["(x) AND FT_CDATE:[2025-05-25 TO *]"]
 
-    def test_expansion_search_keeps_the_update_date(
-        self, tmp_path: Path, requests_mock, set_update_date
+    def test_workspace_update_repeats_direct_expansion(
+        self, tmp_path: Path, expansion_apis
     ) -> None:
-        """The expansion of `europepmc fetch --expand` isn't repeated here.
-
-        So the date stays, and a later `europepmc fetch --expand --update`
-        still expands the seeds this update fetched.
-        """
-        epmc = _EuropePMC(requests_mock)
+        apis = expansion_apis()
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
-        search = {"source": "europepmc", "query": "x", "expand_citations": True}
-        ws.record_search(search, "text-fetch europepmc fetch", {})
+        ws.record_search(
+            {"source": "europepmc", "query": "x", "expand_references": True},
+            "text-fetch europepmc fetch",
+            {},
+        )
 
         result = self._update(ws.path, "--email", "a@b.org")
 
         assert result.exit_code == 0, result.output
-        assert epmc.downloads == ["PMC1"]
-        assert "expansion isn't repeated" in result.output
-        workspace = Workspace.load(ws.path)
-        assert workspace.get_last_fetch_date("europepmc") == "2025-06-01"
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        assert Workspace.load(ws.path).get_last_fetch_date("europepmc") is not None
 
     def test_fetch_record_without_its_search_is_skipped(
         self, tmp_path: Path, requests_mock, set_update_date
@@ -1117,7 +1166,7 @@ class TestWorkspaceUpdateCLI:
         repeated, so an older search for the source is used instead."""
         epmc = _EuropePMC(requests_mock)
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
         ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
         ws.record_search(
             {"source": "unified", "config_file": None, "sources": ["europepmc"]},
@@ -1128,7 +1177,7 @@ class TestWorkspaceUpdateCLI:
         result = self._update(ws.path, "--email", "a@b.org")
 
         assert result.exit_code == 0, result.output
-        assert epmc.queries == ["(x) AND FT_CDATE:[2025-06-01 TO *]"]
+        assert epmc.queries == ["(x) AND FT_CDATE:[2025-05-25 TO *]"]
 
     def test_pmc_search_from_a_config_file(
         self, tmp_path: Path, requests_mock, set_update_date
@@ -1187,7 +1236,7 @@ class TestWorkspaceUpdateCLI:
             *grobid,
         )
         assert first.exit_code == 0, first.output
-        since = Workspace.load(ws_path).get_last_fetch_date("arxiv")
+        since = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
         query = SearchConfig.from_json(config).to_arxiv_query()
         # The record holds the search, so the file isn't needed
         config.unlink()
@@ -1219,7 +1268,7 @@ class TestWorkspaceUpdateCLI:
         """A failed search fails the update and keeps the update date."""
         requests_mock.get(_EPMC_SEARCH, status_code=500)
         ws = Workspace.init(tmp_path / "ws")
-        set_update_date(ws, "europepmc", "2025-06-01")
+        set_update_date(ws, "europepmc", "2025-06-01", {"query": "x"})
         ws.record_search({"source": "europepmc", "query": "x"}, "cmd", {})
 
         result = self._update(ws.path, "--email", "a@b.org")

@@ -23,9 +23,11 @@ import requests
 
 from .checkpoint import (
     FetchCheckpoint,
+    compute_config_hash,
     finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
+    trim_search_results,
 )
 from .common import RateLimiter
 from .europepmc import EuropePMCClient
@@ -633,8 +635,8 @@ def _fetch_preprints(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers posted since the workspace's last complete
-            fetch from this server (requires workspace). A list of ``dois``
+        update: Fetch by posting date with a seven-day overlap after this
+            search's last complete run (requires workspace). A list of ``dois``
             isn't a search, so it is fetched in full and doesn't set the date.
         search_query: Europe PMC author/keyword clauses for preprint discovery.
 
@@ -654,10 +656,19 @@ def _fetch_preprints(
         search_id = None
 
     # Handle update mode - adjust start_date based on last fetch
+    search_key = compute_config_hash(
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "days": days,
+            "category": category,
+            "query": search_query,
+        }
+    )
     effective_start_date = start_date
     effective_days = days
     if update and workspace:
-        last_fetch = workspace.get_last_fetch_date(server)
+        last_fetch = workspace.get_update_since(server, search_key)
         if last_fetch:
             effective_start_date = max(start_date or last_fetch, last_fetch)
             effective_days = None  # Use date range instead of days
@@ -690,9 +701,18 @@ def _fetch_preprints(
 
     # The next update starts from when this search runs
     searched_at = datetime.now(UTC).isoformat()
+    search_limit = max_results + 1 if workspace and max_results else max_results
     try:
         if dois:
             articles = client.get_by_dois([client.normalize_doi(d) for d in dois])
+        elif (
+            update
+            and end_date
+            and effective_start_date
+            and effective_start_date > end_date
+            and effective_start_date != start_date
+        ):
+            articles = []
         elif search_query:
             search_start = effective_start_date
             search_end = end_date
@@ -710,7 +730,7 @@ def _fetch_preprints(
                 end_date=search_end,
                 category=category,
                 days=effective_days,
-                max_results=max_results,
+                max_results=search_limit,
             )
     except requests.RequestException as exc:
         stats["errors"] = 1
@@ -718,6 +738,20 @@ def _fetch_preprints(
         logger.error(stats["search_error"])
         return stats
 
+    limited = not dois and trim_search_results(articles, max_results)
+    # Each extra Europe PMC candidate requires a separate server DOI lookup.
+    # Stop at the requested count and conservatively keep the previous date.
+    if (
+        workspace
+        and not dois
+        and search_query
+        and max_results
+        and len(articles) == max_results
+    ):
+        logger.warning(
+            "Preprint discovery reached its result limit. The workspace update date will stay unchanged."
+        )
+        limited = True
     stats["articles_found"] = len(articles)
 
     if verbose:
@@ -726,7 +760,9 @@ def _fetch_preprints(
     if not articles:
         # A search that found nothing is complete
         if workspace and not dois:
-            workspace.update_source_record(server, 0, searched_at=searched_at)
+            workspace.update_source_record(
+                server, 0, config_hash=search_key, searched_at=searched_at
+            )
         return stats
 
     # Build config for checkpoint
@@ -868,9 +904,9 @@ def _fetch_preprints(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and not dois and stats["errors"] == 0:
+    if workspace and not dois and stats["errors"] == 0 and not limited:
         workspace.update_source_record(
-            server, stats["fetched"], searched_at=searched_at
+            server, stats["fetched"], config_hash=search_key, searched_at=searched_at
         )
 
     if verbose:
@@ -924,8 +960,8 @@ def fetch_biorxiv(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(doi, current, total).
         resume: Resume from checkpoint if available.
-        update: Only fetch papers posted since the workspace's last complete
-            fetch from this server (requires workspace). A list of ``dois``
+        update: Fetch by posting date with a seven-day overlap after this
+            search's last complete run (requires workspace). A list of ``dois``
             isn't a search, so it is fetched in full and doesn't set the date.
         search_query: Europe PMC author/keyword clauses for preprint discovery.
 

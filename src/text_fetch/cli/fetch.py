@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
 from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
+
+if TYPE_CHECKING:
+    from click._termui_impl import ProgressBar
 
 
 @click.command(name="fetch")
@@ -49,10 +53,8 @@ from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 @click.option(
     "--update",
     is_flag=True,
-    help="Only fetch papers that became available since each source's last "
-    "complete fetch (requires workspace). Europe PMC goes by when it received "
-    "the full text, preprint servers by posting date, and PMC skips the papers "
-    "already in the workspace.",
+    help="Repeat each search with a seven-day overlap for late indexing "
+    "(requires workspace). PMC repeats the full search and skips saved IDs.",
 )
 @click.option(
     "--expand-references",
@@ -375,7 +377,7 @@ def unified_fetch_cmd(
 
     # Progress tracking
     current_source: list[str | None] = [None]
-    progress_bar: list[click.progressbar | None] = [None]
+    progress_bar: list[ProgressBar[int] | None] = [None]
 
     # Track current phase for label changes
     current_phase: list[str] = [""]
@@ -421,17 +423,17 @@ def unified_fetch_cmd(
             else:
                 label = f"Fetching {source} (ETA shown)"
 
-            progress_bar[0] = click.progressbar(
+            bar: ProgressBar[int] = click.progressbar(
                 length=total,
                 label=label,
                 show_pos=True,
                 show_percent=True,
             )
-            progress_bar[0].__enter__()
+            progress_bar[0] = bar.__enter__()
 
         if progress_bar[0] is not None:
             # Update length if total changed
-            if hasattr(progress_bar[0], "length") and progress_bar[0].length < total:
+            if (progress_bar[0].length or 0) < total:
                 progress_bar[0].length = total
             progress_bar[0].update(1)
 
@@ -888,7 +890,7 @@ def _handle_from_plan(
             click.echo(f"Using workspace: {ws_path}")
 
     # Progress tracking
-    progress_bar: list[click.progressbar | None] = [None]
+    progress_bar: list[ProgressBar[int] | None] = [None]
     current_phase: list[str] = [""]
 
     def progress_callback(
@@ -902,16 +904,16 @@ def _handle_from_plan(
                 progress_bar[0].__exit__(None, None, None)
             current_phase[0] = phase_key
 
-            progress_bar[0] = click.progressbar(
+            bar: ProgressBar[int] = click.progressbar(
                 length=total,
                 label=f"Fetching {source} (ETA shown)",
                 show_pos=True,
                 show_percent=True,
             )
-            progress_bar[0].__enter__()
+            progress_bar[0] = bar.__enter__()
 
         if progress_bar[0] is not None:
-            if hasattr(progress_bar[0], "length") and progress_bar[0].length < total:
+            if (progress_bar[0].length or 0) < total:
                 progress_bar[0].length = total
             progress_bar[0].update(1)
 
