@@ -257,9 +257,20 @@ class TestUnifiedFetchCommand:
         monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
         monkeypatch.setattr("time.sleep", lambda _: None)
         if source == "chemrxiv":
-            url = f"{ChemrxivClient.BASE_URL}/items?skip="
-            first_url, next_url = url + "0", url + "1"
-            first = {"totalCount": 2, "itemHits": [{"item": {"id": "item_1"}}]}
+            url = f"{ChemrxivClient.BASE_URL}{ChemrxivClient.WORKS}?cursor="
+            first_url, next_url = url + "*", url + "next"
+            first = {
+                "message": {
+                    "total-results": 2,
+                    "next-cursor": "next",
+                    "items": [
+                        {
+                            "DOI": "10.26434/chemrxiv-2024-one",
+                            "posted": {"date-parts": [[2024, 1, 1]]},
+                        }
+                    ],
+                }
+            }
             options = ["--term", "optics"]
         elif source == "europepmc":
             url = f"{EuropePMCClient.BASE_URL}/search?cursorMark="
@@ -1834,16 +1845,13 @@ class TestChemrxivFetchCommand:
     """Tests for chemrxiv fetch command."""
 
     @patch("text_fetch.chemrxiv.fetch_chemrxiv")
-    @patch("text_fetch.chemrxiv.get_category_ids")
     def test_chemrxiv_fetch_by_term(
         self,
-        mock_get_cats: MagicMock,
         mock_fetch: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
     ) -> None:
         """Fetches by search term."""
-        mock_get_cats.return_value = None
         mock_fetch.return_value = {
             "articles_found": 5,
             "pdfs_downloaded": 5,
@@ -1866,7 +1874,8 @@ class TestChemrxivFetchCommand:
                 ],
             )
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
+        assert "1 ChemRxiv item(s) failed" in result.output
 
 
 class TestMedrxivFetchCommand:

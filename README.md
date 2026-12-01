@@ -276,35 +276,29 @@ uv run text-fetch medrxiv fetch --days 30 --workspace ./my-corpus --update
 
 ### ChemRxiv
 
-Fetch preprints from ChemRxiv (requires GROBID - no native JATS available):
+Search ChemRxiv registrations in Crossref by bibliographic terms and inclusive
+posting dates. Start GROBID to convert downloaded PDFs to JATS.
 
 ```bash
-# Start GROBID (requires Docker)
 ./scripts/start_grobid.sh
 
-# Search by term
-uv run text-fetch chemrxiv fetch --term "catalysis" --out ./output
+# Find an X-ray microscopy preprint by term and posting date
+uv run text-fetch chemrxiv fetch --term chemomechanical --date-from 2026-05-08 --date-to 2026-05-08 --out ./output
 
-# Filter by category
-uv run text-fetch chemrxiv fetch --category organic_chemistry --out ./output
+# Fetch the same version by DOI or its ChemRxiv article URL
+uv run text-fetch chemrxiv fetch --item-id 10.26434/chemrxiv.15002900/v1 --out ./output
 
-# Date range
-uv run text-fetch chemrxiv fetch --date-from 2024-01-01 --date-to 2024-12-31 --out ./output
-
-# Specific item IDs
-uv run text-fetch chemrxiv fetch --item-id item_2024-abc123 --out ./output
-
-# Combined filters
-uv run text-fetch chemrxiv fetch --term "synthesis" --category organic_chemistry --max-results 50 --out ./output
-
-# Resume interrupted fetch
-uv run text-fetch chemrxiv fetch --term "catalysis" --out ./output --resume
-
-# Update mode: fetch only new papers since last fetch
-uv run text-fetch chemrxiv fetch --term "catalysis" --workspace ./my-corpus --update
+# Resume an interrupted search or update an existing corpus
+uv run text-fetch chemrxiv fetch --term catalysis --out ./output --resume
+uv run text-fetch chemrxiv fetch --term catalysis --workspace ./my-corpus --out ./output --update
 ```
 
-**Categories:** See `CHEMRXIV_CATEGORIES` in the code for all 22 supported categories (e.g., `organic_chemistry`, `inorganic_chemistry`, `biochemistry`, `catalysis`).
+Crossref supplies DOI versions, bibliographic metadata, and publisher file links.
+It does not expose ChemRxiv category filters or the old Engage platform's opaque
+article IDs. Use the DOI for those articles. When the publisher PDF is unavailable,
+text-fetch checks open repository locations from OpenAlex. It accepts a mirror
+whose own record identifies the exact version DOI and links to the PDF.
+A paper without a downloadable PDF is reported as an error.
 
 ### Europe PMC
 

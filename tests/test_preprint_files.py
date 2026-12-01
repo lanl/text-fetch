@@ -75,10 +75,16 @@ def test_chemrxiv_fetch_saves_item_id(
     item_id = "item_2024-abc123"
     pdf = "https://example.org/preprint.pdf"
     requests_mock.get(
-        f"{ChemrxivClient.BASE_URL}/items/{item_id}",
-        json={"id": item_id, "asset": {"original": {"url": pdf}}},
+        f"{ChemrxivClient.BASE_URL}/works/10.26434/chemrxiv-2024-abc123",
+        json={
+            "message": {
+                "DOI": "10.26434/chemrxiv-2024-abc123",
+                "posted": {"date-parts": [[2024, 1, 1]]},
+                "link": [{"content-type": "application/pdf", "URL": pdf}],
+            }
+        },
     )
-    requests_mock.get(pdf, content=b"PDF")
+    requests_mock.get(pdf, content=b"%PDF-1.4\n")
     stats = fetch_chemrxiv(item_ids=[item_id], output_dir=tmp_path, workspace=workspace)
 
     assert stats["errors"] == 0
@@ -262,28 +268,38 @@ def test_failed_preprint_is_retried_on_resume(
             requests_mock.get(bad, content=b"P")
 
     elif source == "chemrxiv":
-        for item in ("item_a", "item_b"):
+        dois = ["10.26434/chemrxiv-2024-a", "10.26434/chemrxiv-2024-b"]
+        for doi in dois:
+            pdf = f"https://example.org/{doi}.pdf"
             requests_mock.get(
-                f"{ChemrxivClient.BASE_URL}/items/{item}",
+                f"{ChemrxivClient.BASE_URL}/works/{doi}",
                 json={
-                    "id": item,
-                    "asset": {"original": {"url": f"https://example.org/{item}.pdf"}},
+                    "message": {
+                        "DOI": doi,
+                        "posted": {"date-parts": [[2024, 1, 1]]},
+                        "link": [{"URL": pdf, "content-type": "application/pdf"}],
+                    }
                 },
             )
-        good = requests_mock.get("https://example.org/item_a.pdf", content=b"P")
-        bad = "https://example.org/item_b.pdf"
+        good = requests_mock.get(
+            f"https://example.org/{dois[0]}.pdf", content=b"%PDF-1.4"
+        )
+        bad = f"https://example.org/{dois[1]}.pdf"
         requests_mock.get(bad, status_code=404)
+        requests_mock.get(
+            f"https://api.openalex.org/works/https://doi.org/{dois[1]}", status_code=404
+        )
 
         def run(resume: bool) -> dict:
             return fetch_chemrxiv(
-                item_ids=["item_a", "item_b"],
+                item_ids=dois,
                 output_dir=tmp_path,
                 workspace=workspace,
                 resume=resume,
             )
 
         def fix() -> None:
-            requests_mock.get(bad, content=b"P")
+            requests_mock.get(bad, content=b"%PDF-1.4")
 
     else:
         dois = ["10.1101/2024.01.15.000001", "10.1101/2024.01.15.000002"]

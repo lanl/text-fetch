@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from text_fetch.chemrxiv import (
     CHEMRXIV_CATEGORIES,
     ChemrxivArticle,
@@ -47,179 +48,137 @@ class TestChemrxivArticle:
         assert article.id_short == "2024-abc123"
 
 
+WORKS = ChemrxivClient.BASE_URL + ChemrxivClient.WORKS
+DOI = "10.26434/chemrxiv.15002900/v1"
+PDF = "https://chemrxiv.org/doi/pdf/" + DOI
+
+
+def work(doi=DOI):
+    return {
+        "DOI": doi,
+        "posted": {"date-parts": [[2026, 5, 8]]},
+        "title": ["Diffraction"],
+        "author": [{"given": "A", "family": "B"}],
+        "abstract": "<jats:p>Study of <jats:italic>crystals</jats:italic>.</jats:p>",
+        "link": [{"URL": PDF, "content-type": "unspecified"}],
+    }
+
+
+def page(items, total=None, cursor=None):
+    return {
+        "message": {
+            "items": items,
+            "total-results": len(items) if total is None else total,
+            "next-cursor": cursor,
+        }
+    }
+
+
 class TestChemrxivClient:
-    """Tests for ChemrxivClient."""
-
-    def test_normalize_id_plain(self) -> None:
-        """Plain ID with prefix unchanged."""
-        result = ChemrxivClient.normalize_id("item_2024-abc123")
-        assert result == "item_2024-abc123"
-
-    def test_normalize_id_no_prefix(self) -> None:
-        """ID without prefix gets prefix added."""
-        result = ChemrxivClient.normalize_id("2024-abc123")
-        assert result == "item_2024-abc123"
-
-    def test_normalize_id_with_spaces(self) -> None:
-        """ID with whitespace is trimmed."""
-        result = ChemrxivClient.normalize_id("  item_2024-abc123  ")
-        assert result == "item_2024-abc123"
-
-    def test_normalize_id_from_url(self) -> None:
-        """ID is extracted from URL."""
-        url = "https://chemrxiv.org/engage/chemrxiv/article/item_2024-abc123"
-        result = ChemrxivClient.normalize_id(url)
-        assert result == "item_2024-abc123"
-
-    def test_search_success(self, requests_mock: pytest.fixture) -> None:
-        """search returns articles."""
-        response = {
-            "totalCount": 1,
-            "itemHits": [
-                {
-                    "item": {
-                        "id": "item_2024-abc123",
-                        "doi": "10.26434/chemrxiv-2024-abc123",
-                        "title": "Test Article",
-                        "authors": [{"firstName": "John", "lastName": "Doe"}],
-                        "abstract": "Test abstract",
-                        "publishedDate": "2024-01-15T00:00:00.000Z",
-                        "version": 1,
-                        "categories": [{"id": 17, "name": "Organic Chemistry"}],
-                        "subjects": [{"id": 100, "name": "Synthesis"}],
-                        "asset": {"original": {"url": "https://example.com/test.pdf"}},
-                        "license": {"name": "CC BY 4.0"},
-                    }
-                }
-            ],
-        }
-        requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1/items",
-            json=response,
+    def test_search_bounds_and_metadata(self, requests_mock):
+        search = requests_mock.get(WORKS, json=page([work()]))
+        articles, total = ChemrxivClient().search(
+            "diffraction", date_from="2026-05-08", date_to="2026-05-08", limit=8
         )
-
-        client = ChemrxivClient()
-        articles, total = client.search(term="test")
-
+        assert search.last_request.qs["filter"] == [
+            "type:posted-content,from-posted-date:2026-05-08,until-posted-date:2026-05-08"
+        ]
+        assert search.last_request.qs["query.bibliographic"] == ["diffraction"]
+        assert search.last_request.qs["rows"] == ["8"]
         assert total == 1
-        assert len(articles) == 1
-        assert articles[0].item_id == "item_2024-abc123"
-        assert articles[0].doi == "10.26434/chemrxiv-2024-abc123"
-        assert articles[0].authors == ["John Doe"]
-        assert articles[0].title == "Test Article"
-        assert articles[0].categories == ["Organic Chemistry"]
-        assert articles[0].subjects == ["Synthesis"]
-        assert articles[0].pdf_url == "https://example.com/test.pdf"
-        assert articles[0].license == "CC BY 4.0"
+        article = articles[0]
+        assert article.id_short == "15002900/v1"
+        assert article.doi == DOI
+        assert article.published_date.date().isoformat() == "2026-05-08"
+        assert article.title == "Diffraction"
+        assert article.abstract == "Study of crystals."
+        assert article.authors == ["A B"]
+        assert article.pdf_url == PDF
 
-    def test_search_empty_response(self, requests_mock: pytest.fixture) -> None:
-        """search handles empty response."""
-        response = {
-            "totalCount": 0,
-            "itemHits": [],
-        }
-        requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1/items",
-            json=response,
+    @pytest.mark.parametrize(
+        ("value", "suffix"),
+        [
+            (DOI, "15002900/v1"),
+            ("https://doi.org/" + DOI, "15002900/v1"),
+            (
+                "https://chemrxiv.org/doi/pdf/10.26434/chemrxiv.15002900%2Fv1?download=yes",
+                "15002900/v1",
+            ),
+            ("10.26434/chemrxiv.7808351.v1", "7808351.v1"),
+            ("item_2024-abc123", "2024-abc123"),
+            ("2024-abc123", "2024-abc123"),
+            (
+                "https://chemrxiv.org/engage/chemrxiv/article/item_2024-abc123",
+                "2024-abc123",
+            ),
+        ],
+    )
+    def test_lookup_exact_doi(self, requests_mock, value, suffix):
+        doi = "10.26434/chemrxiv" + ("-" if "-" in suffix else ".") + suffix
+        endpoint = requests_mock.get(
+            f"{ChemrxivClient.BASE_URL}/works/{doi}", json={"message": work(doi)}
         )
+        article = ChemrxivClient().get_by_id(value)
+        assert article.item_id == f"item_{suffix}"
+        assert article.doi == doi
+        assert endpoint.call_count == 1
 
+    @pytest.mark.parametrize(
+        "item",
+        [
+            "https://other.example/10.26434/chemrxiv-2024-example",
+            "https://chemrxiv.org/engage/chemrxiv/article-details/64ef4365dd1a73847fd40536",
+        ],
+    )
+    def test_unresolvable_item_reports_how_to_use_doi(
+        self, requests_mock, tmp_path, caplog, item
+    ):
+        from text_fetch.chemrxiv import fetch_chemrxiv
+
+        stats = fetch_chemrxiv(item_ids=[item], output_dir=tmp_path)
+        assert stats["errors"] == 1
+        assert requests_mock.call_count == 0
+        assert "ChemRxiv" in caplog.text
+
+    def test_category_filters_are_rejected_before_search(self, requests_mock):
         client = ChemrxivClient()
-        articles, total = client.search(term="nonexistent")
+        with pytest.raises(ValueError, match="category filters"):
+            client.search(category_ids=[17])
+        with pytest.raises(requests.RequestException, match="category filters"):
+            list(client.iter_search(category_ids=[17]))
+        assert requests_mock.call_count == 0
 
-        assert total == 0
-        assert articles == []
+    def test_missing_work_returns_none(self, requests_mock):
+        requests_mock.get(f"{ChemrxivClient.BASE_URL}/works/{DOI}", status_code=404)
+        assert ChemrxivClient().get_by_id(DOI) is None
 
-    def test_api_error_returns_empty(self, requests_mock: pytest.fixture) -> None:
-        """API error returns empty list."""
+    def test_lookup_checks_returned_doi(self, requests_mock):
         requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1/items",
-            status_code=500,
+            f"{ChemrxivClient.BASE_URL}/works/{DOI}",
+            json={"message": work(DOI[:-1] + "2")},
         )
+        with pytest.raises(requests.RequestException, match="different DOI"):
+            ChemrxivClient().get_by_doi(DOI)
 
+    def test_api_error_preserves_page_and_iter_contracts(
+        self, requests_mock, no_rate_limit
+    ):
+        requests_mock.get(WORKS, status_code=500)
         client = ChemrxivClient()
-        articles, total = client.search(term="test")
+        assert client.search() == ([], 0)
+        with pytest.raises(requests.HTTPError):
+            list(client.iter_search())
 
-        assert articles == []
-        assert total == 0
+    def test_empty_search(self, requests_mock):
+        requests_mock.get(WORKS, json=page([]))
+        assert list(ChemrxivClient().iter_search()) == []
 
-    def test_get_by_id_success(self, requests_mock: pytest.fixture) -> None:
-        """get_by_id returns article."""
-        response = {
-            "id": "item_2024-abc123",
-            "doi": "10.26434/chemrxiv-2024-abc123",
-            "title": "Test Article",
-            "authors": [{"firstName": "Jane", "lastName": "Smith"}],
-            "abstract": "Abstract text",
-            "publishedDate": "2024-03-01T12:00:00.000Z",
-            "version": 2,
-            "categories": [],
-            "subjects": [],
-            "asset": {},
-        }
+    def test_invalid_posted_date_is_reported(self, requests_mock):
         requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1"
-            "/items/item_2024-abc123",
-            json=response,
+            WORKS, json=page([{**work(), "posted": {"date-parts": [[2026]]}}])
         )
-
-        client = ChemrxivClient()
-        article = client.get_by_id("item_2024-abc123")
-
-        assert article is not None
-        assert article.item_id == "item_2024-abc123"
-        assert article.version == 2
-        assert article.authors == ["Jane Smith"]
-
-    def test_get_by_id_not_found(self, requests_mock: pytest.fixture) -> None:
-        """get_by_id returns None for missing article."""
-        requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1"
-            "/items/item_2024-missing",
-            status_code=404,
-        )
-
-        client = ChemrxivClient()
-        article = client.get_by_id("item_2024-missing")
-
-        assert article is None
-
-    def test_parse_item_missing_id(self) -> None:
-        """_parse_item returns None if id missing."""
-        client = ChemrxivClient()
-        result = client._parse_item({"title": "No ID"})
-        assert result is None
-
-    def test_parse_item_handles_missing_fields(self) -> None:
-        """_parse_item handles missing optional fields."""
-        client = ChemrxivClient()
-        item = {
-            "id": "item_2024-test",
-            "publishedDate": "2024-01-01T00:00:00Z",
-        }
-        result = client._parse_item(item)
-
-        assert result is not None
-        assert result.item_id == "item_2024-test"
-        assert result.doi == ""
-        assert result.title == ""
-        assert result.authors == []
-        assert result.abstract == ""
-        assert result.categories == []
-        assert result.subjects == []
-        assert result.pdf_url is None
-
-    def test_parse_item_invalid_date(self) -> None:
-        """_parse_item handles invalid date gracefully."""
-        client = ChemrxivClient()
-        item = {
-            "id": "item_2024-test",
-            "publishedDate": "invalid-date",
-        }
-        result = client._parse_item(item)
-
-        assert result is not None
-        # Should use datetime.now() for invalid dates
-        assert isinstance(result.published_date, datetime)
+        with pytest.raises(requests.RequestException, match="posting date"):
+            list(ChemrxivClient().iter_search())
 
 
 class TestCategories:
@@ -289,85 +248,139 @@ class TestCategories:
 
 
 class TestIterSearch:
-    """Tests for iter_search pagination."""
-
-    def test_iter_search_single_page(self, requests_mock: pytest.fixture) -> None:
-        """iter_search handles single page."""
-        response = {
-            "totalCount": 2,
-            "itemHits": [
-                {
-                    "item": {
-                        "id": "item_2024-001",
-                        "publishedDate": "2024-01-01T00:00:00Z",
-                    }
-                },
-                {
-                    "item": {
-                        "id": "item_2024-002",
-                        "publishedDate": "2024-01-02T00:00:00Z",
-                    }
-                },
-            ],
-        }
-        requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1/items",
-            json=response,
-        )
-
-        client = ChemrxivClient()
-        articles = list(client.iter_search(term="test"))
-
-        assert len(articles) == 2
-        assert articles[0].item_id == "item_2024-001"
-        assert articles[1].item_id == "item_2024-002"
-
     @pytest.mark.parametrize(("limit", "expected"), [(0, 53), (1, 1), (51, 51)])
-    def test_iter_search_pages_by_raw_hits(
-        self, requests_mock, monkeypatch, limit, expected
+    def test_cursor_paging_counts_works_returned(
+        self, requests_mock, no_rate_limit, limit, expected
     ):
-        client = ChemrxivClient()
-        monkeypatch.setattr(client.limiter, "wait", lambda: None)
-        hits = [{"item": {"id": f"item_{i}"}} for i in range(53)]
-        hits.insert(1, {"item": {}})  # Counts toward the offset, but cannot be yielded.
-        offsets = []
+        works = [work(f"10.26434/chemrxiv-2024-{n}") for n in range(53)]
+        # Crossref's opaque cursor can stay unchanged across successive pages.
+        works.insert(1, {"DOI": "10.26434/other-content"})
+        offset = 0
 
-        def response(request, context):
-            skip = int(request.qs["skip"][0])
-            size = min(40, int(request.qs["limit"][0]))
-            offsets.append(skip)
-            return {"totalCount": len(hits), "itemHits": hits[skip : skip + size]}
+        def reply(request, context):
+            nonlocal offset
+            assert request.qs["cursor"] == (["*"] if offset == 0 else ["token"])
+            size = min(int(request.qs["rows"][0]), 26)
+            chunk = works[offset : offset + size]
+            offset += len(chunk)
+            return page(chunk, len(works), "token")
 
-        requests_mock.get(f"{client.BASE_URL}/items", json=response)
-        articles = list(client.iter_search(term="optics", max_results=limit))
-        assert [a.item_id for a in articles] == [f"item_{i}" for i in range(expected)]
-        assert offsets == ([0] if limit == 1 else [0, 40])
+        requests_mock.get(WORKS, json=reply)
+        hits = list(ChemrxivClient().iter_search(max_results=limit))
+        assert [h.id_short for h in hits] == [f"2024-{n}" for n in range(expected)]
 
-    def test_iter_search_respects_max_results(
-        self, requests_mock: pytest.fixture
-    ) -> None:
-        """iter_search stops at max_results."""
-        response = {
-            "totalCount": 100,
-            "itemHits": [
-                {
-                    "item": {
-                        "id": f"item_2024-{i:03d}",
-                        "publishedDate": "2024-01-01T00:00:00Z",
-                    }
-                }
-                for i in range(50)
-            ],
-        }
+    @pytest.mark.parametrize(
+        ("second", "error"),
+        [(page([], 2), "ended"), (page([work()], 2, "next"), "repeated")],
+    )
+    def test_broken_cursor_fails(self, requests_mock, no_rate_limit, second, error):
         requests_mock.get(
-            "https://chemrxiv.org/engage/chemrxiv/public-api/v1/items",
-            json=response,
+            WORKS, [{"json": page([work()], 2, "next")}, {"json": second}]
         )
+        with pytest.raises(requests.RequestException, match=error):
+            list(ChemrxivClient().iter_search())
 
-        client = ChemrxivClient()
-        articles = list(client.iter_search(term="test", max_results=10))
 
-        assert len(articles) == 10
+class TestPdfDownload:
+    def test_uses_deposited_pdf_first(self, requests_mock):
+        article = ChemrxivClient._parse_item(work())
+        requests_mock.get(PDF, content=b"%PDF-1.4 test")
+        assert ChemrxivClient().download_pdf(article) == b"%PDF-1.4 test"
+        assert requests_mock.call_count == 1
+
+    @pytest.mark.parametrize(
+        ("index_doi", "page_doi", "has_file", "expected"),
+        [
+            (DOI, DOI, True, True),
+            (DOI.upper(), DOI.upper(), True, True),
+            (DOI, DOI[:-1] + "2", True, False),
+            (DOI, DOI, False, False),
+            ("10.1000/journal", DOI, True, False),
+        ],
+    )
+    def test_fallback_checks_work_version_and_file(
+        self, requests_mock, no_rate_limit, index_doi, page_doi, has_file, expected
+    ):
+        article = ChemrxivClient._parse_item(work())
+        requests_mock.get(PDF, text="<html>Publisher login page</html>")
+        landing = "https://repository.example/record/"
+        pdf = landing + "preprint.pdf"
+        requests_mock.get(
+            "https://api.openalex.org/works/https://doi.org/" + DOI,
+            json={
+                "doi": "https://doi.org/" + index_doi,
+                "locations": [
+                    {
+                        "source": {"type": "repository"},
+                        "is_oa": True,
+                        "landing_page_url": landing,
+                        "pdf_url": pdf,
+                    }
+                ],
+            },
+        )
+        link = '<a href="preprint.pdf">Read PDF</a>' if has_file else ""
+        requests_mock.get(
+            landing,
+            text=f'<html><meta name="DC.identifier" content="{page_doi}">{link}</html>',
+        )
+        mirror = requests_mock.get(pdf, content=b"%PDF-1.7 mirror")
+        result = ChemrxivClient().download_pdf(article)
+        assert result == (b"%PDF-1.7 mirror" if expected else None)
+        assert mirror.called == expected
+
+
+def test_bounded_cli_search_saves_the_pdf_as_jats(
+    requests_mock, no_rate_limit, monkeypatch, tmp_path
+):
+    from click.testing import CliRunner
+    from text_fetch.cli import cli
+    from text_fetch.grobid import GROBIDClient
+
+    requests_mock.get(WORKS, json=page([work()]))
+    requests_mock.get(PDF, content=b"%PDF-1.4 sample")
+    monkeypatch.setattr(GROBIDClient, "is_available", lambda self: True)
+
+    def convert(self, data, stylesheet):
+        assert data == b"%PDF-1.4 sample"
+        return "<article><front><article-meta><title-group><article-title>X-ray microscopy</article-title></title-group></article-meta></front></article>"
+
+    monkeypatch.setattr(GROBIDClient, "pdf_to_jats", convert)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "chemrxiv",
+            "fetch",
+            "--term",
+            "X-ray",
+            "--date-from",
+            "2026-05-08",
+            "--date-to",
+            "2026-05-08",
+            "--out",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "PDFs downloaded: 1" in result.output
+    assert (
+        "X-ray microscopy"
+        in (tmp_path / "valid" / "chemrxiv_15002900_v1.xml").read_text()
+    )
+
+
+def test_unified_query_keeps_author_and_rejects_unavailable_category():
+    from text_fetch.query import SearchConfig, SourceOptions
+
+    config = SearchConfig(
+        author="A B",
+        keywords=["diffraction"],
+        source_options={"chemrxiv": SourceOptions(extra_keywords=["oxide"])},
+    )
+    assert config.to_chemrxiv_params()["term"] == "diffraction oxide A B"
+    config.source_options["chemrxiv"].categories = ["unknown"]
+    with pytest.raises(ValueError, match="category filters"):
+        config.to_chemrxiv_params()
 
 
 class TestFetchChemrxivUpdate:

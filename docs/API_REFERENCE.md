@@ -528,56 +528,36 @@ stats = fetch_medrxiv(
 
 ### ChemrxivClient
 
-Client for ChemRxiv API.
+The client searches ChemRxiv preprints in the public Crossref REST API, scoped
+to posting dates and DOI prefix `10.26434`. Dates are inclusive. Results are
+ordered by DOI registration date. Crossref bibliographic search covers fields
+such as titles and authors. ChemRxiv category filters are unavailable.
 
 ```python
-from text_fetch.chemrxiv import ChemrxivClient, ChemrxivArticle
+from text_fetch.chemrxiv import ChemrxivClient, fetch_chemrxiv
 
 client = ChemrxivClient()
-
-# Search
-articles = client.search(
-    term="catalysis",
-    category_ids=[123, 456],  # Use get_category_id() for names
-    date_from="2024-01-01",
-    max_results=50,
+articles, total = client.search(
+    term="chemomechanical", date_from="2026-05-08", date_to="2026-05-08", limit=10
 )
-
-# Get by item ID
-article = client.get_by_item_id("item_2024-abc123")
-
-# Download PDF (no native JATS)
-pdf_bytes = client.download_pdf(article)
-```
-
-**Category Helpers:**
-
-```python
-from text_fetch import get_category_id, get_category_ids, CHEMRXIV_CATEGORIES
-
-# Get single category ID
-cat_id = get_category_id("organic_chemistry")
-
-# Get multiple
-cat_ids = get_category_ids(["organic_chemistry", "inorganic_chemistry"])
-
-# List all categories
-print(CHEMRXIV_CATEGORIES)
-```
-
-**Fetch Function:**
-
-```python
-from text_fetch import fetch_chemrxiv
+article = client.get_by_id("10.26434/chemrxiv.15002900/v1")
+if article:
+    pdf_bytes = client.download_pdf(article)
 
 stats = fetch_chemrxiv(
+    item_ids=["10.26434/chemrxiv.15002900/v1"],
+    grobid_url="http://localhost:8070",
     output_dir="./output",
-    term="metal organic framework",
-    category_ids=get_category_ids(["inorganic_chemistry"]),
-    grobid_url="http://localhost:8070",  # Required
-    max_results=100,
 )
 ```
+
+`iter_search` uses Crossref cursors for large result sets. `get_by_id` also
+accepts DOI and publisher URLs and DOI-derived short IDs. For older opaque
+Engage IDs, supply the corresponding DOI. `download_pdf` tries the deposited
+publisher PDF, then open repository links from OpenAlex where the repository
+identifies the same DOI and file. It returns `None` if no usable PDF is available.
+
+[Crossref REST API](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) · [OpenAlex work locations](https://developers.openalex.org/api-reference/works/work-object#locations)
 
 ---
 

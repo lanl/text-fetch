@@ -18,15 +18,19 @@ def chemrxiv(ctx: click.Context) -> None:
 
 
 @chemrxiv.command(name="fetch")
-@click.option("--term", help="Search query (title, abstract, authors)")
+@click.option("--term", help="Bibliographic search term (Crossref)")
 @click.option(
     "--category",
     multiple=True,
-    help="Category filter (e.g., organic_chemistry)",
+    help="Legacy category filter (unavailable from Crossref)",
 )
 @click.option("--date-from", help="Start date (YYYY-MM-DD)")
 @click.option("--date-to", help="End date (YYYY-MM-DD)")
-@click.option("--item-id", multiple=True, help="Specific item IDs to fetch")
+@click.option(
+    "--item-id",
+    multiple=True,
+    help="ChemRxiv DOI, publisher URL or DOI-derived item ID (repeatable)",
+)
 @click.option("--max-results", default=100, help="Maximum results")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
@@ -76,14 +80,11 @@ def chemrxiv_fetch(
         # Search by term
         text-fetch chemrxiv fetch --term "catalysis" --out ./output
 
-        # Filter by category
-        text-fetch chemrxiv fetch --category organic_chemistry --out ./output
-
         # Date range
         text-fetch chemrxiv fetch --date-from 2024-01-01 --out ./output
 
         # Specific item IDs
-        text-fetch chemrxiv fetch --item-id item_2024-abc123 --out ./output
+        text-fetch chemrxiv fetch --item-id 10.26434/chemrxiv.15002900/v1 --out ./output
 
         # Add to workspace for deduplication
         text-fetch chemrxiv fetch --term "catalysis" \\
@@ -99,8 +100,11 @@ def chemrxiv_fetch(
     import logging
     import sys
 
-    from ..chemrxiv import fetch_chemrxiv, get_category_ids
+    from ..chemrxiv import ChemrxivClient, fetch_chemrxiv
     from ..workspace import Workspace
+
+    if category:
+        raise click.UsageError(ChemrxivClient.CATEGORY_ERROR)
 
     # Validate update flag
     if update and not workspace:
@@ -121,9 +125,6 @@ def chemrxiv_fetch(
         if verbose:
             click.echo(f"Using workspace: {ws_path}")
 
-    # Convert category names to IDs
-    category_ids = get_category_ids(list(category)) if category else None
-
     # Progress bar
     progress_bar = None
 
@@ -142,7 +143,6 @@ def chemrxiv_fetch(
     try:
         stats = fetch_chemrxiv(
             term=term,
-            category_ids=category_ids,
             date_from=date_from,
             date_to=date_to,
             item_ids=list(item_id) if item_id else None,
@@ -170,7 +170,7 @@ def chemrxiv_fetch(
         search_config = {
             "source": "chemrxiv",
             "term": term,
-            "category_ids": category_ids,
+            "category_ids": None,
             "date_from": date_from,
             "date_to": date_to,
             "item_ids": list(item_id) if item_id else None,
@@ -211,5 +211,8 @@ def chemrxiv_fetch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
+
+    if stats["errors"]:
+        raise click.ClickException(f"{stats['errors']} ChemRxiv item(s) failed")

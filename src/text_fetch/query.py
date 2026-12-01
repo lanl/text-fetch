@@ -601,16 +601,17 @@ class SearchConfig:
             "max_results": self.result_limit("chemrxiv"),
         }
 
-        # Keywords become search term
-        if self.all_keywords:
-            params["term"] = " ".join(self.all_keywords)
-
-        # Get source-specific options
         opts = self.source_options.get("chemrxiv", SourceOptions())
-        if opts.categories:
-            from .chemrxiv import get_category_ids
+        terms = [*self.all_keywords, *opts.extra_keywords]
+        if self.author:
+            terms.append(self.author)
+        if terms:
+            params["term"] = " ".join(terms)
 
-            params["category_ids"] = get_category_ids(opts.categories)
+        if opts.categories:
+            from .chemrxiv import ChemrxivClient
+
+            raise ValueError(ChemrxivClient.CATEGORY_ERROR)
 
         # Convert date range
         if self.date_range:
