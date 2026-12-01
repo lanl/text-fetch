@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from ._common import handle_tarball_creation
+from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 
 if TYPE_CHECKING:
     from ..europepmc import ExpansionResult
@@ -72,13 +72,13 @@ def europepmc(ctx: click.Context) -> None:
     is_flag=True,
     help="Only fetch papers since last fetch (requires workspace)",
 )
-# NCBI options (required for PMC-source articles)
+# NCBI options (full text is downloaded from NCBI)
 @click.option(
     "--email",
     type=str,
     default=None,
     envvar="NCBI_EMAIL",
-    help="Email for NCBI API (required for PMC-source articles). "
+    help="Email for NCBI API (required: full text is downloaded from NCBI). "
     "Can also be set via NCBI_EMAIL env var.",
 )
 @click.option(
@@ -163,16 +163,17 @@ def europepmc_fetch(
 
     Downloads native JATS XML (no GROBID required).
 
-    NOTE: PMC-source articles (SRC:PMC) require --email because Europe PMC
-    doesn't host their full-text XML. For these articles, text-fetch
-    downloads from NCBI instead.
+    NOTE: An NCBI email is required. text-fetch downloads the full text of
+    each article with a PMC ID from NCBI. Set it with --email, NCBI_EMAIL,
+    or ncbi.email in text-fetch.toml.
 
     \b
     Examples:
-        # Search by author (non-PMC sources work without email)
-        text-fetch europepmc fetch --author "hlavacek ws" --out ./output
+        # Search by author
+        text-fetch europepmc fetch --author "hlavacek ws" \\
+            --email your@email.com --out ./output
 
-        # Search PMC-source articles (requires email)
+        # Search PMC-source articles
         text-fetch europepmc fetch --query "ebolavirus AND SRC:PMC" \\
             --email your@email.com --out ./output
 
@@ -190,7 +191,7 @@ def europepmc_fetch(
 
         # Preview expansion (dry-run)
         text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
-            --expand --dry-run --out ./output
+            --expand --dry-run --email your@email.com --out ./output
 
         # Custom expansion options
         text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
@@ -199,7 +200,7 @@ def europepmc_fetch(
 
         # Add to workspace for deduplication
         text-fetch europepmc fetch --author "hlavacek ws" \\
-            --workspace ./my-corpus --out ./output
+            --email your@email.com --workspace ./my-corpus --out ./output
     """
     import contextlib
     import logging
@@ -223,9 +224,13 @@ def europepmc_fetch(
 
     # Load config from text-fetch.toml and resolve email/api_key
     config = load_config()
-    # get_ncbi_email() raises if no email, but we only want to raise if PMC articles
-    # are found. So use get_setting directly for optional resolution.
     resolved_email = get_setting("ncbi.email", cli_value=email, config=config)
+    # Without an email every article would be skipped
+    if not resolved_email:
+        raise click.UsageError(
+            "NCBI email required: Europe PMC full text is downloaded from "
+            f"NCBI. {NCBI_EMAIL_HINT}"
+        )
     resolved_api_key = get_ncbi_api_key(cli_value=api_key, config=config)
 
     # Resolve expansion flags

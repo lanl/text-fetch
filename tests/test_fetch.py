@@ -578,7 +578,7 @@ class TestFetchFromSource:
     def test_dispatches_to_europepmc(
         self, mock_fetch: MagicMock, tmp_path: Path
     ) -> None:
-        """Routes to fetch_europepmc for 'europepmc' source."""
+        """Routes to fetch_europepmc with the NCBI email and API key (#17)."""
         mock_fetch.return_value = {"fetched": 10}
 
         config = SearchConfig(author="test")
@@ -587,14 +587,38 @@ class TestFetchFromSource:
             config,
             tmp_path,
             workspace=None,
-            email=None,
-            api_key=None,
+            email="user@example.com",
+            api_key="KEY",
             grobid_url=None,
             verbose=False,
             progress_callback=None,
         )
 
         mock_fetch.assert_called_once()
+        assert mock_fetch.call_args.kwargs["email"] == "user@example.com"
+        assert mock_fetch.call_args.kwargs["api_key"] == "KEY"
+
+    @patch("text_fetch.europepmc.fetch_europepmc")
+    def test_europepmc_requires_email(
+        self, mock_fetch: MagicMock, tmp_path: Path
+    ) -> None:
+        """Without an email every download would be skipped, so it's an error."""
+        config = SearchConfig(author="test")
+
+        with pytest.raises(ValueError, match="email"):
+            _fetch_from_source(
+                "europepmc",
+                config,
+                tmp_path,
+                workspace=None,
+                email=None,
+                api_key=None,
+                grobid_url=None,
+                verbose=False,
+                progress_callback=None,
+            )
+
+        mock_fetch.assert_not_called()
 
     @patch("text_fetch.biorxiv.fetch_biorxiv")
     def test_dispatches_to_biorxiv(self, mock_fetch: MagicMock, tmp_path: Path) -> None:
@@ -1220,10 +1244,9 @@ class TestExpansionInvalidPmcid:
         assert stats["expansion"]["seeds_fetched"] == 2
         assert stats["total_errors"] == 1
         assert stats["duplicates_skipped"] == 0
-        assert sorted(p.name for p in (tmp_path / "valid").iterdir()) == [
-            "PMC1.xml",
-            "PMC3.xml",
-        ]
+        # Saved in the source's folder, like a fetch without expansion
+        valid = tmp_path / "europepmc" / "valid"
+        assert sorted(p.name for p in valid.iterdir()) == ["PMC1.xml", "PMC3.xml"]
 
 
 class TestExpansionStatsPassedUp:
@@ -1331,6 +1354,7 @@ class TestUnifiedFetchWithPlan:
 
         result = unified_fetch(
             output_dir=tmp_path,
+            email="user@example.com",
             expansion_plan=plan,
         )
 
@@ -1341,3 +1365,352 @@ class TestUnifiedFetchWithPlan:
         """Raises error if no config and no plan."""
         with pytest.raises(ValueError, match="config is required"):
             unified_fetch(output_dir=tmp_path)
+
+    def test_saves_in_the_europepmc_folder(self, tmp_path: Path, requests_mock) -> None:
+        """A plan fetch uses the same folder as a fetch with expansion."""
+        TestExpansionInvalidPmcid()._mock(requests_mock)
+        plan = ExpansionPlan(
+            created_at="2025-01-25T12:00:00Z",
+            text_fetch_version="0.3.2",
+            config_file="test.json",
+            query="test",
+            sources=["europepmc"],
+            seed_pmcids=["PMC1"],
+            expanded_pmcids=[],
+        )
+
+        stats = unified_fetch(
+            output_dir=tmp_path, email="user@example.com", expansion_plan=plan
+        )
+
+        assert stats["total_fetched"] == 1
+        assert (tmp_path / "europepmc" / "valid" / "PMC1.xml").is_file()
+
+    @patch("text_fetch.fetch._fetch_from_expansion_plan")
+    def test_requires_email(self, mock_fetch_plan: MagicMock, tmp_path: Path) -> None:
+        """A plan's papers are all downloaded from NCBI, which needs an email."""
+        plan = ExpansionPlan(
+            created_at="2025-01-25T12:00:00Z",
+            text_fetch_version="0.3.2",
+            config_file="test.json",
+            query="test",
+            sources=["europepmc"],
+            seed_pmcids=["PMC1"],
+            expanded_pmcids=[],
+        )
+
+        with pytest.raises(ValueError, match="email"):
+            unified_fetch(output_dir=tmp_path, expansion_plan=plan)
+
+        mock_fetch_plan.assert_not_called()
+
+
+class TestExpansionWithOtherSources:
+    """Expansion applies to Europe PMC; the other sources are still fetched (#5)."""
+
+    JATS = (
+        "<pmc-articleset><article><front><article-meta>"
+        '<article-id pub-id-type="doi">10.1/s1</article-id>'
+        "<title-group><article-title>T</article-title></title-group>"
+        "</article-meta></front></article></pmc-articleset>"
+    )
+
+    @patch("text_fetch.fetch._handle_europepmc_expansion")
+    @patch("text_fetch.fetch._fetch_from_source")
+    def test_every_source_is_fetched_in_order(
+        self, mock_source: MagicMock, mock_expansion: MagicMock, tmp_path: Path
+    ) -> None:
+        """Each source runs in the order given, and the totals add up."""
+        order: list[str] = []
+
+        def fetch_source(**kwargs: Any) -> dict[str, Any]:
+            order.append(kwargs["source"])
+            return {"fetched": 2, "valid": 2, "incomplete": 0, "errors": 0}
+
+        def expand(**kwargs: Any) -> dict[str, Any]:
+            order.append("europepmc")
+            return {
+                "seeds_fetched": 1,
+                "seeds_valid": 1,
+                "expanded_fetched": 3,
+                "expanded_valid": 2,
+                "expanded_incomplete": 1,
+                "expanded_errors": 1,
+                "expansion_stats": {},
+            }
+
+        mock_source.side_effect = fetch_source
+        mock_expansion.side_effect = expand
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["pmc", "europepmc", "biorxiv"]}
+        )
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            expand_references=True,
+        )
+
+        assert order == ["pmc", "europepmc", "biorxiv"]
+        assert mock_expansion.call_args.kwargs["output_dir"] == tmp_path / "europepmc"
+        assert stats["total_fetched"] == 2 + 4 + 2
+        assert stats["total_valid"] == 2 + 3 + 2
+        assert stats["total_incomplete"] == 1
+        assert stats["total_errors"] == 1
+        assert stats["expansion"]["expanded_fetched"] == 3
+        manifest = json.loads((tmp_path / "manifest.json").read_text())
+        assert set(manifest["per_source"]) == {"pmc", "europepmc", "biorxiv"}
+        assert manifest["expansion"]["expand_references"] is True
+
+    @patch("text_fetch.fetch._handle_europepmc_expansion")
+    @patch("text_fetch.fetch._fetch_from_source")
+    def test_expansion_failure_does_not_stop_other_sources(
+        self, mock_source: MagicMock, mock_expansion: MagicMock, tmp_path: Path
+    ) -> None:
+        """A failed expansion is reported like any other failed source."""
+        mock_source.return_value = {"fetched": 2, "valid": 2}
+        mock_expansion.side_effect = RuntimeError("service down")
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["europepmc", "pmc"]}
+        )
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            expand_citations=True,
+        )
+
+        assert stats["per_source"]["europepmc"] == {"error": "service down"}
+        assert stats["per_source"]["pmc"]["fetched"] == 2
+        assert stats["total_errors"] == 1
+
+    def test_expanded_papers_are_deduplicated_across_sources(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """A Europe PMC paper that PMC also saved is moved to _duplicates."""
+        import re
+
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={
+                "hitCount": 1,
+                "resultList": {
+                    "result": [
+                        {"id": "S1", "source": "PMC", "pmcid": "PMC1", "doi": "10.1/s1"}
+                    ]
+                },
+            },
+        )
+        requests_mock.get(
+            re.compile(r".*/references.*"),
+            json={"hitCount": 0, "referenceList": {"reference": []}},
+        )
+        requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text=self.JATS,
+        )
+
+        def fetch_pmc(**kwargs: Any) -> dict[str, Any]:
+            saved = kwargs["output_dir"] / "valid" / "PMC1.xml"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(self.JATS)
+            return {"fetched": 1, "valid": 1, "incomplete": 0, "errors": 0}
+
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["pmc", "europepmc"]}
+        )
+        with patch("text_fetch.fetch._fetch_from_source", side_effect=fetch_pmc):
+            stats = unified_fetch(
+                config=config,
+                output_dir=tmp_path,
+                email="user@example.com",
+                expand_references=True,
+            )
+
+        assert stats["expansion"]["seeds_fetched"] == 1
+        assert stats["duplicates_removed"] == 1
+        assert (tmp_path / "pmc" / "valid" / "PMC1.xml").is_file()
+        assert not (tmp_path / "europepmc" / "valid" / "PMC1.xml").exists()
+        assert (tmp_path / "_duplicates" / "europepmc_valid_PMC1.xml").is_file()
+
+    @pytest.mark.parametrize("failed_page", [1, 2])
+    def test_failed_seed_search_fails_the_source(
+        self, tmp_path: Path, requests_mock, failed_page: int
+    ) -> None:
+        """A search outage is a failed source, not an empty or partial seed list."""
+        search = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        if failed_page == 1:
+            requests_mock.get(search, status_code=500)
+        else:
+            requests_mock.get(
+                f"{search}?cursorMark=*",
+                json={
+                    "hitCount": 2,
+                    "nextCursorMark": "next",
+                    "resultList": {
+                        "result": [{"id": "1", "source": "MED", "pmcid": "PMC1"}]
+                    },
+                },
+            )
+            requests_mock.get(f"{search}?cursorMark=next", status_code=500)
+        efetch = requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", text=""
+        )
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["europepmc", "pmc"]}
+        )
+
+        with patch(
+            "text_fetch.fetch._fetch_from_source", return_value={"fetched": 1}
+        ) as mock_source:
+            stats = unified_fetch(
+                config=config,
+                output_dir=tmp_path,
+                email="user@example.com",
+                expand_references=True,
+            )
+
+        error = stats["per_source"]["europepmc"]["error"]
+        assert error.startswith("Europe PMC search failed")
+        assert stats["total_errors"] == 1
+        assert stats["expansion"] is None
+        assert not efetch.called
+        mock_source.assert_called_once()
+
+    @patch("text_fetch.fetch._handle_europepmc_expansion")
+    @patch("text_fetch.fetch._fetch_from_source")
+    def test_workspace_holds_every_source(
+        self, mock_source: MagicMock, mock_expansion: MagicMock, tmp_path: Path
+    ) -> None:
+        """In a workspace, both sources save to the workspace itself."""
+        from text_fetch.workspace import Workspace
+
+        mock_source.return_value = {"fetched": 2, "valid": 2}
+        mock_expansion.return_value = {"seeds_fetched": 1, "seeds_valid": 1}
+        ws = Workspace.init(tmp_path / "ws")
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["europepmc", "pmc"]}
+        )
+
+        stats = unified_fetch(
+            config=config,
+            workspace=ws,
+            email="user@example.com",
+            expand_references=True,
+        )
+
+        assert mock_expansion.call_args.kwargs["output_dir"] == ws.path
+        assert mock_source.call_args.kwargs["output_dir"] == ws.path
+        assert stats["total_fetched"] == 3
+        assert set(stats["per_source"]) == {"europepmc", "pmc"}
+
+    def test_expansion_requires_email(self, tmp_path: Path, requests_mock) -> None:
+        """Without an email, expansion stops before any request is made."""
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+
+        stats = unified_fetch(config=config, output_dir=tmp_path, expand_citations=True)
+
+        assert "email" in stats["per_source"]["europepmc"]["error"]
+        assert stats["total_errors"] == 1
+        assert not requests_mock.request_history
+
+
+class TestEuropepmcSourceDownloads:
+    """The europepmc source downloads full text through NCBI (#17)."""
+
+    def test_downloads_with_the_email(self, tmp_path: Path, requests_mock) -> None:
+        """Both articles are downloaded, and NCBI receives the email and key."""
+        hits = [
+            {"id": "1", "source": "MED", "pmcid": "PMC1", "doi": "10.1/a"},
+            {"id": "2", "source": "MED", "pmcid": "PMC2", "doi": "10.1/b"},
+        ]
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={"hitCount": 2, "resultList": {"result": hits}},
+        )
+        efetch = requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            text=TestExpansionInvalidPmcid.JATS,
+        )
+        config = SearchConfig.from_dict({"author": "x", "sources": ["europepmc"]})
+
+        stats = unified_fetch(
+            config=config,
+            output_dir=tmp_path,
+            email="user@example.com",
+            api_key="test-key",
+        )
+
+        assert stats["total_fetched"] == 2
+        assert efetch.call_count == 2
+        assert efetch.last_request.qs["email"] == ["user@example.com"]
+        assert efetch.last_request.qs["api_key"] == ["test-key"]
+        valid = tmp_path / "europepmc" / "valid"
+        assert sorted(p.name for p in valid.iterdir()) == ["PMC1.xml", "PMC2.xml"]
+
+
+class TestDryRunScope:
+    """A dry run never downloads anything (#9)."""
+
+    @pytest.mark.parametrize(
+        ("sources", "expand"),
+        [
+            (["pmc"], False),
+            (["europepmc"], False),
+            (["pmc"], True),
+            (["europepmc", "pmc"], True),
+        ],
+        ids=["pmc", "europepmc", "pmc-expand", "mixed-expand"],
+    )
+    @patch("text_fetch.fetch._handle_europepmc_expansion")
+    @patch("text_fetch.fetch._fetch_from_source")
+    def test_dry_run_it_cannot_preview_is_refused(
+        self,
+        mock_source: MagicMock,
+        mock_expansion: MagicMock,
+        tmp_path: Path,
+        sources: list[str],
+        expand: bool,
+    ) -> None:
+        """Only a Europe PMC expansion can be previewed; anything else raises."""
+        config = SearchConfig.from_dict({"author": "x", "sources": sources})
+
+        with pytest.raises(ValueError, match="dry_run"):
+            unified_fetch(
+                config=config,
+                output_dir=tmp_path / "out",
+                email="user@example.com",
+                expand_citations=expand,
+                dry_run=True,
+            )
+
+        mock_source.assert_not_called()
+        mock_expansion.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    @patch("text_fetch.fetch._fetch_from_expansion_plan")
+    def test_dry_run_with_plan_is_refused(
+        self, mock_fetch_plan: MagicMock, tmp_path: Path
+    ) -> None:
+        """A plan is fetched as soon as it's given, so it can't be a dry run."""
+        plan = ExpansionPlan(
+            created_at="2025-01-25T12:00:00Z",
+            text_fetch_version="0.3.2",
+            config_file="test.json",
+            query="test",
+            sources=["europepmc"],
+            seed_pmcids=["PMC1"],
+            expanded_pmcids=[],
+        )
+
+        with pytest.raises(ValueError, match="dry_run"):
+            unified_fetch(
+                output_dir=tmp_path,
+                email="user@example.com",
+                expansion_plan=plan,
+                dry_run=True,
+            )
+
+        mock_fetch_plan.assert_not_called()

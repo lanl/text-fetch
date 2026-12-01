@@ -7,7 +7,7 @@ from pathlib import Path
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
-from ._common import handle_tarball_creation
+from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
 
 
 @click.command(name="fetch")
@@ -53,12 +53,12 @@ from ._common import handle_tarball_creation
 @click.option(
     "--expand-references",
     is_flag=True,
-    help="Expand by following references (papers seeds cite)",
+    help="Expand Europe PMC results by following references (papers seeds cite)",
 )
 @click.option(
     "--expand-citations",
     is_flag=True,
-    help="Expand by following citations (papers citing seeds)",
+    help="Expand Europe PMC results by following citations (papers citing seeds)",
 )
 @click.option(
     "--expand",
@@ -79,7 +79,8 @@ from ._common import handle_tarball_creation
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="Preview expansion stats, prompt before proceeding",
+    help="Preview a Europe PMC expansion and save its plan, then prompt before "
+    "fetching. Needs an expansion flag and europepmc as the only source.",
 )
 @click.option(
     "--yes",
@@ -172,6 +173,8 @@ def unified_fetch_cmd(
     import logging
     import sys
 
+    import requests
+
     from ..common import extract_search_config_from_tarball
     from ..fetch import unified_fetch
     from ..query import SearchConfig, SearchConfigError
@@ -179,6 +182,11 @@ def unified_fetch_cmd(
 
     # Handle --from-plan mode (different validation)
     if from_plan:
+        if dry_run:
+            raise click.UsageError(
+                "--dry-run can't be used with --from-plan. The plan is shown "
+                "before fetching; leave out --yes to be asked before it starts."
+            )
         # Load plan and run fetch directly
         _handle_from_plan(
             from_plan=from_plan,
@@ -213,19 +221,11 @@ def unified_fetch_cmd(
     # Resolve settings
     resolved_email = None
     with contextlib.suppress(ValueError):
-        # Email only required if pmc source is used
+        # Email only required if the pmc or europepmc source is used
         resolved_email = get_ncbi_email(cli_value=email, config=app_config)
 
     resolved_api_key = get_ncbi_api_key(cli_value=api_key, config=app_config)
     resolved_grobid = get_grobid_url(cli_value=grobid_url, config=app_config)
-
-    # Load or create workspace if specified
-    ws = None
-    if workspace:
-        ws_path = Path(workspace)
-        ws = Workspace.load_or_init(ws_path)
-        if verbose:
-            click.echo(f"Using workspace: {ws_path}")
 
     # Load search config from file or tarball
     config_source = config_file  # For display purposes
@@ -270,22 +270,31 @@ def unified_fetch_cmd(
             options.max_results = None
 
     # Override deduplication (when using workspace, deduplication is automatic)
-    if no_dedupe and not ws:
+    if no_dedupe and not workspace:
         search_config.deduplicate_by_doi = False
 
-    # Validate email if pmc source is used
     effective_sources = search_config.sources or ["pmc"]
-    needs_email = "pmc" in effective_sources and not resolved_email
-    if needs_email:
-        raise click.UsageError(
-            "NCBI email required for PMC source. "
-            "Set via --email, NCBI_EMAIL env var, or config file."
-        )
 
     # Resolve expansion flags
     do_expand_refs = expand_references or expand
     do_expand_cites = expand_citations or expand
     has_expansion = do_expand_refs or do_expand_cites
+
+    # A dry run can only preview a Europe PMC expansion; refuse anything
+    # else rather than download without a preview
+    if dry_run and not (has_expansion and set(effective_sources) == {"europepmc"}):
+        raise click.UsageError(
+            "--dry-run previews citation expansion, which only Europe PMC "
+            "supports. Use it with --expand, --expand-references or "
+            "--expand-citations, and with europepmc as the only source."
+        )
+
+    # PMC and Europe PMC both download full text from NCBI
+    if {"pmc", "europepmc"} & set(effective_sources) and not resolved_email:
+        raise click.UsageError(
+            "NCBI email required for the pmc and europepmc sources, which "
+            f"download full text from NCBI. {NCBI_EMAIL_HINT}"
+        )
 
     # Parse max_expansion (can be "all" or a number)
     if max_expansion.lower() == "all":
@@ -300,6 +309,15 @@ def unified_fetch_cmd(
                 f"Invalid --max-expansion value: {max_expansion}. "
                 "Use a number or 'all' for unlimited."
             ) from None
+
+    # Load or create workspace if specified (after the checks above, so a
+    # rejected command doesn't create one)
+    ws = None
+    if workspace:
+        ws_path = Path(workspace)
+        ws = Workspace.load_or_init(ws_path)
+        if verbose:
+            click.echo(f"Using workspace: {ws_path}")
 
     # Show config summary
     click.echo(f"Config: {config_source}")
@@ -411,6 +429,9 @@ def unified_fetch_cmd(
             max_expansion=effective_max_expansion,
             dry_run=dry_run,
         )
+    except requests.RequestException as exc:
+        # Only a dry run raises here; a fetch records each failed source
+        raise click.ClickException(str(exc)) from exc
     finally:
         if progress_bar[0] is not None:
             progress_bar[0].__exit__(None, None, None)
@@ -462,11 +483,12 @@ def unified_fetch_cmd(
 
     # Summary
     source_results = stats["per_source"]
-    search_failed = any(s.get("search_error") for s in source_results.values())
-    click.echo("\n" + "=" * 60)
-    click.echo(
-        "A source search failed." if search_failed else "Unified fetch complete!"
+    # A failed search or any other error that stopped a source fails the run
+    source_failed = any(
+        s.get("search_error") or s.get("error") for s in source_results.values()
     )
+    click.echo("\n" + "=" * 60)
+    click.echo("A source failed." if source_failed else "Unified fetch complete!")
     click.echo()
     click.echo("Per-source statistics:")
     for source, source_stats in source_results.items():
@@ -509,7 +531,7 @@ def unified_fetch_cmd(
     if not ws and effective_tarball:
         import shutil
 
-        if search_failed and all(
+        if source_failed and all(
             s.get("search_error") or s.get("error") for s in source_results.values()
         ):
             click.echo("Skipping archive creation because all sources failed.")
@@ -528,8 +550,8 @@ def unified_fetch_cmd(
         )
 
         # If --tarball-only, remove raw XML directories to save space
-        if tarball_only and search_failed:
-            click.echo("Keeping raw output because a source search failed.")
+        if tarball_only and source_failed:
+            click.echo("Keeping raw output because a source failed.")
         elif tarball_only:
             out_path = Path(out)
             removed_size = 0
@@ -541,14 +563,6 @@ def unified_fetch_cmd(
                         if f.is_file():
                             removed_size += f.stat().st_size
                     shutil.rmtree(source_path)
-            # Also remove seeds/expanded if present
-            for subdir in ["seeds", "expanded"]:
-                subdir_path = out_path / subdir
-                if subdir_path.exists():
-                    for f in subdir_path.rglob("*"):
-                        if f.is_file():
-                            removed_size += f.stat().st_size
-                    shutil.rmtree(subdir_path)
             if removed_size > 0:
                 saved_mb = removed_size / (1024 * 1024)
                 click.echo(f"Removed raw XML files (saved {saved_mb:.1f} MB)")
@@ -557,7 +571,7 @@ def unified_fetch_cmd(
             "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
         )
 
-    if search_failed:
+    if source_failed:
         ctx.exit(1)
 
 
@@ -737,6 +751,16 @@ def _handle_from_plan(
             f"Expansion plan {from_plan} lists no valid PMC IDs; nothing to fetch"
         )
 
+    # Every paper in a plan is downloaded from NCBI; check before the prompt
+    resolved_email = None
+    with contextlib.suppress(ValueError):
+        resolved_email = get_ncbi_email(cli_value=email, config=app_config)
+    if not resolved_email:
+        raise click.UsageError(
+            "NCBI email required: the papers in an expansion plan are "
+            f"downloaded from NCBI. {NCBI_EMAIL_HINT}"
+        )
+
     # Display plan summary
     click.echo("=" * 60)
     click.echo("LOADING EXPANSION PLAN")
@@ -805,11 +829,6 @@ def _handle_from_plan(
     if not yes and not click.confirm("Proceed with fetch?"):
         click.echo("Cancelled.")
         return
-
-    # Resolve settings
-    resolved_email = None
-    with contextlib.suppress(ValueError):
-        resolved_email = get_ncbi_email(cli_value=email, config=app_config)
 
     resolved_api_key = get_ncbi_api_key(cli_value=api_key, config=app_config)
 

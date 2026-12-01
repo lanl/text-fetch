@@ -308,7 +308,9 @@ uv run text-fetch chemrxiv fetch --term "catalysis" --workspace ./my-corpus --up
 
 ### Europe PMC
 
-Fetch articles from Europe PMC (native JATS XML - no GROBID required):
+Fetch articles from Europe PMC (native JATS XML - no GROBID required). Europe PMC
+fetches need an NCBI email (see the note below). These examples assume it is set in
+`text-fetch.toml` or the `NCBI_EMAIL` environment variable.
 
 ```bash
 # Search by author
@@ -335,7 +337,7 @@ uv run text-fetch europepmc fetch --author "hlavacek ws" --out ./output --resume
 # Update mode: fetch only new papers since last fetch
 uv run text-fetch europepmc fetch --author "hlavacek ws" --workspace ./my-corpus --update
 
-# PMC-source articles require --email (see note below)
+# Pass the email on the command line instead
 uv run text-fetch europepmc fetch --query 'ebolavirus AND SRC:PMC' \
   --email your@email.com --out ./output
 ```
@@ -346,25 +348,19 @@ uv run text-fetch europepmc fetch --query 'ebolavirus AND SRC:PMC' \
 - **Cursor-based pagination** - Fast for deep result sets
 - **European content** - Access to Horizon 2020/Europe funded research
 
-**Important: PMC-source articles require `--email`**
+**Important: Europe PMC fetches require an NCBI email**
 
-Europe PMC indexes articles from multiple sources, including PMC (PubMed Central). However, Europe PMC doesn't host the full-text XML for PMC-source articles (`source="PMC"`) - they only store metadata. When text-fetch encounters PMC-source articles, it automatically downloads them from NCBI instead, which requires an email for API access.
+text-fetch finds articles with Europe PMC, then downloads the full text of each article that has a PMC ID from NCBI. NCBI requires an email for API access, so `europepmc fetch` and the `europepmc` source of `text-fetch fetch` stop with an error when no email is set. Articles without a PMC ID are skipped.
 
 ```bash
-# Queries with SRC:PMC need --email
-uv run text-fetch europepmc fetch --query 'ebolavirus vaccine SRC:PMC' \
+# Pass the email with --email
+uv run text-fetch europepmc fetch --query 'ebolavirus vaccine' \
   --email your@email.com --out ./output
 
-# Citation expansion often finds PMC articles, so always use --email with --expand
-uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" \
-  --expand --email your@email.com --out ./output
-
-# Set via environment variable
+# Or set it once in the environment
 export NCBI_EMAIL="your@email.com"
-uv run text-fetch europepmc fetch --query 'SRC:PMC' --out ./output
+uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" --expand --out ./output
 ```
-
-Non-PMC sources (MED, PPR, etc.) download directly from Europe PMC and don't require email.
 
 **Query syntax:** Uses Lucene syntax (`AUTH:`, `TITLE:`, `DOI:`, `KEYWORD:`, `FIRST_PDATE:`, `SRC:`, etc.). See [Europe PMC documentation](https://europepmc.org/RestfulWebService).
 
@@ -452,7 +448,14 @@ uv run text-fetch fetch --config-file input/hlavacek.json --out ./output --resum
 
 # Update mode: fetch only new papers since last fetch
 uv run text-fetch fetch --config-file input/hlavacek.json --workspace ./my-corpus --update
+
+# Expand the Europe PMC results by references and citations; pmc and biorxiv are fetched without expansion
+uv run text-fetch fetch --config-file input/hlavacek.json --expand --out ./output
 ```
+
+The `pmc` and `europepmc` sources need an NCBI email, set with `--email`, `NCBI_EMAIL`, or `text-fetch.toml`.
+
+Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) applies to the `europepmc` source. The other sources are fetched without it. `--dry-run` previews an expansion before anything is downloaded, so it needs one of those flags and `europepmc` as the only source.
 
 **Config options:**
 - `name` / `description` - Metadata for the search
@@ -865,15 +868,12 @@ uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" \
 **Output structure with expansion:**
 ```
 output/
-├── seeds/                    # Original seed papers
-│   ├── valid/
-│   └── incomplete/
-├── expanded/                 # Papers from expansion
-│   ├── valid/
-│   └── incomplete/
-├── expansion_manifest.json   # Expansion metadata
-└── manifest.json             # Overall manifest
+├── valid/                    # Seed and expanded papers that pass validation
+├── incomplete/               # Seed and expanded papers that don't
+└── expansion_manifest.json   # Expansion metadata
 ```
+
+`text-fetch fetch --expand` saves the same papers in `output/europepmc/valid/` and `output/europepmc/incomplete/`, with a `manifest.json` for the whole run.
 
 **Expansion manifest includes:**
 - `expansion_config` - Options used for expansion
