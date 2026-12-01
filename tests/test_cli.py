@@ -2191,6 +2191,42 @@ class TestExpansionResumeCommand:
 class TestEuropepmcExpansionResume:
     """europepmc fetch --expand resumes its expanded papers on their own."""
 
+    def test_capped_keyword_search_selects_same_seeds_with_expansion(
+        self, runner, tmp_path, expansion_apis, requests_mock
+    ):
+        import re
+        from urllib.parse import parse_qs, urlsplit
+
+        apis = expansion_apis(0)
+
+        def search(request, context):
+            query = parse_qs(urlsplit(request.url).query)["query"][0]
+            hit = {"id": "2", "source": "MED", "pmcid": "PMC2"}
+            hits = [hit] if "HAS_FT:Y" in query else [{"id": "1", "source": "MED"}, hit]
+            return {"hitCount": len(hits), "resultList": {"result": hits}}
+
+        requests_mock.get(re.compile(r"/search.*keyword", re.I), json=search)
+
+        base = [
+            "europepmc",
+            "fetch",
+            "--keyword",
+            "keyword",
+            "--email",
+            "a@b.org",
+            "--max-results",
+            "1",
+        ]
+        for directory, options in [
+            ("single", []),
+            ("graph", ["--expand-references", "--yes"]),
+        ]:
+            result = runner.invoke(
+                cli, [*base, "--out", str(tmp_path / directory), *options]
+            )
+            assert result.exit_code == 0, result.output
+        assert apis.downloads == ["PMC2", "PMC2"]
+
     @pytest.mark.parametrize("workspace", [False, True])
     @pytest.mark.parametrize("seeds", [["--query", "x"], ["--pmcid", "1"]])
     def test_expanded_papers_resume_from_their_checkpoint(

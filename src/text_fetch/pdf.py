@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +29,11 @@ from lxml import etree as ET
 from text_fetch.common import clean, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.pmc import JATSValidator, ValidationStatus
-from text_fetch.preprint_files import owns_legacy_pdf_name, pdf_filename
+from text_fetch.preprint_files import (
+    owns_legacy_pdf_name,
+    pdf_filename,
+    recorded_pdf_digests,
+)
 
 if TYPE_CHECKING:
     from text_fetch.workspace import Workspace
@@ -192,6 +197,8 @@ def process_pdf(
     normalize_unicode: bool = False,
     ocr: bool = False,
     legacy_tei_mode: str | None = None,
+    *,
+    _legacy_history: dict[str, set[str]] | None = None,
 ) -> PDFProcessingResult:
     """Process a single PDF through GROBID pipeline.
 
@@ -224,7 +231,10 @@ def process_pdf(
         tei_cache_path = tei_cache_dir / f"{sha1}.{mode}.tei.xml"
         candidates.append(tei_cache_path)
         if mode == legacy_tei_mode:
-            candidates.append(tei_cache_dir / f"{pdf_path.stem}.{sha1[:8]}.tei.xml")
+            legacy = tei_cache_dir / f"{pdf_path.stem}.{sha1[:8]}.tei.xml"
+            known = (_legacy_history or {}).get(f"{tei_cache_dir.name}/{legacy.name}")
+            if not known or known == {sha1}:
+                candidates.append(legacy)
     for candidate in candidates:
         try:
             cached_tei = candidate.read_text(encoding="utf-8")
@@ -348,6 +358,10 @@ def process_pdf_batch(
         path for path, key in legacy_keys.items() if len(legacy_digests[key]) > 1
     }
 
+    @cache
+    def legacy_history() -> dict[str, set[str]]:
+        return recorded_pdf_digests(workspace)
+
     # Initialize clients
     grobid = GROBIDClient(grobid_url)
 
@@ -389,6 +403,7 @@ def process_pdf_batch(
                     legacy_tei_mode=legacy_tei_mode
                     if pdf_path not in ambiguous_inputs
                     else None,
+                    _legacy_history=legacy_history() if legacy_tei_mode else None,
                 )
 
                 # NCBI ID resolution (DOI -> PMID/PMCID)
@@ -415,6 +430,7 @@ def process_pdf_batch(
                     workspace,
                     ambiguous_legacy=pdf_path in ambiguous_inputs,
                     doi=doi,
+                    history=legacy_history,
                 )
                 if (
                     workspace

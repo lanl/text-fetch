@@ -1130,7 +1130,8 @@ class TestTarballCreateCLI:
         assert destination.samefile(xml)
 
     @pytest.mark.parametrize(
-        "target", [".text-fetch/workspace.json", "incomplete/draft.xml"]
+        "target",
+        [".text-fetch/workspace.json", "incomplete/draft.xml", ".expansion_plan.json"],
     )
     @pytest.mark.parametrize("link", ["direct", "hard", "symbolic", "linked-input"])
     def test_workspace_build_protects_metadata_and_excluded_articles(
@@ -1143,6 +1144,8 @@ class TestTarballCreateCLI:
             "<article>Draft</article>", "10.1234/draft", "pmc", "s", False, "draft.xml"
         )
         source = ws.path / target
+        if target == ".expansion_plan.json":
+            source.write_text('{"seed_pmcids": ["PMC1"]}', encoding="utf-8")
         original = source.read_bytes()
         destination = source
         if link != "direct":

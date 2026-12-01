@@ -259,6 +259,19 @@ class TestProcessPdfBatch:
         rows = json.loads(path.read_bytes())
         rows[doi.lower()]["file"] = "incomplete\\" + name
         path.write_text(json.dumps(rows), encoding="utf-8")
+        if new_doi != "unchanged":
+            ws.record_search(
+                {"source": "pdf"},
+                "text-fetch pdf batch",
+                {
+                    "results": [
+                        {
+                            "jats_path": "C:\\old-workspace\\incomplete\\" + name,
+                            "sha1": digest,
+                        }
+                    ]
+                },
+            )
         tei = sample_tei_xml
         if new_doi == "corrected":
             tei = tei.replace(doi, "10.1234/corrected")
@@ -275,6 +288,58 @@ class TestProcessPdfBatch:
             assert set(ws.doi_index) == {wanted.lower()}
             assert ws.doi_index.get(wanted)["file"] == f"valid/{name}"
             assert ws.doi_index.get(wanted)["pdf_sha1"] == digest
+
+    @pytest.mark.parametrize(
+        "prior_record", [False, True], ids=["index-only", "with-history"]
+    )
+    def test_one_pdf_cannot_claim_a_legacy_prefix_from_an_earlier_batch(
+        self, tmp_path, sample_tei_xml, prior_record
+    ):
+        import hashlib
+
+        ws = Workspace.init(tmp_path / "ws")
+        old_bytes = b"%PDF-1.4 13242"
+        new_bytes = b"%PDF-1.4 61658"
+        first = hashlib.sha1(old_bytes).hexdigest()
+        new = hashlib.sha1(new_bytes).hexdigest()
+        assert first[:8] == new[:8]
+        old_name = f"paper.{first[:8]}.jats.xml"
+        old = ws.add_file("<earlier/>", "10.1234/first", "pdf", "s", False, old_name)
+        pdf_dir = tmp_path / "later-inputs"
+        pdf_dir.mkdir()
+        (pdf_dir / "paper.pdf").write_bytes(new_bytes)
+        kw = {}
+        if prior_record:
+            cache = ws.path / "tei_cache" / f"paper.{first[:8]}.tei.xml"
+            cache.parent.mkdir()
+            cache.write_text(
+                sample_tei_xml.replace(
+                    _parse_tei_metadata(sample_tei_xml)["DOI"], "10.1234/first"
+                ),
+                encoding="utf-8",
+            )
+            ws.record_search(
+                {"source": "pdf"},
+                "text-fetch pdf batch",
+                {
+                    "results": [
+                        {"sha1": first, "jats_path": str(old), "tei_path": str(cache)}
+                    ]
+                },
+            )
+            kw["legacy_tei_mode"] = "fulltext"
+        tei = sample_tei_xml.replace(
+            _parse_tei_metadata(sample_tei_xml)["DOI"], "10.1234/later"
+        )
+        with patch.object(GROBIDClient, "process_pdf", return_value=tei) as submit:
+            result = process_pdf_batch(pdf_dir, ws.path, ws, **kw)
+        submit.assert_called_once()
+        assert result["valid"] == 1
+        assert old.read_text() == "<earlier/>"
+        assert Path(result["results"][0]["jats_path"]).name == f"{new}.jats.xml"
+        assert set(ws.doi_index) == {"10.1234/first", "10.1234/later"}
+        assert ws.manifest.statistics["total_incomplete"] == 1
+        assert ws.manifest.statistics["total_valid"] == 1
 
     @pytest.mark.parametrize(
         "workspace_mode", [False, True], ids=["plain", "workspace"]

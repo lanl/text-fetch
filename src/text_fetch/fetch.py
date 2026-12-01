@@ -1073,7 +1073,11 @@ def _fetch_plan_papers(
             )
         expanded_pmcids = expanded_pmcids[:max_expansion]
 
-    def fetch(pmcids: list[str], checkpoint_name: str) -> dict[str, Any]:
+    def fetch(
+        pmcids: list[str],
+        checkpoint_name: str,
+        checkpoint_pmcids: list[str] | None = None,
+    ) -> dict[str, Any]:
         # An explicit list has no date filter. Reuse workspace files by PMCID
         # when the search window or a retry includes DOI-less papers again.
         return fetch_europepmc(
@@ -1087,6 +1091,7 @@ def _fetch_plan_papers(
             api_key=api_key,
             checkpoint_name=checkpoint_name,
             update=workspace is not None,
+            checkpoint_pmcids=checkpoint_pmcids,
             keep_checkpoint=True,
         )
 
@@ -1099,14 +1104,20 @@ def _fetch_plan_papers(
     expanded_stats: dict[str, Any] = {"fetched": 0, "valid": 0}
     confirmed = confirm_expansion is None or confirm_expansion(plan)
     if expanded_pmcids and confirmed:
-        expanded_stats = fetch(expanded_pmcids, _EXPANDED_CHECKPOINT)
+        expanded_stats = fetch(
+            expanded_pmcids, _EXPANDED_CHECKPOINT, plan.expanded_pmcids
+        )
 
     # Both checkpoints go once every paper is done. An error (such as a
     # failed lookup, which leaves the paper out of the step's checkpoint)
     # means a paper isn't.
-    complete = confirmed and not any(
-        step.get("unfinished") or step.get("errors")
-        for step in (seed_stats, expanded_stats)
+    complete = (
+        confirmed
+        and len(expanded_pmcids) == len(plan.expanded_pmcids)
+        and not any(
+            step.get("unfinished") or step.get("errors")
+            for step in (seed_stats, expanded_stats)
+        )
     )
     if complete:
         checkpoint_dir = workspace.path if workspace else output_dir

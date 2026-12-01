@@ -306,7 +306,6 @@ def europepmc_fetch(
                     date_from=date_from,
                     date_to=date_to,
                     open_access_only=not include_non_oa,
-                    has_full_text=False,
                 )
             try:
                 expansion = _handle_europepmc_expansion(

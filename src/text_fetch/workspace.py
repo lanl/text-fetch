@@ -1260,11 +1260,18 @@ class Workspace:
         self, destinations: tuple[Path | None, Path], include_incomplete: bool
     ) -> None:
         """Protect workspace state and papers omitted from the archive."""
+        from .fetch import _PLAN_FILENAME
+
+        plan_path = self.path / _PLAN_FILENAME
         identities = {}
         for destination in destinations:
             if destination is None:
                 continue
             resolved = destination.resolve()
+            if resolved == plan_path:
+                raise ValueError(
+                    f"Archive destination is the workspace expansion plan: {destination}"
+                )
             parent = destination.parent.resolve()
             ancestors = {parent, *parent.parents, resolved, *resolved.parents}
             # samefile also recognizes alternate case on macOS and Windows.
@@ -1280,7 +1287,7 @@ class Workspace:
         excluded = (
             () if include_incomplete else iter_saved_articles(self.incomplete_dir)
         )
-        for source in chain(self.meta_dir.rglob("*"), excluded):
+        for source in chain((plan_path,), self.meta_dir.rglob("*"), excluded):
             try:
                 st = source.stat()
             except FileNotFoundError:

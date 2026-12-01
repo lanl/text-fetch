@@ -533,9 +533,11 @@ each mode with OCR. You can rerun the same PDFs with `--ocr` or switch from
 `--header-only` to full text. The batch updates the existing JATS article and
 moves it between `valid/` and `incomplete/` when its classification changes.
 Workspaces continue to skip a DOI owned by another PDF or source.
-New JATS files use the full PDF digest. If several inputs match an older
-short-hash filename, the batch preserves that file and saves separate new
-articles unless the workspace index identifies its owner.
+New JATS files use the full PDF digest. To update an older short-hash JATS
+file, text-fetch checks the original PDF digest in workspace search records
+or its DOI index. A matching indexed DOI can also identify a single legacy
+input. If ownership is unclear, the batch preserves the older article and
+saves the new extraction under its full digest.
 
 Older `<stem>.<hash>.tei.xml` files do not record how GROBID extracted them.
 If you know their original settings, add `--legacy-tei-mode fulltext`,

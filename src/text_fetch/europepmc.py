@@ -1413,6 +1413,8 @@ def fetch_europepmc(
     checkpoint_name: str = "europepmc",
     keep_checkpoint: bool = False,
     set_update_date: bool = True,
+    *,
+    checkpoint_pmcids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1452,6 +1454,8 @@ def fetch_europepmc(
             ``.text-fetch/checkpoint-<name>.json``. A fetch done in steps,
             such as the seed and expanded papers of a citation expansion,
             gives each step its own name.
+        checkpoint_pmcids: Full list from the expansion plan when this run
+            fetches only a prefix. A later uncapped resume uses the same checkpoint.
         keep_checkpoint: Save the checkpoint at the end even when every
             paper is done, for a caller that removes it after its last step.
         set_update_date: After a complete search, set the date the
@@ -1549,7 +1553,7 @@ def fetch_europepmc(
         "keywords": keywords,
         "date_from": date_from,
         "date_to": date_to,
-        "pmcids": pmcids,
+        "pmcids": checkpoint_pmcids if checkpoint_pmcids is not None else pmcids,
         "max_results": max_results,
         "open_access_only": open_access_only,
     }

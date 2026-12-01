@@ -549,7 +549,6 @@ def _run_source_update(
                 date_from=search_config.get("date_from"),
                 date_to=search_config.get("date_to"),
                 open_access_only=search_config.get("open_access_only", True),
-                has_full_text=False,
             )
             result = _handle_europepmc_expansion(
                 config=SearchConfig(

@@ -2320,6 +2320,25 @@ class TestUnifiedUpdate:
         unified_fetch(config, workspace=ws, email="a@b.org", expansion_plan=plan)
         assert ws.get_source_record("europepmc").last_fetch == plan.created_at
 
+    def test_resume_capped_plan_fetches_only_the_unselected_tail(
+        self, tmp_path, expansion_apis
+    ):
+        apis = expansion_apis()
+        config = SearchConfig.from_dict({**self.CONFIG, "expand_references": True})
+        options = dict(config=config, output_dir=tmp_path, email="a@b.org")
+        preview = unified_fetch(**options, dry_run=True)
+        plan = preview["expansion_result"]["expansion_plan"]
+        unified_fetch(**options, expansion_plan=plan, max_expansion=1)
+        assert apis.downloads == ["PMC1", "PMC11"]
+        assert ExpansionPlan.from_json(plan.path).fetched_at is None
+        requests = apis.expansion_requests()
+
+        resumed = unified_fetch(**options, resume=True)
+        assert resumed["total_fetched"] == 1
+        assert apis.downloads == ["PMC1", "PMC11", "PMC12"]
+        assert apis.expansion_requests() == requests
+        assert ExpansionPlan.from_json(plan.path).fetched_at is not None
+
     def test_explicit_plan_does_not_advance_search(
         self, tmp_path, expansion_apis, set_update_date
     ):

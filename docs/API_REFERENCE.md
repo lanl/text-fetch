@@ -662,6 +662,10 @@ To reuse TEI files created before extraction modes were recorded, pass
 `legacy_tei_mode="fulltext"`, `"fulltext-ocr"`, `"header"`, or `"header-ocr"`.
 When the requested mode matches, the batch also saves a mode-specific cache
 entry. The original TEI stays available.
+Workspace PDF search records store the input SHA-1 and the paths of its JATS
+and TEI. During migration these records identify older short-hash files even
+when a new extraction corrects or omits a DOI. An unverified older JATS file
+is preserved alongside the new full-digest output.
 
 ### Batch Processing with Workspace
 
