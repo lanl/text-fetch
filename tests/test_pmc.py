@@ -293,6 +293,64 @@ for the body validation check to pass successfully.</p></body>
         assert result.has_body is False
         assert any("parse error" in e.lower() for e in result.errors)
 
+    @pytest.mark.parametrize(
+        "namespace", ["", ' xmlns="http://jats.nlm.nih.gov"'], ids=["plain", "jats"]
+    )
+    def test_sub_article_and_references_do_not_supply_parent_content(self, namespace):
+        xml = f"""<article{namespace}>
+          <front><article-meta/></front>
+          <back><ref-list><ref><element-citation>
+            <article-title>Cited title</article-title>
+          </element-citation></ref></ref-list></back>
+          <sub-article>
+            <front-stub>
+              <article-id pub-id-type="pmcid">PMC999</article-id>
+              <abstract><p>Commentary on the article</p></abstract>
+            </front-stub>
+            <body><p>{"x" * BODY_MIN_CHARS}</p></body>
+          </sub-article>
+        </article>"""
+
+        result = JATSValidator().validate(xml)
+
+        assert result.status == ValidationStatus.INCOMPLETE
+        assert not result.has_title
+        assert not result.has_abstract
+        assert not result.has_body
+        assert result.body_chars == 0
+        assert result.pmcid is None
+
+    @pytest.mark.parametrize(
+        "namespace", ["", ' xmlns="http://jats.nlm.nih.gov"'], ids=["plain", "jats"]
+    )
+    def test_pmc_envelope_uses_the_articles_own_fields(self, namespace):
+        xml = f"""<pmc-articleset><article{namespace}>
+          <front><article-meta>
+            <article-id pub-id-type="pmc">123</article-id>
+            <title-group><article-title><italic>Title</italic></article-title></title-group>
+            <abstract> </abstract><abstract><p>Second abstract</p></abstract>
+          </article-meta></front>
+          <body><p>{"x" * BODY_MIN_CHARS}</p></body>
+        </article></pmc-articleset>"""
+
+        result = JATSValidator().validate(xml)
+
+        assert result.status == ValidationStatus.VALID
+        assert result.has_title and result.has_abstract and result.has_body
+        assert result.body_chars == BODY_MIN_CHARS
+        assert result.pmcid == "PMC123"
+
+    @pytest.mark.parametrize(
+        ("length", "status"),
+        [
+            (BODY_MIN_CHARS - 1, ValidationStatus.INCOMPLETE),
+            (BODY_MIN_CHARS, ValidationStatus.VALID),
+        ],
+    )
+    def test_body_only_fallback(self, length, status):
+        xml = f"<article><body><p>{'x' * length}</p></body></article>"
+        assert JATSValidator().validate(xml).status == status
+
     def test_custom_body_threshold(self):
         """Custom body_min_chars is respected."""
         # With low threshold, short body passes
@@ -343,6 +401,22 @@ for the body validation check to pass successfully.</p></body>
 
         assert result.status == ValidationStatus.INVALID
         assert any("file read error" in e.lower() for e in result.errors)
+
+    def test_validate_file_uses_xml_encoding(self, tmp_path: Path):
+        path = tmp_path / "latin1.xml"
+        xml = self.NO_BODY_JATS.replace(
+            'version="1.0"', 'version="1.0" encoding="ISO-8859-1"'
+        )
+        path.write_bytes(
+            xml.replace("Article Without Body Content", "Résumé").encode("latin-1")
+        )
+
+        assert JATSValidator().validate_file(path).status == ValidationStatus.VALID
+
+    def test_validate_file_reports_unknown_xml_encoding(self, tmp_path: Path):
+        path = tmp_path / "article.xml"
+        path.write_bytes(b'<?xml version="1.0" encoding="unknown-encoding"?><article/>')
+        assert JATSValidator().validate_file(path).status == ValidationStatus.INVALID
 
     def test_validate_jats_namespaced_xml(self):
         """JATS-namespaced XML (from GROBID) is validated correctly."""

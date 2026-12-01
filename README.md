@@ -557,14 +557,16 @@ so only use OCR when necessary.
 
 ## JATS Validation
 
-Downloaded articles are automatically sorted by completeness:
+An article qualifies as valid if it has a nonempty title or abstract in its
+own front matter, or at least 800 characters of body text. A title found only
+in a reference does not qualify the article.
 
 ```
 output/
-├── valid/           # Complete JATS (title + abstract + body≥1000 chars)
+├── valid/           # Meets at least one of the criteria above
 │   ├── PMC123456.xml
 │   └── ...
-├── incomplete/      # Missing required parts
+├── incomplete/      # Downloaded files that did not qualify
 │   ├── PMC789012.xml
 │   └── ...
 └── manifest.json    # Tracks contents + validation results
@@ -981,7 +983,7 @@ uv run text-fetch tarball create \
 - `--csv` - Include metadata CSV in tarball
 - `--recursive` / `-r` - Recursively search directories
 - `--pattern` - Glob pattern for XML files (default: `*.xml`)
-- `--include-incomplete` - Include files from incomplete/ directories
+- `--include-incomplete` - Include well-formed articles classified as incomplete and search any `incomplete/` directories in scope. Validation still excludes malformed XML.
 - `--validate/--no-validate` - Toggle JATS validation (default: validate)
 - `--compression` - Compression type: gz, bz2, none (default: gz)
 
@@ -994,6 +996,11 @@ corpus.tar.gz
 ├── metadata.csv                  # If --csv provided
 └── *.xml                         # JATS files (flat structure)
 ```
+
+The `command` string in `.text-fetch/provenance.json` uses POSIX shell quoting.
+To repeat the command on Windows, macOS or Linux, pass its `argv` array
+directly to `subprocess.run`. If a scan selects no files and the output archive
+already exists, the command keeps that archive and exits with an error.
 
 ### Workflow 10: Corpus Comparison (v0.3.1)
 
