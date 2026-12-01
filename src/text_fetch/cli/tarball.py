@@ -8,6 +8,14 @@ from pathlib import Path
 import click
 
 
+def _report_empty_selection(message: str, output_path: Path) -> None:
+    if output_path.exists():
+        raise click.ClickException(
+            f"{message} Kept the existing output at {output_path}."
+        )
+    click.echo(message)
+
+
 @click.group()
 @click.pass_context
 def tarball(ctx: click.Context) -> None:
@@ -162,7 +170,7 @@ def tarball_create(
     )
 
     if not files:
-        click.echo("No XML files found matching criteria.")
+        _report_empty_selection("No XML files found matching criteria.", output_path)
         return
 
     click.echo(f"Found {len(files)} XML files")
@@ -187,7 +195,7 @@ def tarball_create(
         excluded_files.update(stats["incomplete_files"])
     included_files = [path for path in files if path not in excluded_files]
     if not included_files:
-        click.echo("No files to include in tarball.")
+        _report_empty_selection("No files to include in tarball.", output_path)
         return
 
     # Create tarball
@@ -217,6 +225,7 @@ def tarball_create(
         command=shlex.join(args),
         sources_queried=None,
     )
+    provenance["argv"] = args
     embed_provenance(output_path, None, provenance)
 
     # Create and embed validation summary

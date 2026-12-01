@@ -997,6 +997,11 @@ corpus.tar.gz
 └── *.xml                         # JATS files (flat structure)
 ```
 
+The `command` string in `.text-fetch/provenance.json` uses POSIX shell quoting.
+To repeat the command on Windows, macOS or Linux, pass its `argv` array
+directly to `subprocess.run`. If a scan selects no files and the output archive
+already exists, the command keeps that archive and exits with an error.
+
 ### Workflow 10: Corpus Comparison (v0.3.1)
 
 Compare two corpora to measure overlap and evaluate coverage:

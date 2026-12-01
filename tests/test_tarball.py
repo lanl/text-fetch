@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -913,10 +916,31 @@ class TestTarballCreateCLI:
         with tarfile.open(output) as archive:
             assert "empty.xml" in archive.getnames()
 
-    def test_replay_selection_with_validation_disabled(
-        self, cli_runner: CliRunner, tmp_path: Path
+    @pytest.mark.parametrize(
+        "remove_input", [False, True], ids=["all-excluded", "no-inputs"]
+    )
+    def test_empty_selection_preserves_existing_archive_and_fails(
+        self, cli_runner: CliRunner, tmp_path: Path, remove_input: bool
     ) -> None:
-        source = tmp_path / "my sources"
+        source = tmp_path / "article.xml"
+        source.write_text(INCOMPLETE_JATS)
+        output = tmp_path / "previous.tar.gz"
+        args = ["tarball", "create", "-d", str(tmp_path), "-o", str(output)]
+        result = cli_runner.invoke(cli, [*args, "--include-incomplete"])
+        assert result.exit_code == 0, result.output
+        previous = output.read_bytes()
+
+        if remove_input:
+            source.unlink()
+        result = cli_runner.invoke(cli, args)
+        assert result.exit_code == 1
+        assert "Kept the existing output" in result.output
+        assert output.read_bytes() == previous
+
+    def test_replay_selection_with_validation_disabled(
+        self, cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = tmp_path / "collector's sources"
         incomplete = source / "incomplete"
         incomplete.mkdir(parents=True)
         (incomplete / "broken.nxml").write_text("<article>")
@@ -948,11 +972,13 @@ class TestTarballCreateCLI:
 
         _, provenance = read_tarball_provenance(output)
         assert provenance is not None
-        command = shlex.split(provenance["command"])
-        assert command[0] == "text-fetch"
+        argv = provenance["argv"]
+        assert argv[0] == "text-fetch"
+        assert shlex.split(provenance["command"]) == argv
         output.unlink()
-        replay = cli_runner.invoke(cli, command[1:])
-        assert replay.exit_code == 0, replay.output
+        monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+        replay = subprocess.run(argv, capture_output=True, text=True)
+        assert replay.returncode == 0, replay.stderr
         with tarfile.open(output, "r:bz2") as archive:
             assert set(archive.getnames()) == {
                 "broken.nxml",
