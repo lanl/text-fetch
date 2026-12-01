@@ -236,6 +236,19 @@ class TestFetchCheckpoint:
 
         assert checkpoint_path.exists()
 
+    @pytest.mark.usefixtures("windows_rename")
+    def test_save_replaces_the_previous_save(self, tmp_path: Path) -> None:
+        """Saving again overwrites the file, on Windows too."""
+        checkpoint = FetchCheckpoint.create({}, "pmc", 2)
+        checkpoint_path = get_checkpoint_path(tmp_path, "pmc")
+        checkpoint.save(checkpoint_path)
+        checkpoint.mark_complete("PMC1")
+
+        checkpoint.save(checkpoint_path)
+
+        assert FetchCheckpoint.load(checkpoint_path).completed == ["PMC1"]
+        assert not checkpoint_path.with_suffix(".tmp").exists()
+
     def test_atomic_save(self, tmp_path: Path) -> None:
         """Test that save is atomic (via temp file)."""
         checkpoint = FetchCheckpoint.create(

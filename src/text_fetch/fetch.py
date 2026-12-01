@@ -944,7 +944,8 @@ def deduplicate_by_doi(output_dir: Path) -> dict[str, Any]:
             source = rel_parts[0] if rel_parts else "unknown"
             subdir = rel_parts[1] if len(rel_parts) > 1 else "unknown"
             dest_name = f"{source}_{subdir}_{dup_file.name}"
-            dup_file.rename(duplicates_dir / dest_name)
+            # replace() overwrites a copy left by an earlier run, on Windows too
+            dup_file.replace(duplicates_dir / dest_name)
             removed_count += 1
         except OSError:
             pass

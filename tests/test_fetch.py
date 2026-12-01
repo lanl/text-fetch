@@ -251,6 +251,27 @@ class TestDeduplication:
         # Filename is now prefixed with source and subdir
         assert (tmp_path / "_duplicates" / "europepmc_valid_PMC456.xml").exists()
 
+    @pytest.mark.usefixtures("windows_rename")
+    def test_rerun_replaces_an_earlier_duplicate(self, tmp_path: Path) -> None:
+        """A duplicate is moved even if _duplicates holds one from a past run."""
+        article = (
+            '<article><front><article-meta><article-id pub-id-type="doi">'
+            "10.1234/test</article-id></article-meta></front></article>"
+        )
+        for source in ("pmc", "europepmc"):
+            saved = tmp_path / source / "valid" / "PMC1.xml"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(article)
+        earlier = tmp_path / "_duplicates" / "europepmc_valid_PMC1.xml"
+        earlier.parent.mkdir()
+        earlier.write_text("<article/>")
+
+        result = deduplicate_by_doi(tmp_path)
+
+        assert result["removed"] == 1
+        assert not (tmp_path / "europepmc" / "valid" / "PMC1.xml").exists()
+        assert earlier.read_text() == article
+
     def test_keeps_pmc_over_others(self, tmp_path: Path) -> None:
         """PMC articles take priority over others."""
         # Create test structure with same DOI

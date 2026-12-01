@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A fetch that ends with failed papers keeps its checkpoint, so `--resume` retries only the failed and unfinished papers and skips the ones already saved. A paper that succeeds on a retry is no longer listed as failed. The checkpoint used to be deleted once every paper had been tried, even when some failed, so `--resume` started over. Citation expansion doesn't resume yet.
+- On Windows, saving a checkpoint a second time no longer fails. The error used to count the paper being processed as failed, every time the checkpoint was saved after the first.
+- On Windows, DOI deduplication moves a duplicate even when `_duplicates/` already holds a copy from an earlier run. It used to leave the duplicate in place without a message.
 - Sources that share a workspace no longer overwrite or delete each other's checkpoint. An interrupted PMC fetch, for example, used to lose its checkpoint when a Europe PMC fetch finished in the same workspace.
 - `text-fetch fetch --expand` fetches every requested source in the order given: Europe PMC with citation expansion and the others without it. DOI deduplication and the manifest now cover all of them. It used to fetch only Europe PMC.
 - The `europepmc` source of `text-fetch fetch` passes the NCBI email and API key on, so its full-text downloads work.

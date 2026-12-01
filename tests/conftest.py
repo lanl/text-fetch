@@ -1,6 +1,26 @@
 """Pytest fixtures for text-fetch tests."""
 
+import os
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture
+def windows_rename(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make Path.rename refuse to overwrite an existing file, as on Windows.
+
+    On macOS and Linux, rename replaces the target, so code that relies on
+    that passes locally and fails on Windows.
+    """
+
+    def rename(self: Path, target: str | Path) -> Path:
+        if Path(target).exists():
+            raise FileExistsError(f"Cannot create a file that exists: {target}")
+        os.rename(self, target)
+        return Path(target)
+
+    monkeypatch.setattr(Path, "rename", rename)
 
 
 @pytest.fixture

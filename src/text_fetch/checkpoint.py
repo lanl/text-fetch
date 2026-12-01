@@ -181,11 +181,12 @@ class FetchCheckpoint:
             "output_path": self.output_path,
         }
 
-        # Write atomically via temp file
+        # Write atomically via temp file. replace() overwrites an earlier
+        # save on every platform; rename() fails on Windows if it exists.
         temp_path = path.with_suffix(".tmp")
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        temp_path.rename(path)
+        temp_path.replace(path)
 
         logger.debug(
             "Saved checkpoint: %d/%d completed",
