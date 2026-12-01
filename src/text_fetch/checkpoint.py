@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -195,9 +196,13 @@ class FetchCheckpoint:
     def mark_complete(self, paper_id: str) -> None:
         """Mark a paper as successfully completed.
 
+        A paper that failed on an earlier run and now succeeds is no longer
+        listed as failed.
+
         Args:
             paper_id: Paper identifier (DOI, PMCID, etc.).
         """
+        self.failed = [entry for entry in self.failed if entry["id"] != paper_id]
         if paper_id not in self.completed:
             self.completed.append(paper_id)
             self.last_update = datetime.now(UTC).isoformat()
@@ -349,50 +354,92 @@ class FetchCheckpoint:
         )
 
 
-def get_checkpoint_path(output_dir: Path) -> Path:
-    """Get the standard checkpoint file path for an output directory.
+def get_checkpoint_path(output_dir: Path, source: str) -> Path:
+    """Get the checkpoint file path for one source in an output directory.
+
+    Each source has its own file, so sources that share a directory, such
+    as a workspace, never overwrite or clear each other's checkpoint.
 
     Args:
         output_dir: Output directory path.
+        source: Source the checkpoint belongs to (e.g., "pmc").
 
     Returns:
-        Path to checkpoint file (.text-fetch/checkpoint.json).
+        Path to checkpoint file (.text-fetch/checkpoint-<source>.json).
     """
-    return output_dir / ".text-fetch" / "checkpoint.json"
+    return output_dir / ".text-fetch" / f"checkpoint-{source}.json"
 
 
-def load_checkpoint_if_exists(output_dir: Path) -> FetchCheckpoint | None:
-    """Load checkpoint from output directory if it exists.
+def load_checkpoint_if_exists(output_dir: Path, source: str) -> FetchCheckpoint | None:
+    """Load a source's checkpoint from an output directory if it exists.
 
     Args:
         output_dir: Output directory to check.
+        source: Source to resume.
 
     Returns:
-        FetchCheckpoint if found and valid, None otherwise.
+        FetchCheckpoint if found and valid, None otherwise. A checkpoint
+        whose recorded source is a different one is not used.
     """
-    checkpoint_path = get_checkpoint_path(output_dir)
+    checkpoint_path = get_checkpoint_path(output_dir, source)
     if not checkpoint_path.exists():
         return None
 
     try:
-        return FetchCheckpoint.load(checkpoint_path)
+        checkpoint = FetchCheckpoint.load(checkpoint_path)
     except CheckpointError as e:
         logger.warning("Failed to load checkpoint: %s", e)
         return None
 
+    if checkpoint.source != source:
+        logger.warning(
+            "Ignoring checkpoint %s: it was written for %s, not %s",
+            checkpoint_path,
+            checkpoint.source,
+            source,
+        )
+        return None
+    return checkpoint
 
-def clear_checkpoint(output_dir: Path) -> bool:
-    """Remove checkpoint file from output directory.
+
+def clear_checkpoint(output_dir: Path, source: str) -> bool:
+    """Remove a source's checkpoint file from an output directory.
 
     Args:
         output_dir: Output directory.
+        source: Source whose checkpoint to remove.
 
     Returns:
         True if checkpoint was removed, False if not found.
     """
-    checkpoint_path = get_checkpoint_path(output_dir)
+    checkpoint_path = get_checkpoint_path(output_dir, source)
     if checkpoint_path.exists():
         checkpoint_path.unlink()
         logger.info("Cleared checkpoint: %s", checkpoint_path)
         return True
+    return False
+
+
+def finish_checkpoint(
+    checkpoint: FetchCheckpoint, output_dir: Path, paper_ids: Iterable[str]
+) -> bool:
+    """Save or remove a checkpoint at the end of a fetch.
+
+    The checkpoint is removed only when every paper in ``paper_ids`` is
+    complete. Otherwise it is saved, so ``--resume`` skips the completed
+    papers and retries the failed and unfinished ones.
+
+    Args:
+        checkpoint: The fetch's checkpoint.
+        output_dir: Output directory the checkpoint belongs to.
+        paper_ids: IDs of every paper the fetch set out to download.
+
+    Returns:
+        True if the checkpoint was removed, False if it was saved.
+    """
+    completed = set(checkpoint.completed)
+    if all(paper_id in completed for paper_id in paper_ids):
+        clear_checkpoint(output_dir, checkpoint.source)
+        return True
+    checkpoint.save(get_checkpoint_path(output_dir, checkpoint.source))
     return False

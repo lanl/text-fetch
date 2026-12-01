@@ -10,6 +10,7 @@ from text_fetch.checkpoint import (
     CheckpointError,
     FetchCheckpoint,
     clear_checkpoint,
+    finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
@@ -257,12 +258,12 @@ class TestCheckpointHelpers:
 
     def test_get_checkpoint_path(self, tmp_path: Path) -> None:
         """Test getting checkpoint path."""
-        path = get_checkpoint_path(tmp_path)
-        assert path == tmp_path / ".text-fetch" / "checkpoint.json"
+        path = get_checkpoint_path(tmp_path, "pmc")
+        assert path == tmp_path / ".text-fetch" / "checkpoint-pmc.json"
 
     def test_load_checkpoint_if_exists_not_found(self, tmp_path: Path) -> None:
         """Test loading non-existent checkpoint returns None."""
-        result = load_checkpoint_if_exists(tmp_path)
+        result = load_checkpoint_if_exists(tmp_path, "test")
         assert result is None
 
     def test_load_checkpoint_if_exists_found(self, tmp_path: Path) -> None:
@@ -273,20 +274,20 @@ class TestCheckpointHelpers:
             total_expected=10,
         )
 
-        checkpoint_path = get_checkpoint_path(tmp_path)
+        checkpoint_path = get_checkpoint_path(tmp_path, "test")
         checkpoint.save(checkpoint_path)
 
-        loaded = load_checkpoint_if_exists(tmp_path)
+        loaded = load_checkpoint_if_exists(tmp_path, "test")
         assert loaded is not None
         assert loaded.checkpoint_id == checkpoint.checkpoint_id
 
     def test_load_checkpoint_if_exists_corrupted(self, tmp_path: Path) -> None:
         """Test loading corrupted checkpoint returns None."""
-        checkpoint_path = get_checkpoint_path(tmp_path)
+        checkpoint_path = get_checkpoint_path(tmp_path, "test")
         checkpoint_path.parent.mkdir(parents=True)
         checkpoint_path.write_text("corrupted data")
 
-        result = load_checkpoint_if_exists(tmp_path)
+        result = load_checkpoint_if_exists(tmp_path, "test")
         assert result is None
 
     def test_clear_checkpoint(self, tmp_path: Path) -> None:
@@ -297,19 +298,88 @@ class TestCheckpointHelpers:
             total_expected=10,
         )
 
-        checkpoint_path = get_checkpoint_path(tmp_path)
+        checkpoint_path = get_checkpoint_path(tmp_path, "test")
         checkpoint.save(checkpoint_path)
 
         assert checkpoint_path.exists()
 
-        result = clear_checkpoint(tmp_path)
+        result = clear_checkpoint(tmp_path, "test")
         assert result is True
         assert not checkpoint_path.exists()
 
     def test_clear_checkpoint_not_found(self, tmp_path: Path) -> None:
         """Test clearing non-existent checkpoint returns False."""
-        result = clear_checkpoint(tmp_path)
+        result = clear_checkpoint(tmp_path, "test")
         assert result is False
+
+
+class TestPerSourceCheckpoints:
+    """Each source keeps its own checkpoint file (#19)."""
+
+    def test_sources_do_not_share_a_checkpoint(self, tmp_path: Path) -> None:
+        """Clearing one source's checkpoint leaves another's in place."""
+        for source in ("pmc", "europepmc"):
+            checkpoint = FetchCheckpoint.create({}, source, 1)
+            checkpoint.save(get_checkpoint_path(tmp_path, source))
+
+        assert clear_checkpoint(tmp_path, "europepmc") is True
+
+        assert load_checkpoint_if_exists(tmp_path, "europepmc") is None
+        loaded = load_checkpoint_if_exists(tmp_path, "pmc")
+        assert loaded is not None and loaded.source == "pmc"
+
+    def test_refuses_another_sources_checkpoint(self, tmp_path: Path) -> None:
+        """A file whose recorded source doesn't match is not resumed from."""
+        checkpoint = FetchCheckpoint.create({}, "arxiv", 1)
+        checkpoint.mark_complete("2401.00001")
+        checkpoint.save(get_checkpoint_path(tmp_path, "pmc"))
+
+        assert load_checkpoint_if_exists(tmp_path, "pmc") is None
+
+    def test_old_shared_file_is_ignored(self, tmp_path: Path) -> None:
+        """The checkpoint.json that every source shared is never read."""
+        checkpoint = FetchCheckpoint.create({}, "pmc", 1)
+        checkpoint.save(tmp_path / ".text-fetch" / "checkpoint.json")
+
+        assert load_checkpoint_if_exists(tmp_path, "pmc") is None
+
+
+class TestFinishCheckpoint:
+    """A checkpoint is kept until every paper is complete (#19)."""
+
+    def test_kept_while_a_paper_failed_or_was_not_reached(self, tmp_path: Path) -> None:
+        """The saved file records what's done and what failed."""
+        checkpoint = FetchCheckpoint.create({}, "pmc", 3)
+        checkpoint.mark_complete("PMC1")
+        checkpoint.mark_failed("PMC2", "HTTP 500")
+
+        cleared = finish_checkpoint(checkpoint, tmp_path, ["PMC1", "PMC2", "PMC3"])
+
+        assert cleared is False
+        saved = load_checkpoint_if_exists(tmp_path, "pmc")
+        assert saved is not None
+        assert saved.completed == ["PMC1"]
+        assert saved.is_failed("PMC2")
+
+    def test_cleared_when_every_paper_is_complete(self, tmp_path: Path) -> None:
+        """A finished fetch leaves no checkpoint behind."""
+        checkpoint = FetchCheckpoint.create({}, "pmc", 2)
+        checkpoint.save(get_checkpoint_path(tmp_path, "pmc"))
+        checkpoint.mark_complete("PMC1")
+        checkpoint.mark_complete("PMC2")
+
+        assert finish_checkpoint(checkpoint, tmp_path, ["PMC1", "PMC2"]) is True
+        assert not get_checkpoint_path(tmp_path, "pmc").exists()
+
+    def test_retried_paper_is_no_longer_failed(self) -> None:
+        """A paper that fails and then succeeds counts only as complete."""
+        checkpoint = FetchCheckpoint.create({}, "pmc", 1)
+        checkpoint.mark_failed("PMC1", "HTTP 500")
+
+        checkpoint.mark_complete("PMC1")
+
+        assert not checkpoint.is_failed("PMC1")
+        assert checkpoint.get_progress()["failed"] == 0
 
 
 class TestCheckpointSaveIntervals:

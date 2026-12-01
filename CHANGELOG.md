@@ -8,12 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Each source keeps its resume checkpoint in its own file, `.text-fetch/checkpoint-<source>.json`, and won't resume from a file written for another source. The old shared `.text-fetch/checkpoint.json` is no longer read, so a fetch interrupted before upgrading starts over.
+- In the Python API, `get_checkpoint_path`, `load_checkpoint_if_exists` and `clear_checkpoint` take the source as a second argument. `finish_checkpoint` saves a checkpoint at the end of a fetch, or removes it once every paper is complete.
 - With `--expand` or `--from-plan`, `text-fetch fetch` saves Europe PMC files in the `europepmc` folder of the output directory, as it does without those options. Archives made with `--tarball` list them under `europepmc/`. They used to go directly in the output directory. The dry-run plan file stays at `<out>/.expansion_plan.json`.
 - `text-fetch fetch --dry-run` needs an expansion flag and `europepmc` as the only source, and can't be used with `--from-plan`. Other combinations used to ignore `--dry-run`, so part or all of the fetch ran without a preview.
 - `text-fetch fetch` with the `europepmc` source or `--from-plan`, and `text-fetch europepmc fetch`, need an NCBI email. Without one, they used to download nothing and report success.
 - In the Python API, `unified_fetch` raises `ValueError` for a dry run it can't preview and for an expansion plan without an email. A dry run raises `requests.RequestException` when the Europe PMC search fails; it used to return a preview with no seeds. The `europepmc` source without an email is reported as a failed source.
 
 ### Fixed
+- A fetch that ends with failed papers keeps its checkpoint, so `--resume` retries only the failed and unfinished papers and skips the ones already saved. A paper that succeeds on a retry is no longer listed as failed. The checkpoint used to be deleted once every paper had been tried, even when some failed, so `--resume` started over. Citation expansion doesn't resume yet.
+- Sources that share a workspace no longer overwrite or delete each other's checkpoint. An interrupted PMC fetch, for example, used to lose its checkpoint when a Europe PMC fetch finished in the same workspace.
 - `text-fetch fetch --expand` fetches every requested source in the order given: Europe PMC with citation expansion and the others without it. DOI deduplication and the manifest now cover all of them. It used to fetch only Europe PMC.
 - The `europepmc` source of `text-fetch fetch` passes the NCBI email and API key on, so its full-text downloads work.
 - `text-fetch fetch` exits with status 1 when any source fails, not only when a search fails. A failed Europe PMC search during expansion counts as a failed source; it used to look like a search with no results. A failed source also keeps `--tarball-only` from removing the raw files.

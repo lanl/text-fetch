@@ -282,7 +282,7 @@ class TestUnifiedFetchCommand:
         requests_mock.get(first_url, json=first)
         failed = requests_mock.get(next_url, status_code=503)
         ws = Workspace.init(tmp_path / "ws")
-        checkpoint = get_checkpoint_path(ws.path)
+        checkpoint = get_checkpoint_path(ws.path, source)
         FetchCheckpoint.create({"query": "optics"}, source, 2, ws.path).save(checkpoint)
         original = checkpoint.read_bytes()
         command = [source, "fetch", *options]

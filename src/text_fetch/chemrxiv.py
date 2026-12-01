@@ -22,7 +22,7 @@ import requests
 
 from .checkpoint import (
     FetchCheckpoint,
-    clear_checkpoint,
+    finish_checkpoint,
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
@@ -557,10 +557,10 @@ def fetch_chemrxiv(
 
     # Load or create checkpoint
     checkpoint: FetchCheckpoint | None = None
-    checkpoint_path = get_checkpoint_path(output_path)
+    checkpoint_path = get_checkpoint_path(output_path, "chemrxiv")
 
     if resume:
-        checkpoint = load_checkpoint_if_exists(output_path)
+        checkpoint = load_checkpoint_if_exists(output_path, "chemrxiv")
         if checkpoint:
             # Validate config hasn't changed
             if not checkpoint.validate_config(fetch_config):
@@ -603,8 +603,8 @@ def fetch_chemrxiv(
         if progress_callback:
             progress_callback(article.item_id, i, total)
 
-        # Skip if already completed in checkpoint
-        if checkpoint.is_complete(article.item_id):
+        # Skip papers completed earlier; failed ones are retried
+        if checkpoint.should_skip(article.item_id):
             stats["skipped"] += 1
             continue
 
@@ -661,15 +661,11 @@ def fetch_chemrxiv(
             checkpoint.mark_failed(article.item_id, str(e))
             checkpoint.save_if_needed(checkpoint_path)
 
-    # Final checkpoint save and cleanup
-    checkpoint.save(checkpoint_path)
-
-    # Clear checkpoint on successful completion (all attempted)
-    attempted = stats["converted"] + stats["errors"] + stats["duplicates_skipped"]
-    if attempted >= len(articles) - stats["resumed_from"]:
-        clear_checkpoint(output_path)
-        if verbose:
-            logger.info("Fetch complete, checkpoint cleared")
+    # Keep the checkpoint until every paper is complete, so --resume
+    # retries the failed and unfinished papers and skips the rest
+    ids = [a.item_id for a in articles]
+    if finish_checkpoint(checkpoint, output_path, ids) and verbose:
+        logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
     if workspace and stats["errors"] == 0:

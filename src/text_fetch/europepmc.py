@@ -1244,7 +1244,7 @@ def fetch_europepmc(
     """
     from .checkpoint import (
         FetchCheckpoint,
-        clear_checkpoint,
+        finish_checkpoint,
         get_checkpoint_path,
         load_checkpoint_if_exists,
     )
@@ -1380,10 +1380,10 @@ def fetch_europepmc(
 
     # Load or create checkpoint
     checkpoint = None
-    checkpoint_path = get_checkpoint_path(output_path)
+    checkpoint_path = get_checkpoint_path(output_path, "europepmc")
 
     if resume:
-        checkpoint = load_checkpoint_if_exists(output_path)
+        checkpoint = load_checkpoint_if_exists(output_path, "europepmc")
         if checkpoint:
             # Validate config hasn't changed
             if not checkpoint.validate_config(fetch_config):
@@ -1434,8 +1434,8 @@ def fetch_europepmc(
         if progress_callback:
             progress_callback(article_pmcid, i, total)
 
-        # Skip if already completed in checkpoint
-        if checkpoint.is_complete(article_pmcid):
+        # Skip papers completed earlier; failed ones are retried
+        if checkpoint.should_skip(article_pmcid):
             stats["skipped"] += 1
             continue
 
@@ -1519,15 +1519,11 @@ def fetch_europepmc(
             checkpoint.mark_failed(article_pmcid, str(e))
             checkpoint.save_if_needed(checkpoint_path)
 
-    # Final checkpoint save and cleanup
-    checkpoint.save(checkpoint_path)
-
-    # Clear checkpoint on successful completion (all attempted)
-    attempted = stats["fetched"] + stats["errors"] + stats["duplicates_skipped"]
-    if attempted >= len(fetchable) - stats["resumed_from"]:
-        clear_checkpoint(output_path)
-        if verbose:
-            logger.info("Fetch complete, checkpoint cleared")
+    # Keep the checkpoint until every paper is complete, so --resume
+    # retries the failed and unfinished papers and skips the rest
+    ids = [a.pmcid for a in fetchable if a.pmcid]
+    if finish_checkpoint(checkpoint, output_path, ids) and verbose:
+        logger.info("Fetch complete, checkpoint cleared")
 
     # Keep the update window open for unavailable full text.
     if workspace and stats["errors"] == 0 and not has_unavailable_full_text:

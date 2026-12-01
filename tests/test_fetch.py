@@ -1651,6 +1651,58 @@ class TestEuropepmcSourceDownloads:
         assert sorted(p.name for p in valid.iterdir()) == ["PMC1.xml", "PMC2.xml"]
 
 
+class TestResumeInSharedWorkspace:
+    """Each source resumes from its own checkpoint in a workspace (#19)."""
+
+    def test_pmc_resumes_after_europepmc_finished(
+        self, tmp_path: Path, requests_mock
+    ) -> None:
+        """PMC's unfinished paper is the only download when the run resumes."""
+        from text_fetch.workspace import Workspace
+
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            json={
+                "hitCount": 1,
+                "resultList": {
+                    "result": [
+                        {"id": "9", "source": "MED", "pmcid": "PMC9", "doi": "10.1/e9"}
+                    ]
+                },
+            },
+        )
+        unavailable = {"PMC2"}
+        downloads: list[str] = []
+
+        def fetch_pmc_xml(pmcid: str, **kwargs: Any) -> str | None:
+            downloads.append(pmcid)
+            return None if pmcid in unavailable else TestExpansionInvalidPmcid.JATS
+
+        ws = Workspace.init(tmp_path / "ws")
+        config = SearchConfig.from_dict(
+            {"author": "x", "sources": ["pmc", "europepmc"]}
+        )
+        with patch("text_fetch.ncbi.NCBIClient") as factory:
+            # pmc uses the client as a context manager; europepmc doesn't
+            client = factory.return_value
+            client.__enter__.return_value = client
+            client.search_pubmed.return_value = (["1", "2"], 2)
+            client.get_pmcids.return_value = {"1": "PMC1", "2": "PMC2"}
+            client.fetch_pmc_xml.side_effect = fetch_pmc_xml
+
+            first = unified_fetch(config=config, workspace=ws, email="a@b.org")
+            unavailable.clear()
+            downloads.clear()
+            second = unified_fetch(
+                config=config, workspace=ws, email="a@b.org", resume=True
+            )
+
+        assert first["per_source"]["pmc"]["fetched"] == 1
+        assert first["per_source"]["europepmc"]["fetched"] == 1
+        assert downloads == ["PMC2"]
+        assert second["per_source"]["pmc"]["resumed_from"] == 1
+
+
 class TestDryRunScope:
     """A dry run never downloads anything (#9)."""
 
