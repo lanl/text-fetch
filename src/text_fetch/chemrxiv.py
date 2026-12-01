@@ -280,7 +280,7 @@ class ChemrxivClient:
             .removeprefix("chemrxiv-")
             .removeprefix("chemrxiv.")
         )
-        if not re.fullmatch(r"(?:[0-9]{4}-[a-z0-9-]+|[0-9]+(?:[./]v[0-9]+)?)", value):
+        if not re.fullmatch(r"(?:[0-9]{4}-[a-z0-9-]+|[0-9]+)(?:[./]v[0-9]+)?", value):
             raise ValueError(
                 f"Unrecognized ChemRxiv identifier {item_id!r}. Supply the ChemRxiv DOI."
             )

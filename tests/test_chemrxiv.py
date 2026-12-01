@@ -104,6 +104,7 @@ class TestChemrxivClient:
                 "https://chemrxiv.org/doi/pdf/10.26434/chemrxiv.15002900%2Fv1?download=yes",
                 "15002900/v1",
             ),
+            ("10.26434/chemrxiv-2025-7s39f/v2", "2025-7s39f/v2"),
             ("10.26434/chemrxiv.7808351.v1", "7808351.v1"),
             ("item_2024-abc123", "2024-abc123"),
             ("2024-abc123", "2024-abc123"),
