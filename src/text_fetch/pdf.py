@@ -182,6 +182,8 @@ ProgressCallback = Callable[[str, int, int], None]
 # "-ocr" modes without doing OCR, so those entries are never read as OCR output.
 OCR_MODE_SUFFIX = "-ocrmypdf"
 
+EARLIER_ARTICLE_ISSUE = "https://github.com/lanl/text-fetch/issues/64"
+
 
 def _earlier_pdf_articles(workspace: Workspace, filename: str, doi: str) -> list[str]:
     """Articles an earlier extraction of a PDF saved, other than the DOI's owner.
@@ -544,11 +546,12 @@ def process_pdf_batch(
                         logger.warning(
                             "Kept %s from an earlier extraction of %s: the new "
                             "extraction has DOI %s, which another article owns, "
-                            "so a fresh run wouldn't save it. Delete it if it's "
-                            "the same paper.",
+                            "so a fresh run wouldn't save it. Deleting the file "
+                            "by hand leaves its DOI in the workspace; see %s",
                             kept,
                             pdf_path,
                             doi,
+                            EARLIER_ARTICLE_ISSUE,
                         )
                         result.notes.append(f"kept_earlier_article:{kept}")
                     workspace.record_duplicate_skip(doi)

@@ -597,15 +597,21 @@ each run tries OCR again.
 In a workspace, a scan's OCR'd extraction may have a DOI that another article
 already owns, such as the same paper from PMC. The batch skips it as a duplicate
 and keeps the scan's article from an earlier run without OCR, which a fresh run
-wouldn't save. The summary counts these (`Earlier articles kept`), their notes
-include `kept_earlier_article` with the article's path, and you can delete them.
+wouldn't save. The summary counts these (`Earlier articles kept`), and their
+notes include `kept_earlier_article` with the article's path. Don't delete these
+files by hand: the workspace would still list their DOIs and count them, and
+would skip a later article with one of those DOIs as a duplicate. See
+[issue #64](https://github.com/lanl/text-fetch/issues/64).
 
 OCRmyPDF skips every page that has any text, so a scanned page that carries a
 little real text, such as a "Downloaded from ..." stamp, isn't OCR'd, and an old
 scan keeps the OCR layer it came with, however poor. Tesseract also reads
 English by default. For these files, run OCRmyPDF yourself, write the results to
 a folder outside the originals (`pdf batch` also reads subfolders), and process
-that folder without `--ocr`:
+that folder without `--ocr`, into a new output folder or workspace. Articles are
+named by the PDF's content, so in the output that already holds the originals'
+articles, an OCR'd copy would be saved beside its original's article, or, in a
+workspace where that article has the same DOI, skipped as a duplicate of it:
 
 ```bash
 mkdir -p ./ocr
@@ -613,7 +619,7 @@ mkdir -p ./ocr
 ocrmypdf --force-ocr --output-type pdf ./scans/old.pdf ./ocr/old.pdf
 # German text: needs tesseract-lang (Homebrew) or tesseract-ocr-deu (apt)
 ocrmypdf -l deu --skip-text --output-type pdf ./scans/paper.pdf ./ocr/paper.pdf
-uv run text-fetch pdf batch --dir ./ocr --out ./output
+uv run text-fetch pdf batch --dir ./ocr --out ./output-ocr
 ```
 
 Expect weaker results from old scanned papers even after OCR, especially in
