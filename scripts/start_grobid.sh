@@ -11,6 +11,18 @@ GROBID_NAME="grobid"
 GROBID_PORT=8070
 GROBID_ADMIN_PORT=8071
 
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker is not installed. See 'Setting up GROBID' in README.md." >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: Docker is not running, or this user can't use it." >&2
+  echo "  macOS with Colima: colima start" >&2
+  echo "  Linux: start the docker service, and join the docker group or use sudo" >&2
+  echo "See 'Setting up GROBID' in README.md." >&2
+  exit 1
+fi
+
 echo "Starting GROBID service..."
 
 # Remove existing container if present (ignore errors if it doesn't exist)

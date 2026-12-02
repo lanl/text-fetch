@@ -28,6 +28,7 @@ from lxml import etree as ET
 
 from text_fetch.common import clean, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
+from text_fetch.ocr import OCRFailedError, OCRUnavailableError, require_ocrmypdf
 from text_fetch.pmc import JATSValidator, ValidationStatus
 from text_fetch.preprint_files import (
     owns_legacy_pdf_name,
@@ -177,6 +178,66 @@ def _parse_tei_metadata(
 
 ProgressCallback = Callable[[str, int, int], None]
 
+# OCR output is cached under its own mode. Earlier versions cached TEI under
+# "-ocr" modes without doing OCR, so those entries are never read as OCR output.
+OCR_MODE_SUFFIX = "-ocrmypdf"
+
+EARLIER_ARTICLE_ISSUE = "https://github.com/lanl/text-fetch/issues/64"
+
+
+def _earlier_pdf_articles(workspace: Workspace, filename: str, doi: str) -> list[str]:
+    """Articles an earlier extraction of a PDF saved, other than the DOI's owner.
+
+    When a PDF's new extraction has a DOI another article owns, the batch skips
+    it, but an earlier run may have saved this PDF's article under another DOI
+    or none. Removing that article safely needs every DOI owner in the batch
+    settled first, so the batch keeps it and reports it.
+    """
+    entry = workspace.doi_index.get(doi) or {}
+    owner = workspace.path / str(entry.get("file", "")).replace("\\", "/")
+    kept = []
+    for class_dir in (workspace.valid_dir, workspace.incomplete_dir):
+        path = class_dir / filename
+        if not path.is_file():
+            continue
+        # On a case-insensitive volume the owner may be this file by another
+        # spelling.
+        if owner.is_file() and path.samefile(owner):
+            continue
+        kept.append(path.relative_to(workspace.path).as_posix())
+    return kept
+
+
+def plain_legacy_mode(mode: str | None) -> str | None:
+    """Read an OCR legacy TEI mode as the extraction it really was.
+
+    Versions before OCRmyPDF support never did OCR: GROBID ignored their `ocr`
+    field. TEI they cached under `fulltext-ocr` or `header-ocr` is a plain
+    `fulltext` or `header` extraction.
+    """
+    if mode is not None and mode.endswith("-ocr"):
+        return mode.removesuffix("-ocr")
+    return mode
+
+
+def _read_cached_tei(
+    result: PDFProcessingResult, path: Path, normalize_unicode: bool
+) -> bool:
+    """Load TEI cached at `path` into `result`; False if it can't be used."""
+    try:
+        cached_tei = path.read_text(encoding="utf-8")
+        metadata = _parse_tei_metadata(cached_tei, normalize_unicode)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, ET.XMLSyntaxError) as e:
+        result.notes.append(f"tei_cache_read_error:{e}")
+        return False
+    result.tei_xml = cached_tei
+    result.metadata = metadata
+    result.source = "cache"
+    result.tei_path = str(path)
+    return True
+
 
 def _save_tei(result: PDFProcessingResult, path: Path, tei: str) -> None:
     try:
@@ -210,12 +271,22 @@ def process_pdf(
         jats_output_dir: Directory for JATS output (optional).
         prefer_fulltext: If True, use processFulltextDocument first.
         normalize_unicode: If True, convert Unicode to ASCII.
-        ocr: If True, enable OCR for scanned PDFs.
+        ocr: If True, run OCRmyPDF on the PDF before GROBID. If OCRmyPDF
+            can't process this file, the result carries an `ocr_failed` note
+            and uses the plain extraction: the cached one for this mode, or
+            GROBID's extraction of the original, cached under the plain mode.
+            The next run tries OCR again.
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
+            `fulltext-ocr` and `header-ocr` are read as `fulltext` and
+            `header` (see `plain_legacy_mode`).
 
     Returns:
         PDFProcessingResult with the extracted or cached TEI in `tei_xml`.
+
+    Raises:
+        OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or can't run.
     """
+    legacy_tei_mode = plain_legacy_mode(legacy_tei_mode)
     sha1 = sha1_of_file(str(pdf_path))
     result = PDFProcessingResult(
         pdf_path=str(pdf_path),
@@ -224,10 +295,11 @@ def process_pdf(
 
     tei_cache_path = None
     candidates = []
+    plain_mode = "fulltext" if prefer_fulltext else "header"
     if tei_cache_dir:
-        mode = "fulltext" if prefer_fulltext else "header"
+        mode = plain_mode
         if ocr:
-            mode += "-ocr"
+            mode += OCR_MODE_SUFFIX
         tei_cache_path = tei_cache_dir / f"{sha1}.{mode}.tei.xml"
         candidates.append(tei_cache_path)
         if mode == legacy_tei_mode:
@@ -245,8 +317,20 @@ def process_pdf(
             result.notes.append(f"tei_cache_read_error:{e}")
         else:
             if tei_cache_path is not None and candidate != tei_cache_path:
-                if not owns_legacy_pdf_name(
-                    candidate.parent, candidate.name, f"tei:{sha1}:{legacy_tei_mode}"
+                if not (
+                    owns_legacy_pdf_name(
+                        candidate.parent,
+                        candidate.name,
+                        f"tei:{sha1}:{legacy_tei_mode}",
+                    )
+                    # Earlier versions claimed the same plain extraction under
+                    # an OCR mode (see plain_legacy_mode).
+                    or owns_legacy_pdf_name(
+                        candidate.parent,
+                        candidate.name,
+                        f"tei:{sha1}:{legacy_tei_mode}-ocr",
+                        claim=False,
+                    )
                 ):
                     continue
                 _save_tei(result, tei_cache_path, cached_tei)
@@ -257,9 +341,23 @@ def process_pdf(
             logger.debug("Loaded TEI from cache: %s", candidate)
             return result
 
-    tei_xml = grobid_client.process_pdf(
-        pdf_path.read_bytes(), full_text=prefer_fulltext, ocr=ocr
-    )
+    pdf_content = pdf_path.read_bytes()
+    try:
+        tei_xml = grobid_client.process_pdf(
+            pdf_content, full_text=prefer_fulltext, ocr=ocr
+        )
+    except OCRFailedError as exc:
+        logger.warning("OCR failed for %s; using the original PDF: %s", pdf_path, exc)
+        result.notes.append(f"ocr_failed:{exc}")
+        # This extraction isn't OCR output: cache it under the plain mode, and
+        # reuse one cached there, so a file that never OCRs is sent once.
+        if tei_cache_dir:
+            tei_cache_path = tei_cache_dir / f"{sha1}.{plain_mode}.tei.xml"
+            if _read_cached_tei(result, tei_cache_path, normalize_unicode):
+                return result
+        tei_xml = grobid_client.process_pdf(
+            pdf_content, full_text=prefer_fulltext, ocr=False
+        )
     if not tei_xml:
         result.notes.append("grobid_processing_failed")
         return result
@@ -307,12 +405,16 @@ def process_pdf_batch(
         email: Email for NCBI API (required if resolve_ncbi).
         api_key: NCBI API key (optional).
         normalize_unicode: Convert Unicode to ASCII.
-        ocr: Enable OCR for scanned PDFs.
+        ocr: Run OCRmyPDF on each PDF before GROBID (see `process_pdf`).
         progress_callback: Optional callback(pdf_name, current, total).
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
 
     Returns:
         Dictionary with processing statistics and results.
+
+    Raises:
+        OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or stops
+            working, which would fail every remaining file the same way.
     """
     pdfs = find_pdfs(pdf_dir)
     total = len(pdfs)
@@ -326,6 +428,8 @@ def process_pdf_batch(
             "errors": 0,
             "results": [],
         }
+    if ocr:
+        require_ocrmypdf()
 
     # Set up directories based on workspace or output_dir
     if workspace:
@@ -438,6 +542,19 @@ def process_pdf_batch(
                     and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
                 ):
                     logger.debug("Skipping duplicate: %s", doi)
+                    for kept in _earlier_pdf_articles(workspace, jats_filename, doi):
+                        logger.warning(
+                            "Kept %s from an earlier extraction of %s: the new "
+                            "extraction has DOI %s, which another article owns, "
+                            "so a fresh run wouldn't save it. Deleting the file "
+                            "by hand leaves its DOI, if it has one, in the "
+                            "workspace's DOI index; see %s",
+                            kept,
+                            pdf_path,
+                            doi,
+                            EARLIER_ARTICLE_ISSUE,
+                        )
+                        result.notes.append(f"kept_earlier_article:{kept}")
                     workspace.record_duplicate_skip(doi)
                     duplicates_skipped += 1
                     result.notes.append("duplicate_doi_skipped")
@@ -494,6 +611,8 @@ def process_pdf_batch(
 
                 results.append(result.to_dict())
 
+            except OCRUnavailableError:
+                raise
             except Exception as e:
                 logger.error("Failed to process %s: %s", pdf_path, e)
                 error_count += 1

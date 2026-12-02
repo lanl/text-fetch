@@ -97,6 +97,7 @@ text-fetch/
 │   ├── biorxiv.py        # BiorxivClient for bioRxiv/medRxiv (v0.1.3)
 │   ├── chemrxiv.py       # ChemrxivClient for ChemRxiv (v0.1.4)
 │   ├── pdf.py            # PDF batch processing via GROBID
+│   ├── ocr.py            # OCRmyPDF pass for scanned PDFs (pdf batch --ocr)
 │   └── data/
 │       └── tei2jats.xsl  # TEI→JATS XSLT stylesheet
 ├── scripts/
@@ -241,10 +242,13 @@ Handles all GROBID interactions:
 ```python
 class GROBIDClient:
     def is_available(self) -> bool: ...
-    def process_pdf(self, pdf_bytes, header_only=False) -> str | None: ...
+    def process_pdf(self, pdf_bytes, full_text=True, ocr=False) -> str | None: ...
     def tei_to_jats(self, tei_xml, xslt_path) -> str | None: ...
     def pdf_to_jats(self, pdf_bytes, xslt_path) -> str | None: ...
 ```
+
+GROBID does no OCR. With `ocr=True`, `process_pdf` first runs OCRmyPDF
+(`ocr.py`) to add a text layer to pages that have none.
 
 ### arXiv Client (`arxiv.py`)
 

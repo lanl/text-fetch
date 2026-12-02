@@ -600,9 +600,9 @@ with open("paper.pdf", "rb") as f:
 | Method | Description |
 |--------|-------------|
 | `is_available()` | Check if GROBID service is running |
-| `process_pdf(pdf_bytes, full_text)` | Convert PDF to TEI XML |
+| `process_pdf(pdf_bytes, full_text, ocr=False)` | Convert PDF to TEI XML; with `ocr=True`, run OCRmyPDF first (raises `OCRUnavailableError` or `OCRFailedError`, both `OCRError`) |
 | `tei_to_jats(tei_xml, xslt_path)` | Convert TEI to JATS via XSLT |
-| `pdf_to_jats(pdf_bytes, xslt_path)` | Full pipeline: PDF → TEI → JATS |
+| `pdf_to_jats(pdf_bytes, xslt_path, ocr=False)` | Full pipeline: PDF → TEI → JATS (`ocr` as in `process_pdf`) |
 
 ---
 
@@ -656,11 +656,15 @@ print(f"Incomplete: {result['incomplete']}")
 print(f"Errors: {result['errors']}")
 ```
 
-TEI cache entries use the PDF content digest, GROBID endpoint, and OCR setting.
+TEI cache entries use the PDF content digest, GROBID endpoint, and OCR setting
+(`<sha1>.fulltext.tei.xml`, `<sha1>.fulltext-ocrmypdf.tei.xml`, and the same
+for `header`).
 Reprocessing the same PDF can replace its JATS and change its classification.
 To reuse TEI files created before extraction modes were recorded, pass
 `legacy_tei_mode="fulltext"`, `"fulltext-ocr"`, `"header"`, or `"header-ocr"`.
-When the requested mode matches, the batch also saves a mode-specific cache
+Earlier versions never did OCR, so the two OCR modes are read as `"fulltext"`
+and `"header"`. When OCRmyPDF fails on a file, its extraction of the original
+PDF is cached under the plain mode. When the requested mode matches, the batch also saves a mode-specific cache
 entry. The original TEI stays available.
 Workspace PDF search records store the input SHA-1 and the paths of its JATS
 and TEI. During migration these records identify older short-hash files even
