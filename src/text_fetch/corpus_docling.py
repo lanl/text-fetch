@@ -362,6 +362,10 @@ def _offline_missing_snapshot_error(
 def _select_torch_device_and_dtype(
     torch_mod: Any, requested: DoclingDeviceChoice
 ) -> tuple[str, Any]:
+    # PyTorch 2.6's Metal backend aborts on Granite grouped-query attention.
+    # Eager attention bypasses the abort but can exhaust disk compiling a graph
+    # for each generation step. CPU inference works with the same snapshot.
+    mps_supported = not str(torch_mod.__version__).startswith("2.6.")
     if requested == "cuda":
         if not torch_mod.cuda.is_available():
             raise DoclingUnavailableError(
@@ -379,6 +383,10 @@ def _select_torch_device_and_dtype(
             raise DoclingUnavailableError(
                 "Requested docling device 'mps', but Apple MPS is not available in PyTorch."
             )
+        if not mps_supported:
+            raise DoclingUnavailableError(
+                "Granite-Docling on PyTorch 2.6 requires CPU inference on macOS. Select docling device 'cpu' or 'auto'."
+            )
         return "mps", torch_mod.float16
     if requested == "cpu":
         return "cpu", torch_mod.float32
@@ -392,7 +400,7 @@ def _select_torch_device_and_dtype(
         )
         return "cuda", dtype
     mps_backend = getattr(torch_mod.backends, "mps", None)
-    if mps_backend is not None and mps_backend.is_available():
+    if mps_supported and mps_backend is not None and mps_backend.is_available():
         return "mps", torch_mod.float16
     return "cpu", torch_mod.float32
 
@@ -501,14 +509,10 @@ class TransformersDoclingBackend:
 
         try:
             processor = AutoProcessor.from_pretrained(load_target, **common_kwargs)
-            # MPS SDPA in PyTorch 2.6 aborts on Granite's grouped-query head
-            # dimensions. Eager attention expands the key/value heads correctly.
-            model_kwargs = {"attn_implementation": "eager"} if resolved_device == "mps" else {}
             model = model_cls.from_pretrained(
                 load_target,
                 torch_dtype=dtype,
                 use_safetensors=True,
-                **model_kwargs,
                 **common_kwargs,
             )
             model = model.to(resolved_device)
@@ -551,6 +555,9 @@ class TransformersDoclingBackend:
                     **inputs,
                     max_new_tokens=self.max_new_tokens,
                     do_sample=False,
+                    # The published generation config disables KV caching. Reuse
+                    # the prefix across tokens when converting a page locally.
+                    use_cache=True,
                 )
             prompt_len = int(inputs["input_ids"].shape[1])
             trimmed = generated_ids[:, prompt_len:]
