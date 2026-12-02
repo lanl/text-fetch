@@ -99,12 +99,33 @@ def corpus() -> None:
     ),
 )
 @click.option(
+    "--ocr",
+    "ocr_mode",
+    type=click.Choice(["auto", "force", "off"], case_sensitive=False),
+    default=None,
+    help=(
+        "Per-page OCR mode for PDFs: auto (OCR only scanned/image-only pages), "
+        "force (OCR every page), or off (digital text only). Default: auto."
+    ),
+)
+@click.option(
+    "--ocr-engine",
+    type=click.Choice(["auto", "vision", "tesseract", "off"], case_sensitive=False),
+    default=None,
+    help=(
+        "Local OCR backend: auto (Apple Vision on macOS 14+, Tesseract on "
+        "Linux/Windows), vision, tesseract, or off. Default: auto."
+    ),
+)
+@click.option(
     "--strict",
     is_flag=True,
     default=False,
     help="Abort on the first corrupt, encrypted, or unreadable file instead of skipping it.",
 )
+@click.pass_context
 def corpus_import(
+    ctx: click.Context,
     source: Path,
     out: Path | None,
     out_dir: Path | None,
@@ -117,10 +138,21 @@ def corpus_import(
     world_size: int | None,
     slurm_array: bool,
     tmp_dir: str | None,
+    ocr_mode: str | None,
+    ocr_engine: str | None,
     strict: bool,
 ) -> None:
     """Convert a Markdown, TXT, or PDF file or recursively import a directory."""
+    from ..config import get_ocr_engine, get_ocr_lang, get_ocr_mode, get_setting
     from ..corpus import CorpusFileOutcome, import_corpus, parse_byte_size
+    from ..corpus_ocr import CorpusOCRError
+
+    config = ctx.obj.get("config") if isinstance(ctx.obj, dict) else None
+    resolved_ocr = get_ocr_mode(cli_value=ocr_mode, config=config)
+    resolved_engine = get_ocr_engine(cli_value=ocr_engine, config=config)
+    resolved_lang = get_ocr_lang(config=config)
+    resolved_tesseract_cmd = get_setting("ocr.tesseract_cmd", config=config)
+    resolved_tessdata_dir = get_setting("ocr.tessdata_dir", config=config)
 
     def report_issue(outcome: CorpusFileOutcome) -> None:
         if outcome.status == "skipped":
@@ -129,6 +161,13 @@ def corpus_import(
         elif outcome.status == "failed":
             reason = outcome.reason or "failed"
             click.echo(f"Failed {outcome.relative.as_posix()}: {reason}", err=True)
+        elif outcome.status == "imported" and outcome.skipped_ocr_pages:
+            pages = ", ".join(str(p) for p in outcome.skipped_ocr_pages)
+            click.echo(
+                f"Warning {outcome.relative.as_posix()}: skipped OCR on scanned "
+                f"page(s) {pages} (no local OCR backend available)",
+                err=True,
+            )
 
     resolved_tmp_dir = Path(tmp_dir.strip()) if tmp_dir and tmp_dir.strip() else None
 
@@ -150,9 +189,14 @@ def corpus_import(
             slurm_array=slurm_array,
             tmp_dir=resolved_tmp_dir,
             strict=strict,
+            ocr=resolved_ocr,
+            ocr_engine=resolved_engine,
+            ocr_lang=resolved_lang,
+            tesseract_cmd=resolved_tesseract_cmd,
+            tessdata_dir=resolved_tessdata_dir,
             on_outcome=report_issue,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, CorpusOCRError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = out if out is not None else out_dir

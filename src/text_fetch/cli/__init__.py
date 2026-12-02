@@ -54,6 +54,15 @@ def config_cmd(ctx: click.Context, show: bool) -> None:
         click.echo("  [grobid]")
         click.echo(f"    url: {config.grobid.url}")
         click.echo("")
+        click.echo("  [ocr]")
+        click.echo(f"    mode: {config.ocr.mode or 'auto (default)'}")
+        click.echo(f"    engine: {config.ocr.engine or 'auto (default)'}")
+        click.echo(f"    lang: {config.ocr.lang or 'eng (default)'}")
+        if config.ocr.tesseract_cmd:
+            click.echo(f"    tesseract_cmd: {config.ocr.tesseract_cmd}")
+        if config.ocr.tessdata_dir:
+            click.echo(f"    tessdata_dir: {config.ocr.tessdata_dir}")
+        click.echo("")
         click.echo("Search paths:")
         click.echo("  1. ./text-fetch.toml")
         click.echo("  2. ~/.config/text-fetch/config.toml")

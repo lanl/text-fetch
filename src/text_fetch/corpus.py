@@ -99,6 +99,24 @@ class CorpusFileOutcome:
     status: Literal["imported", "skipped", "failed"]
     reason: str | None = None
     detail: str | None = None
+    is_pdf: bool = False
+    total_pages: int = 0
+    ocrd_pages: int = 0
+    ocr_engine: str | None = None
+    skipped_ocr_pages: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ConvertedDocument:
+    """Internal conversion payload + per-document PDF/OCR metadata."""
+
+    data: bytes
+    mtime: float
+    is_pdf: bool = False
+    total_pages: int = 0
+    ocrd_pages: int = 0
+    ocr_engine: str | None = None
+    skipped_ocr_pages: tuple[int, ...] = ()
 
 
 @dataclass
@@ -115,6 +133,38 @@ class CorpusImportResult:
     world_size: int = 1
     total_discovered: int = 0
     assigned: int = 0
+
+    @property
+    def pdf_imported(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == "imported" and o.is_pdf)
+
+    @property
+    def pdf_with_ocr(self) -> int:
+        return sum(
+            1
+            for o in self.outcomes
+            if o.status == "imported" and o.is_pdf and o.ocrd_pages > 0
+        )
+
+    @property
+    def pdf_digital(self) -> int:
+        return self.pdf_imported - self.pdf_with_ocr
+
+    @property
+    def ocrd_pages(self) -> int:
+        return sum(o.ocrd_pages for o in self.outcomes if o.status == "imported")
+
+    @property
+    def ocr_engines_used(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                {
+                    o.ocr_engine
+                    for o in self.outcomes
+                    if o.status == "imported" and o.ocr_engine
+                }
+            )
+        )
 
     def format_summary(self, target: Path | None = None) -> str:
         """Build a concise, human-readable end-of-run summary."""
@@ -143,6 +193,17 @@ class CorpusImportResult:
         details: list[str] = []
         if self.assigned == 0 and self.world_size > 1:
             details.append("0 assigned")
+
+        if self.pdf_imported > 0:
+            pdf_part = f"{self.pdf_digital} digital, {self.pdf_with_ocr} with OCR"
+            if self.ocrd_pages > 0:
+                page_noun = "page" if self.ocrd_pages == 1 else "pages"
+                engines = self.ocr_engines_used
+                engine_suffix = f" via {', '.join(engines)}" if engines else ""
+                pdf_part += f", {self.ocrd_pages} OCR {page_noun}{engine_suffix}"
+            if self.pdf_imported < self.imported:
+                pdf_part = f"PDFs: {pdf_part}"
+            details.append(pdf_part)
 
         issues = [o for o in self.outcomes if o.status in {"skipped", "failed"}]
         if issues:
@@ -543,25 +604,54 @@ def _serialize_jats(
     )
 
 
-def _read_jats_and_mtime(path: Path, relative: Path) -> tuple[bytes, float]:
-    """Read and convert one document, returning ``(jats_bytes, mtime)``."""
+def _convert_document(
+    path: Path,
+    relative: Path,
+    *,
+    ocr_mode: Literal["auto", "force", "off"] = "auto",
+    ocr_engine_choice: Literal["auto", "vision", "tesseract", "off"] = "auto",
+    ocr_engine_resolver: Callable[[], object | None] | None = None,
+    ocr_dpi: int | None = None,
+    ocr_lang: str = "eng",
+) -> _ConvertedDocument:
+    """Read and convert one document into JATS XML with PDF/OCR metadata."""
     try:
         mtime = path.stat().st_mtime
         if path.suffix.lower() == ".pdf":
-            from .corpus_pdf import read_pdf, summary_for_pdf
+            from .corpus_ocr import DEFAULT_OCR_DPI
+            from .corpus_pdf import extract_pdf, summary_for_pdf
 
-            title, pages = read_pdf(path)
-            summary, lead = summary_for_pdf(title, pages)
+            extraction = extract_pdf(
+                path,
+                ocr=ocr_mode,
+                ocr_engine=ocr_engine_choice,
+                engine_resolver=ocr_engine_resolver,  # type: ignore[arg-type]
+                dpi=DEFAULT_OCR_DPI if ocr_dpi is None else ocr_dpi,
+                lang=ocr_lang,
+            )
+            summary, lead = summary_for_pdf(extraction.title, extraction.pages)
             body = etree.Element("body")
-            for number, paragraphs in enumerate(pages, start=1):
+            for number, paragraphs in enumerate(extraction.pages, start=1):
                 section = etree.SubElement(
                     body, "sec", {"sec-type": "page", "id": f"page-{number}"}
                 )
                 etree.SubElement(section, "label").text = str(number)
                 for paragraph in paragraphs:
                     etree.SubElement(section, "p").text = " ".join(paragraph.split())
-            return _serialize_jats(relative, title, summary, lead, body), mtime
-        return document_to_jats(path.read_text(encoding="utf-8"), relative), mtime
+            data = _serialize_jats(relative, extraction.title, summary, lead, body)
+            return _ConvertedDocument(
+                data=data,
+                mtime=mtime,
+                is_pdf=True,
+                total_pages=extraction.total_pages,
+                ocrd_pages=extraction.ocrd_pages,
+                ocr_engine=extraction.ocr_engine,
+                skipped_ocr_pages=extraction.skipped_ocr_pages,
+            )
+        return _ConvertedDocument(
+            data=document_to_jats(path.read_text(encoding="utf-8"), relative),
+            mtime=mtime,
+        )
     except CorpusFileError:
         raise
     except UnicodeDecodeError as exc:
@@ -628,12 +718,26 @@ def _iter_converted_members(
     fail_fast: bool,
     outcomes: list[CorpusFileOutcome],
     on_outcome: Callable[[CorpusFileOutcome], None] | None,
+    ocr_mode: Literal["auto", "force", "off"] = "auto",
+    ocr_engine_choice: Literal["auto", "vision", "tesseract", "off"] = "auto",
+    ocr_engine_resolver: Callable[[], object | None] | None = None,
+    ocr_dpi: int | None = None,
+    ocr_lang: str = "eng",
 ) -> Iterator[tuple[tarfile.TarInfo, bytes]]:
     """Convert assigned files, recording outcomes and yielding ``(TarInfo, xml_bytes)``."""
     for path in assigned_files:
         relative = path.relative_to(root)
+        is_pdf = path.suffix.lower() == ".pdf"
         try:
-            data, mtime = _read_jats_and_mtime(path, relative)
+            converted = _convert_document(
+                path,
+                relative,
+                ocr_mode=ocr_mode,
+                ocr_engine_choice=ocr_engine_choice,
+                ocr_engine_resolver=ocr_engine_resolver,
+                ocr_dpi=ocr_dpi,
+                ocr_lang=ocr_lang,
+            )
         except CorpusFileError as exc:
             if fail_fast:
                 raise CorpusFileError(
@@ -645,6 +749,7 @@ def _iter_converted_members(
                 status=exc.status,
                 reason=exc.reason,
                 detail=exc.detail,
+                is_pdf=is_pdf,
             )
             outcomes.append(outcome)
             if exc.status == "skipped":
@@ -665,11 +770,23 @@ def _iter_converted_members(
                 on_outcome(outcome)
             continue
 
-        outcome = CorpusFileOutcome(path=path, relative=relative, status="imported")
+        outcome = CorpusFileOutcome(
+            path=path,
+            relative=relative,
+            status="imported",
+            is_pdf=converted.is_pdf,
+            total_pages=converted.total_pages,
+            ocrd_pages=converted.ocrd_pages,
+            ocr_engine=converted.ocr_engine,
+            skipped_ocr_pages=converted.skipped_ocr_pages,
+        )
         outcomes.append(outcome)
         if on_outcome is not None:
             on_outcome(outcome)
-        yield _build_tar_member(relative, data, mtime), data
+        yield (
+            _build_tar_member(relative, converted.data, converted.mtime),
+            converted.data,
+        )
 
 
 def import_corpus(
@@ -687,18 +804,37 @@ def import_corpus(
     slurm_array: bool = False,
     tmp_dir: Path | None = None,
     strict: bool = False,
+    ocr: str = "auto",
+    ocr_engine: str = "auto",
+    ocr_lang: str = "eng",
+    ocr_dpi: int | None = None,
+    tesseract_cmd: str | Path | None = None,
+    tessdata_dir: str | Path | None = None,
     on_outcome: Callable[[CorpusFileOutcome], None] | None = None,
 ) -> CorpusImportResult:
     """Import local Markdown, text, and PDF documents into JATS XML or tar shard(s).
 
     Supports fault-tolerant directory imports (skipping/logging corrupt, encrypted,
-    or unreadable files unless ``strict=True``), uncompressed ``.tar`` and compressed
-    ``.tar.gz``/``.tgz`` archives, deterministic sharding (``out_dir`` +
-    ``shard_size``/``shard_bytes`` + optional ``manifest``), SLURM-array / rank
-    partitioning, and node-local staging via ``tmp_dir`` / ``LOCAL_SSD`` / ``TMPDIR``.
+    or unreadable files unless ``strict=True``), per-page scan detection with
+    pluggable local OCR (``vision`` on macOS 14+, ``tesseract`` cross-platform),
+    uncompressed ``.tar`` and compressed ``.tar.gz``/``.tgz`` archives,
+    deterministic sharding (``out_dir`` + ``shard_size``/``shard_bytes`` +
+    optional ``manifest``), SLURM-array / rank partitioning, and node-local
+    staging via ``tmp_dir`` / ``LOCAL_SSD`` / ``TMPDIR``.
     """
+    from .corpus_ocr import (
+        DEFAULT_OCR_DPI,
+        normalize_ocr_options,
+        resolve_ocr_engine,
+    )
+
     if (output is None) == (out_dir is None):
         raise ValueError("Specify exactly one of --out or --out-dir")
+
+    ocr_mode, ocr_engine_choice = normalize_ocr_options(ocr, ocr_engine)
+    effective_ocr_dpi = DEFAULT_OCR_DPI if ocr_dpi is None else ocr_dpi
+    if effective_ocr_dpi < 36:
+        raise ValueError(f"OCR DPI must be >= 36 (got {effective_ocr_dpi})")
 
     resolved_rank, resolved_world_size = _resolve_rank_params(
         rank, world_size, slurm_array
@@ -784,6 +920,32 @@ def import_corpus(
 
     assigned_files = all_files[resolved_rank::resolved_world_size]
 
+    ocr_engine_resolved = False
+    cached_ocr_engine: object | None = None
+
+    def get_ocr_engine() -> object | None:
+        nonlocal ocr_engine_resolved, cached_ocr_engine
+        if not ocr_engine_resolved:
+            cached_ocr_engine = resolve_ocr_engine(
+                ocr_engine_choice,
+                require_available=(ocr_mode == "force"),
+                lang=ocr_lang,
+                dpi=effective_ocr_dpi,
+                tesseract_cmd=tesseract_cmd,
+                tessdata_dir=tessdata_dir,
+            )
+            ocr_engine_resolved = True
+        return cached_ocr_engine
+
+    # In force mode, fail fast upfront when there are PDFs to OCR rather than
+    # discovering a missing backend partway through staging shards.
+    if ocr_mode == "force" and any(p.suffix.lower() == ".pdf" for p in assigned_files):
+        get_ocr_engine()
+
+    ocr_engine_resolver: Callable[[], object | None] | None = (
+        get_ocr_engine if ocr_mode != "off" else None
+    )
+
     # Single-file input without multi-rank partitioning should always fail fast on error.
     fail_fast = strict or (not source_is_dir and resolved_world_size == 1)
 
@@ -804,17 +966,32 @@ def import_corpus(
             assert output is not None
             relative = Path(source.name)
             try:
-                data, _ = _read_jats_and_mtime(source, relative)
+                converted = _convert_document(
+                    source,
+                    relative,
+                    ocr_mode=ocr_mode,
+                    ocr_engine_choice=ocr_engine_choice,
+                    ocr_engine_resolver=ocr_engine_resolver,
+                    ocr_dpi=effective_ocr_dpi,
+                    ocr_lang=ocr_lang,
+                )
             except CorpusFileError as exc:
                 raise CorpusFileError(
                     exc.status, exc.reason, f"{source}: {exc.detail}"
                 ) from exc
             staged = staging_dir / output.name
-            staged.write_bytes(data)
+            staged.write_bytes(converted.data)
             _publish_file(staged, output)
             published_outputs.append(output)
             outcome = CorpusFileOutcome(
-                path=source, relative=relative, status="imported"
+                path=source,
+                relative=relative,
+                status="imported",
+                is_pdf=converted.is_pdf,
+                total_pages=converted.total_pages,
+                ocrd_pages=converted.ocrd_pages,
+                ocr_engine=converted.ocr_engine,
+                skipped_ocr_pages=converted.skipped_ocr_pages,
             )
             outcomes.append(outcome)
             if on_outcome is not None:
@@ -862,6 +1039,11 @@ def import_corpus(
                     fail_fast=fail_fast,
                     outcomes=outcomes,
                     on_outcome=on_outcome,
+                    ocr_mode=ocr_mode,
+                    ocr_engine_choice=ocr_engine_choice,
+                    ocr_engine_resolver=ocr_engine_resolver,
+                    ocr_dpi=effective_ocr_dpi,
+                    ocr_lang=ocr_lang,
                 ):
                     archive.addfile(member, io.BytesIO(data))
                     imported_count += 1
@@ -974,6 +1156,11 @@ def import_corpus(
                 fail_fast=fail_fast,
                 outcomes=outcomes,
                 on_outcome=on_outcome,
+                ocr_mode=ocr_mode,
+                ocr_engine_choice=ocr_engine_choice,
+                ocr_engine_resolver=ocr_engine_resolver,
+                ocr_dpi=effective_ocr_dpi,
+                ocr_lang=ocr_lang,
             ):
                 member_bytes = _tar_member_bytes(member, len(data))
                 should_roll = (
