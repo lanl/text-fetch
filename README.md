@@ -165,7 +165,23 @@ Level the base.
 
 To convert one PDF, run `text-fetch corpus import ./manual.pdf --out ./manual.xml`. The importer uses the PDF metadata title or the filename stem. It looks for a labeled abstract, then for the first substantive paragraph, skipping contents entries and page numbers when selecting an excerpt. The JATS body contains a numbered section per physical page and preserves short paragraphs. For left-to-right two-column pages, the importer uses the gap between columns to infer reading order. Tables and irregular layouts may need inspection.
 
-PDF extraction uses the bundled `pdfminer.six` library. For an image-only PDF, the importer names the file and reports that OCR is needed. Add a searchable text layer with OCRmyPDF before retrying (see [OCR for scanned PDFs](#ocr-for-scanned-pdfs)), or use the [GROBID PDF workflow](#pdf-processing) for structured scientific papers.
+PDF extraction uses the bundled `pdfminer.six` library for born-digital pages and automatically detects scanned or image-only pages individually (preserving exact physical page numbers in `<sec sec-type="page"><label>N</label>`). When local OCR support is installed, only the image-only pages of a scanned or mixed PDF are rasterized with `pypdfium2` and OCR'd offline—with zero Docker, Ghostscript, or Poppler dependencies:
+
+```sh
+# Install optional OCR extras (macOS 14+ Apple Vision via Neural Engine, or cross-platform Tesseract)
+pip install 'text-fetch[ocr-macos]'   # macOS 14+ (pypdfium2 + pillow + Apple Vision)
+pip install 'text-fetch[ocr]'         # Linux, Windows, macOS (pypdfium2 + pillow; pair with tesseract)
+
+# Auto-detect scanned pages and OCR with the platform default (Vision on macOS 14+, Tesseract elsewhere)
+text-fetch corpus import ./papers --out ./tars/papers.tar
+
+# Select an explicit OCR backend or mode
+text-fetch corpus import ./papers --out ./tars/papers.tar --ocr auto --ocr-engine tesseract
+text-fetch corpus import ./scans  --out ./tars/scans.tar  --ocr force --ocr-engine vision
+text-fetch corpus import ./papers --out ./tars/papers.tar --ocr off
+```
+
+When `--ocr off` is set or no local OCR backend is installed, purely image-only PDFs are skipped with an actionable `no extractable text (OCR is needed)` notice (or fail fast with `--strict`). You can also set default OCR options under `[ocr]` in `text-fetch.toml` / `~/.config/text-fetch/config.toml` or via `TEXT_FETCH_OCR` / `TEXT_FETCH_OCR_ENGINE`. For structured scientific papers requiring bibliographic metadata via GROBID, see [PDF Processing](#pdf-processing).
 
 ### PubMed Central
 

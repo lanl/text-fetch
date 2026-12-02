@@ -24,3 +24,16 @@ email = "your.email@example.com"
 [grobid]
 # GROBID service URL for PDF processing
 url = "http://localhost:8070"
+
+[ocr]
+# Per-page OCR mode for `text-fetch corpus import`: "auto", "force", or "off"
+# mode = "auto"
+#
+# OCR backend: "auto" (Apple Vision on macOS 14+, Tesseract on Linux/Windows),
+# "vision", "tesseract", or "off"
+# engine = "auto"
+#
+# Optional language code (default: "eng") and custom Tesseract paths:
+# lang = "eng"
+# tesseract_cmd = "/usr/bin/tesseract"
+# tessdata_dir = "/usr/share/tesseract-ocr/5/tessdata"

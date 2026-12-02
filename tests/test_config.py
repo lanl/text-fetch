@@ -266,3 +266,79 @@ class TestEnvironmentVariables:
         monkeypatch.setenv("GROBID_URL", "http://env:8080")
         url = get_grobid_url()
         assert url == "http://env:8080"
+
+
+class TestOCRConfig:
+    """Tests for [ocr] configuration loading and resolution."""
+
+    def test_load_ocr_config_from_toml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from text_fetch.config import get_ocr_engine, get_ocr_lang, get_ocr_mode
+
+        for var in (
+            "TEXT_FETCH_OCR",
+            "TEXT_FETCH_OCR_ENGINE",
+            "TEXT_FETCH_OCR_LANG",
+            "TEXT_FETCH_TESSERACT_CMD",
+            "TESSDATA_PREFIX",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        cfg_file = tmp_path / "text-fetch.toml"
+        cfg_file.write_text(
+            '[ocr]\nmode = "force"\nengine = "tesseract"\n'
+            'lang = "deu"\ntesseract_cmd = "/opt/bin/tesseract"\n'
+            'tessdata_dir = "/opt/share/tessdata"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_file)
+        assert cfg.ocr.mode == "force"
+        assert cfg.ocr.engine == "tesseract"
+        assert cfg.ocr.lang == "deu"
+        assert cfg.ocr.tesseract_cmd == "/opt/bin/tesseract"
+        assert cfg.ocr.tessdata_dir == "/opt/share/tessdata"
+        assert get_ocr_mode(config=cfg) == "force"
+        assert get_ocr_engine(config=cfg) == "tesseract"
+        assert get_ocr_lang(config=cfg) == "deu"
+
+    def test_ocr_env_and_cli_priority(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from text_fetch.config import (
+            OCRConfig,
+            get_ocr_engine,
+            get_ocr_lang,
+            get_ocr_mode,
+        )
+
+        cfg = Config(
+            ocr=OCRConfig(
+                mode="off",
+                engine="tesseract",
+                lang="fra",
+                tesseract_cmd="/opt/bin/tesseract",
+                tessdata_dir="/opt/share/tessdata",
+            )
+        )
+        monkeypatch.setenv("TEXT_FETCH_OCR", "auto")
+        monkeypatch.setenv("TEXT_FETCH_OCR_ENGINE", "vision")
+        monkeypatch.setenv("TEXT_FETCH_OCR_LANG", "eng+deu")
+
+        assert get_ocr_mode(config=cfg) == "auto"
+        assert get_ocr_engine(config=cfg) == "vision"
+        assert get_ocr_lang(config=cfg) == "eng+deu"
+        assert get_ocr_engine(cli_value="off", config=cfg) == "off"
+
+        # Blank/whitespace env values fall through to config, and to defaults when unconfigured
+        monkeypatch.setenv("TEXT_FETCH_OCR", "   ")
+        monkeypatch.setenv("TEXT_FETCH_OCR_ENGINE", "")
+        monkeypatch.setenv("TEXT_FETCH_OCR_LANG", " ")
+        monkeypatch.setenv("TEXT_FETCH_TESSERACT_CMD", "")
+        monkeypatch.setenv("TESSDATA_PREFIX", "   ")
+        assert get_ocr_mode(config=cfg) == "off"
+        assert get_ocr_engine(config=cfg) == "tesseract"
+        assert get_ocr_lang(config=cfg) == "fra"
+        assert get_setting("ocr.tesseract_cmd", config=cfg) == "/opt/bin/tesseract"
+        assert get_setting("ocr.tessdata_dir", config=cfg) == "/opt/share/tessdata"
+        assert get_ocr_mode() == "auto"
+        assert get_ocr_engine() == "auto"
+        assert get_ocr_lang() == "eng"

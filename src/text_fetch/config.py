@@ -16,9 +16,13 @@ __all__ = [
     "Config",
     "GrobidConfig",
     "NCBIConfig",
+    "OCRConfig",
     "get_grobid_url",
     "get_ncbi_api_key",
     "get_ncbi_email",
+    "get_ocr_engine",
+    "get_ocr_lang",
+    "get_ocr_mode",
     "get_setting",
     "load_config",
 ]
@@ -49,11 +53,23 @@ class GrobidConfig:
 
 
 @dataclass
+class OCRConfig:
+    """Local PDF OCR configuration for ``text-fetch corpus import``."""
+
+    mode: str | None = None
+    engine: str | None = None
+    tesseract_cmd: str | None = None
+    tessdata_dir: str | None = None
+    lang: str | None = None
+
+
+@dataclass
 class Config:
     """Application configuration container."""
 
     ncbi: NCBIConfig = field(default_factory=NCBIConfig)
     grobid: GrobidConfig = field(default_factory=GrobidConfig)
+    ocr: OCRConfig = field(default_factory=OCRConfig)
     _config_path: str | None = field(default=None, repr=False)
 
     @property
@@ -67,6 +83,11 @@ ENV_MAPPINGS = {
     "ncbi.email": "NCBI_EMAIL",
     "ncbi.api_key": "NCBI_API_KEY",
     "grobid.url": "GROBID_URL",
+    "ocr.mode": "TEXT_FETCH_OCR",
+    "ocr.engine": "TEXT_FETCH_OCR_ENGINE",
+    "ocr.tesseract_cmd": "TEXT_FETCH_TESSERACT_CMD",
+    "ocr.tessdata_dir": "TESSDATA_PREFIX",
+    "ocr.lang": "TEXT_FETCH_OCR_LANG",
 }
 
 
@@ -160,8 +181,26 @@ def load_config(config_path: str | Path | None = None) -> Config:
         if url:
             config.grobid = GrobidConfig(url=url)
 
+    # Extract OCR settings
+    ocr_data = data.get("ocr", {})
+    if isinstance(ocr_data, dict):
+        config.ocr = OCRConfig(
+            mode=_as_optional_str(ocr_data.get("mode")),
+            engine=_as_optional_str(ocr_data.get("engine")),
+            tesseract_cmd=_as_optional_str(ocr_data.get("tesseract_cmd")),
+            tessdata_dir=_as_optional_str(ocr_data.get("tessdata_dir")),
+            lang=_as_optional_str(ocr_data.get("lang")),
+        )
+
     logger.info("Loaded config from %s", path)
     return config
+
+
+def _as_optional_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
 
 
 def get_setting(
@@ -195,11 +234,11 @@ def get_setting(
     if cli_value is not None:
         return cli_value
 
-    # 2. Environment variable
+    # 2. Environment variable (ignore unset or whitespace-only values)
     env_var = ENV_MAPPINGS.get(key)
     if env_var:
         env_value = os.environ.get(env_var)
-        if env_value is not None:
+        if env_value is not None and env_value.strip():
             return env_value
 
     # 3. Config file value
@@ -213,6 +252,10 @@ def get_setting(
                     return value
             elif section == "grobid":
                 value = getattr(config.grobid, setting, None)
+                if value is not None:
+                    return str(value) if value else None
+            elif section == "ocr":
+                value = getattr(config.ocr, setting, None)
                 if value is not None:
                     return str(value) if value else None
 
@@ -276,3 +319,23 @@ def get_grobid_url(cli_value: str | None = None, config: Config | None = None) -
         )
         or "http://localhost:8070"
     )
+
+
+def get_ocr_mode(cli_value: str | None = None, config: Config | None = None) -> str:
+    """Get local corpus OCR mode with priority resolution (default: ``auto``)."""
+    value = get_setting("ocr.mode", cli_value=cli_value, config=config, default="auto")
+    return (value or "").strip().lower() or "auto"
+
+
+def get_ocr_engine(cli_value: str | None = None, config: Config | None = None) -> str:
+    """Get local corpus OCR engine with priority resolution (default: ``auto``)."""
+    value = get_setting(
+        "ocr.engine", cli_value=cli_value, config=config, default="auto"
+    )
+    return (value or "").strip().lower() or "auto"
+
+
+def get_ocr_lang(cli_value: str | None = None, config: Config | None = None) -> str:
+    """Get local corpus OCR language with priority resolution (default: ``eng``)."""
+    value = get_setting("ocr.lang", cli_value=cli_value, config=config, default="eng")
+    return (value or "").strip() or "eng"
