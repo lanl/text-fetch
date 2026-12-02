@@ -501,10 +501,14 @@ class TransformersDoclingBackend:
 
         try:
             processor = AutoProcessor.from_pretrained(load_target, **common_kwargs)
+            # MPS SDPA in PyTorch 2.6 aborts on Granite's grouped-query head
+            # dimensions. Eager attention expands the key/value heads correctly.
+            model_kwargs = {"attn_implementation": "eager"} if resolved_device == "mps" else {}
             model = model_cls.from_pretrained(
                 load_target,
                 torch_dtype=dtype,
                 use_safetensors=True,
+                **model_kwargs,
                 **common_kwargs,
             )
             model = model.to(resolved_device)

@@ -564,8 +564,10 @@ def test_vision_ocr_engine_mocked_pyobjc_paths(
         def performRequests_error_(self, _requests, _err):
             return state["perform_result"]
 
+    native_options = object()
     fake_foundation = SimpleNamespace(
-        NSData=SimpleNamespace(dataWithBytes_length_=lambda b, n: (b, n))
+        NSDictionary=SimpleNamespace(dictionary=lambda: native_options),
+        NSData=SimpleNamespace(dataWithBytes_length_=lambda b, n: (b, n)),
     )
     fake_vision = SimpleNamespace(
         VNImageRequestHandler=FakeHandler,
@@ -588,7 +590,7 @@ def test_vision_ocr_engine_mocked_pyobjc_paths(
         FakeObs("Body sentence.", 0.1, 0.70, 0.6, 0.03),
     ]
     assert engine.ocr_image(b"\x89PNG") == ["Scanned heading", "Body sentence."]
-    assert state["options_seen"] == {}
+    assert state["options_seen"] is native_options
     assert state["languages_seen"] == ["en-US"]
 
     # Vision handler returning None -> CorpusOCRPageError

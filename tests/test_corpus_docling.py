@@ -206,6 +206,17 @@ def _install_mock_transformers(
     return calls
 
 
+def test_transformers_docling_mps_uses_eager_attention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _make_fake_hf_snapshot(tmp_path, DEFAULT_DOCLING_MODEL)
+    calls = _install_mock_transformers(monkeypatch, mps_available=True)
+    backend = TransformersDoclingBackend(model_id=str(snapshot))
+    assert backend.device == "mps"
+    assert calls["model_kwargs"]["attn_implementation"] == "eager"  # type: ignore[index]
+    assert "attn_implementation" not in calls["processor_kwargs"]  # type: ignore[operator]
+
+
 def test_transformers_docling_offline_safetensors_and_inference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
