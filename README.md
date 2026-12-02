@@ -116,11 +116,34 @@ uv run text-fetch config
 
 ### Import local Markdown, text, and PDF files
 
-Import a folder of UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`), and PDFs with selectable text into a JATS archive. The importer runs offline and scans subdirectories. If a file cannot be read or has no body text, the command reports its path and preserves any previous archive. Build the resulting archive in your selected LitKit workspace.
+Import a folder of UTF-8 Markdown (`.md`, `.markdown`), plain text (`.txt`), and PDFs with selectable text into a JATS archive. The importer runs offline and scans subdirectories. By default, folder imports are fault-tolerant: corrupt, password-protected, image-only, or unreadable files are logged with actionable reasons and skipped so the rest of the folder still finishes. Pass `--strict` to fail fast on the first bad file and preserve any previous archive.
 
 ```sh
+# Uncompressed .tar (recommended for litkit --parse-workers parallel XML parsing)
+text-fetch corpus import ./notes --out ./tars/notes.tar
+
+# Compact gzip-compressed archive
 text-fetch corpus import ./notes --out ./tars/notes.tar.gz
+
+# Build the resulting archive in your selected LitKit workspace
 litkit --build-only --faiss-writer --tar-dir ./tars --papers-index flat --chunks-index flat
+```
+
+For large folders or multi-node HPC runs, emit multiple `.tar` shards into a directory with an optional manifest for `litkit --tar-manifest`, partition deterministically across workers (or SLURM job arrays), and stage intermediate writes on node-local storage (`--tmp-dir`, `$LOCAL_SSD`, or `$TMPDIR`) before atomically publishing to shared storage:
+
+```sh
+# Deterministic sharding with a LitKit manifest
+text-fetch corpus import ./pdfs --out-dir ./shards --shard-size 500 --manifest ./shards/corpus.manifest
+
+# Size-bounded shards
+text-fetch corpus import ./pdfs --out-dir ./shards --shard-bytes 512M --manifest ./shards/corpus.manifest
+
+# SLURM job array (auto-reads SLURM_ARRAY_TASK_ID, SLURM_ARRAY_TASK_COUNT, and $LOCAL_SSD/$TMPDIR)
+text-fetch corpus import ./pdfs \
+  --out-dir /shared/shards \
+  --shard-size 500 \
+  --slurm-array \
+  --manifest "/shared/shards/rank_${SLURM_ARRAY_TASK_ID}.manifest"
 ```
 
 To inspect the JATS for a single document, run `text-fetch corpus import ./notes/setup.md --out ./setup.xml`. The JATS `article-id` with `specific-use="corpus-source"` contains the path relative to the input folder. Archive members retain their relative source paths, for example `instruments/setup.md.xml`.
