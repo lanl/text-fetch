@@ -100,6 +100,7 @@ class CorpusFileOutcome:
     reason: str | None = None
     detail: str | None = None
     is_pdf: bool = False
+    pdf_backend: str | None = None
     total_pages: int = 0
     ocrd_pages: int = 0
     ocr_engine: str | None = None
@@ -113,6 +114,7 @@ class _ConvertedDocument:
     data: bytes
     mtime: float
     is_pdf: bool = False
+    pdf_backend: str | None = None
     total_pages: int = 0
     ocrd_pages: int = 0
     ocr_engine: str | None = None
@@ -139,16 +141,37 @@ class CorpusImportResult:
         return sum(1 for o in self.outcomes if o.status == "imported" and o.is_pdf)
 
     @property
+    def pdf_docling(self) -> int:
+        return sum(
+            1
+            for o in self.outcomes
+            if o.status == "imported" and o.is_pdf and o.pdf_backend == "docling"
+        )
+
+    @property
+    def pdf_grobid(self) -> int:
+        return sum(
+            1
+            for o in self.outcomes
+            if o.status == "imported" and o.is_pdf and o.pdf_backend == "grobid"
+        )
+
+    @property
     def pdf_with_ocr(self) -> int:
         return sum(
             1
             for o in self.outcomes
-            if o.status == "imported" and o.is_pdf and o.ocrd_pages > 0
+            if o.status == "imported"
+            and o.is_pdf
+            and o.pdf_backend not in {"docling", "grobid"}
+            and o.ocrd_pages > 0
         )
 
     @property
     def pdf_digital(self) -> int:
-        return self.pdf_imported - self.pdf_with_ocr
+        return (
+            self.pdf_imported - self.pdf_with_ocr - self.pdf_docling - self.pdf_grobid
+        )
 
     @property
     def ocrd_pages(self) -> int:
@@ -195,12 +218,21 @@ class CorpusImportResult:
             details.append("0 assigned")
 
         if self.pdf_imported > 0:
-            pdf_part = f"{self.pdf_digital} digital, {self.pdf_with_ocr} with OCR"
-            if self.ocrd_pages > 0:
-                page_noun = "page" if self.ocrd_pages == 1 else "pages"
-                engines = self.ocr_engines_used
-                engine_suffix = f" via {', '.join(engines)}" if engines else ""
-                pdf_part += f", {self.ocrd_pages} OCR {page_noun}{engine_suffix}"
+            pdf_segments: list[str] = []
+            fast_count = self.pdf_digital + self.pdf_with_ocr
+            if fast_count > 0 or (self.pdf_docling == 0 and self.pdf_grobid == 0):
+                fast_part = f"{self.pdf_digital} digital, {self.pdf_with_ocr} with OCR"
+                if self.ocrd_pages > 0:
+                    page_noun = "page" if self.ocrd_pages == 1 else "pages"
+                    engines = self.ocr_engines_used
+                    engine_suffix = f" via {', '.join(engines)}" if engines else ""
+                    fast_part += f", {self.ocrd_pages} OCR {page_noun}{engine_suffix}"
+                pdf_segments.append(fast_part)
+            if self.pdf_docling > 0:
+                pdf_segments.append(f"{self.pdf_docling} via docling")
+            if self.pdf_grobid > 0:
+                pdf_segments.append(f"{self.pdf_grobid} via grobid")
+            pdf_part = ", ".join(pdf_segments)
             if self.pdf_imported < self.imported:
                 pdf_part = f"PDFs: {pdf_part}"
             details.append(pdf_part)
@@ -608,6 +640,10 @@ def _convert_document(
     path: Path,
     relative: Path,
     *,
+    pdf_backend: Literal["fast", "docling", "grobid"] = "fast",
+    docling_converter_resolver: Callable[[], object] | None = None,
+    grobid_client: object | None = None,
+    grobid_xslt: Path | None = None,
     ocr_mode: Literal["auto", "force", "off"] = "auto",
     ocr_engine_choice: Literal["auto", "vision", "tesseract", "off"] = "auto",
     ocr_engine_resolver: Callable[[], object | None] | None = None,
@@ -618,6 +654,80 @@ def _convert_document(
     try:
         mtime = path.stat().st_mtime
         if path.suffix.lower() == ".pdf":
+            if pdf_backend == "docling":
+                from .corpus_docling import (
+                    DEFAULT_DOCLING_DPI,
+                    extract_pdf_with_docling,
+                )
+
+                converter = (
+                    docling_converter_resolver()
+                    if docling_converter_resolver is not None
+                    else None
+                )
+                docling_res = extract_pdf_with_docling(
+                    path,
+                    relative,
+                    converter=converter,  # type: ignore[arg-type]
+                    dpi=DEFAULT_DOCLING_DPI if ocr_dpi is None else ocr_dpi,
+                )
+                return _ConvertedDocument(
+                    data=docling_res.jats_bytes,
+                    mtime=mtime,
+                    is_pdf=True,
+                    pdf_backend="docling",
+                    total_pages=docling_res.total_pages,
+                )
+
+            if pdf_backend == "grobid":
+                from .grobid import GROBIDClient, get_default_xslt_path
+
+                client = (
+                    grobid_client
+                    if isinstance(grobid_client, GROBIDClient)
+                    else GROBIDClient()
+                )
+                xslt = grobid_xslt or get_default_xslt_path()
+                tei_xml = client.process_pdf(
+                    path.read_bytes(), full_text=True, ocr=False
+                )
+                if not tei_xml:
+                    raise CorpusFileError(
+                        "failed",
+                        "GROBID conversion failed",
+                        f"GROBID returned no TEI XML for {path.name}",
+                    )
+                jats_xml = client.tei_to_jats(
+                    tei_xml, xslt, corpus_source=relative.as_posix()
+                )
+                if not jats_xml:
+                    raise CorpusFileError(
+                        "failed",
+                        "GROBID conversion failed",
+                        f"TEI to JATS conversion failed for {path.name}",
+                    )
+                from .pmc import JATSValidator, ValidationStatus
+
+                validation = JATSValidator().validate(jats_xml)
+                if validation.status == ValidationStatus.INVALID:
+                    raise CorpusFileError(
+                        "failed",
+                        "GROBID conversion failed",
+                        f"GROBID produced invalid JATS XML for {path.name}",
+                    )
+                if validation.status == ValidationStatus.INCOMPLETE:
+                    raise CorpusFileError(
+                        "skipped",
+                        "no extractable text",
+                        f"GROBID extracted no usable text from {path.name}",
+                    )
+                return _ConvertedDocument(
+                    data=jats_xml.encode("utf-8"),
+                    mtime=mtime,
+                    is_pdf=True,
+                    pdf_backend="grobid",
+                )
+
             from .corpus_ocr import DEFAULT_OCR_DPI
             from .corpus_pdf import extract_pdf, summary_for_pdf
 
@@ -643,6 +753,7 @@ def _convert_document(
                 data=data,
                 mtime=mtime,
                 is_pdf=True,
+                pdf_backend="fast",
                 total_pages=extraction.total_pages,
                 ocrd_pages=extraction.ocrd_pages,
                 ocr_engine=extraction.ocr_engine,
@@ -718,6 +829,10 @@ def _iter_converted_members(
     fail_fast: bool,
     outcomes: list[CorpusFileOutcome],
     on_outcome: Callable[[CorpusFileOutcome], None] | None,
+    pdf_backend: Literal["fast", "docling", "grobid"] = "fast",
+    docling_converter_resolver: Callable[[], object] | None = None,
+    grobid_client: object | None = None,
+    grobid_xslt: Path | None = None,
     ocr_mode: Literal["auto", "force", "off"] = "auto",
     ocr_engine_choice: Literal["auto", "vision", "tesseract", "off"] = "auto",
     ocr_engine_resolver: Callable[[], object | None] | None = None,
@@ -732,6 +847,10 @@ def _iter_converted_members(
             converted = _convert_document(
                 path,
                 relative,
+                pdf_backend=pdf_backend,
+                docling_converter_resolver=docling_converter_resolver,
+                grobid_client=grobid_client,
+                grobid_xslt=grobid_xslt,
                 ocr_mode=ocr_mode,
                 ocr_engine_choice=ocr_engine_choice,
                 ocr_engine_resolver=ocr_engine_resolver,
@@ -750,6 +869,7 @@ def _iter_converted_members(
                 reason=exc.reason,
                 detail=exc.detail,
                 is_pdf=is_pdf,
+                pdf_backend=pdf_backend if is_pdf else None,
             )
             outcomes.append(outcome)
             if exc.status == "skipped":
@@ -775,6 +895,7 @@ def _iter_converted_members(
             relative=relative,
             status="imported",
             is_pdf=converted.is_pdf,
+            pdf_backend=converted.pdf_backend,
             total_pages=converted.total_pages,
             ocrd_pages=converted.ocrd_pages,
             ocr_engine=converted.ocr_engine,
@@ -804,6 +925,13 @@ def import_corpus(
     slurm_array: bool = False,
     tmp_dir: Path | None = None,
     strict: bool = False,
+    pdf_backend: str = "auto",
+    docling_model: str | None = None,
+    docling_revision: str | None = None,
+    docling_device: str | None = None,
+    docling_runtime: str | None = None,
+    grobid_url: str | None = None,
+    xslt_path: Path | None = None,
     ocr: str = "auto",
     ocr_engine: str = "auto",
     ocr_lang: str = "eng",
@@ -815,13 +943,20 @@ def import_corpus(
     """Import local Markdown, text, and PDF documents into JATS XML or tar shard(s).
 
     Supports fault-tolerant directory imports (skipping/logging corrupt, encrypted,
-    or unreadable files unless ``strict=True``), per-page scan detection with
-    pluggable local OCR (``vision`` on macOS 14+, ``tesseract`` cross-platform),
+    or unreadable files unless ``strict=True``), pluggable PDF backends
+    (``fast`` + per-page OCR, ``docling`` IBM Granite-Docling, or ``grobid``),
     uncompressed ``.tar`` and compressed ``.tar.gz``/``.tgz`` archives,
     deterministic sharding (``out_dir`` + ``shard_size``/``shard_bytes`` +
     optional ``manifest``), SLURM-array / rank partitioning, and node-local
     staging via ``tmp_dir`` / ``LOCAL_SSD`` / ``TMPDIR``.
     """
+    from .corpus_docling import (
+        normalize_docling_device,
+        normalize_docling_runtime,
+        normalize_pdf_backend,
+        resolve_cached_docling_for_auto,
+        resolve_docling_backend,
+    )
     from .corpus_ocr import (
         DEFAULT_OCR_DPI,
         normalize_ocr_options,
@@ -831,6 +966,9 @@ def import_corpus(
     if (output is None) == (out_dir is None):
         raise ValueError("Specify exactly one of --out or --out-dir")
 
+    requested_pdf_backend = normalize_pdf_backend(pdf_backend)
+    normalized_docling_runtime = normalize_docling_runtime(docling_runtime)
+    normalized_docling_device = normalize_docling_device(docling_device)
     ocr_mode, ocr_engine_choice = normalize_ocr_options(ocr, ocr_engine)
     effective_ocr_dpi = DEFAULT_OCR_DPI if ocr_dpi is None else ocr_dpi
     if effective_ocr_dpi < 36:
@@ -919,6 +1057,66 @@ def import_corpus(
         all_files = [source]
 
     assigned_files = all_files[resolved_rank::resolved_world_size]
+    has_assigned_pdfs = any(p.suffix.lower() == ".pdf" for p in assigned_files)
+
+    auto_docling_target: tuple[Literal["mlx", "transformers"], Path] | None = None
+    effective_pdf_backend: Literal["fast", "docling", "grobid"]
+    if requested_pdf_backend == "auto":
+        # Honor explicit OCR flags/config by keeping auto on the fast+OCR backend.
+        explicit_ocr_requested = ocr_mode != "auto" or ocr_engine_choice != "auto"
+        if has_assigned_pdfs and not explicit_ocr_requested:
+            auto_docling_target = resolve_cached_docling_for_auto(
+                model_id=docling_model,
+                revision=docling_revision,
+                device=normalized_docling_device,
+                runtime=normalized_docling_runtime,
+            )
+        effective_pdf_backend = "docling" if auto_docling_target is not None else "fast"
+    else:
+        effective_pdf_backend = requested_pdf_backend
+
+    docling_converter_loaded = False
+    cached_docling_converter: object | None = None
+
+    def get_docling_converter() -> object:
+        nonlocal docling_converter_loaded, cached_docling_converter
+        if not docling_converter_loaded:
+            if auto_docling_target is not None:
+                auto_runtime, auto_snapshot = auto_docling_target
+                cached_docling_converter = resolve_docling_backend(
+                    model_id=str(auto_snapshot),
+                    device=normalized_docling_device,
+                    runtime=auto_runtime,
+                    local_files_only=True,
+                )
+            else:
+                cached_docling_converter = resolve_docling_backend(
+                    model_id=docling_model,
+                    revision=docling_revision,
+                    device=normalized_docling_device,
+                    runtime=normalized_docling_runtime,
+                )
+            docling_converter_loaded = True
+        assert cached_docling_converter is not None
+        return cached_docling_converter
+
+    grobid_client: object | None = None
+    resolved_grobid_xslt: Path | None = None
+    if has_assigned_pdfs:
+        if effective_pdf_backend == "docling":
+            # Fail fast upfront if Granite-Docling runtime or offline snapshot is missing.
+            get_docling_converter()
+        elif effective_pdf_backend == "grobid":
+            from .grobid import GROBIDClient, get_default_xslt_path
+
+            client = GROBIDClient(grobid_url)
+            if not client.is_available():
+                raise ValueError(
+                    f"GROBID server is not reachable at {client.url}. "
+                    "Start GROBID or pass --pdf-backend fast or --pdf-backend docling."
+                )
+            grobid_client = client
+            resolved_grobid_xslt = xslt_path or get_default_xslt_path()
 
     ocr_engine_resolved = False
     cached_ocr_engine: object | None = None
@@ -937,13 +1135,18 @@ def import_corpus(
             ocr_engine_resolved = True
         return cached_ocr_engine
 
-    # In force mode, fail fast upfront when there are PDFs to OCR rather than
-    # discovering a missing backend partway through staging shards.
-    if ocr_mode == "force" and any(p.suffix.lower() == ".pdf" for p in assigned_files):
+    # In force mode with the fast backend, fail fast upfront when there are PDFs
+    # to OCR rather than discovering a missing backend partway through staging shards.
+    if effective_pdf_backend == "fast" and ocr_mode == "force" and has_assigned_pdfs:
         get_ocr_engine()
 
     ocr_engine_resolver: Callable[[], object | None] | None = (
-        get_ocr_engine if ocr_mode != "off" else None
+        get_ocr_engine
+        if (effective_pdf_backend == "fast" and ocr_mode != "off")
+        else None
+    )
+    docling_converter_resolver: Callable[[], object] | None = (
+        get_docling_converter if effective_pdf_backend == "docling" else None
     )
 
     # Single-file input without multi-rank partitioning should always fail fast on error.
@@ -969,6 +1172,10 @@ def import_corpus(
                 converted = _convert_document(
                     source,
                     relative,
+                    pdf_backend=effective_pdf_backend,
+                    docling_converter_resolver=docling_converter_resolver,
+                    grobid_client=grobid_client,
+                    grobid_xslt=resolved_grobid_xslt,
                     ocr_mode=ocr_mode,
                     ocr_engine_choice=ocr_engine_choice,
                     ocr_engine_resolver=ocr_engine_resolver,
@@ -988,6 +1195,7 @@ def import_corpus(
                 relative=relative,
                 status="imported",
                 is_pdf=converted.is_pdf,
+                pdf_backend=converted.pdf_backend,
                 total_pages=converted.total_pages,
                 ocrd_pages=converted.ocrd_pages,
                 ocr_engine=converted.ocr_engine,
@@ -1039,6 +1247,10 @@ def import_corpus(
                     fail_fast=fail_fast,
                     outcomes=outcomes,
                     on_outcome=on_outcome,
+                    pdf_backend=effective_pdf_backend,
+                    docling_converter_resolver=docling_converter_resolver,
+                    grobid_client=grobid_client,
+                    grobid_xslt=resolved_grobid_xslt,
                     ocr_mode=ocr_mode,
                     ocr_engine_choice=ocr_engine_choice,
                     ocr_engine_resolver=ocr_engine_resolver,
@@ -1156,6 +1368,10 @@ def import_corpus(
                 fail_fast=fail_fast,
                 outcomes=outcomes,
                 on_outcome=on_outcome,
+                pdf_backend=effective_pdf_backend,
+                docling_converter_resolver=docling_converter_resolver,
+                grobid_client=grobid_client,
+                grobid_xslt=resolved_grobid_xslt,
                 ocr_mode=ocr_mode,
                 ocr_engine_choice=ocr_engine_choice,
                 ocr_engine_resolver=ocr_engine_resolver,

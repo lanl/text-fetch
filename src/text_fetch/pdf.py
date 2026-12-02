@@ -365,6 +365,7 @@ def process_pdf_batch(
     ocr: bool = False,
     progress_callback: ProgressCallback | None = None,
     legacy_tei_mode: str | None = None,
+    include_corpus_source: bool = False,
 ) -> dict[str, Any]:
     """Process all PDFs in a directory.
 
@@ -384,6 +385,9 @@ def process_pdf_batch(
         ocr: Run OCRmyPDF on each PDF before GROBID (see `process_pdf`).
         progress_callback: Optional callback(pdf_name, current, total).
         legacy_tei_mode: Known extraction mode of older unmarked cache files.
+        include_corpus_source: If True, attach each PDF's relative POSIX path as
+            ``<article-id pub-id-type="publisher-id" specific-use="corpus-source">``
+            in the generated JATS XML.
 
     Returns:
         Dictionary with processing statistics and results.
@@ -473,12 +477,21 @@ def process_pdf_batch(
 
     validator = JATSValidator()
 
-    def save(result: PDFProcessingResult, doi: str | None, jats_filename: str) -> None:
+    def save(
+        result: PDFProcessingResult,
+        doi: str | None,
+        jats_filename: str,
+        corpus_source: str | None = None,
+    ) -> None:
         nonlocal valid_count, incomplete_count, duplicates_skipped, error_count
         if not result.tei_xml:
             error_count += 1
             return
-        jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
+        jats_xml = (
+            grobid.tei_to_jats(result.tei_xml, xslt, corpus_source=corpus_source)
+            if corpus_source
+            else grobid.tei_to_jats(result.tei_xml, xslt)
+        )
         if not jats_xml:
             result.notes.append("jats_conversion_failed")
             error_count += 1
@@ -675,7 +688,12 @@ def process_pdf_batch(
                     and doi
                     and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
                 ):
-                    save(result, doi, jats_filename)
+                    corpus_source = (
+                        pdf_path.relative_to(pdf_dir).as_posix()
+                        if include_corpus_source
+                        else None
+                    )
+                    save(result, doi, jats_filename, corpus_source=corpus_source)
                 elif settled_owner(doi) is None and (
                     (workspace.doi_index.get(doi) or {}).get("source") == "pdf"
                 ):

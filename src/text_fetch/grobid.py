@@ -138,12 +138,20 @@ class GROBIDClient:
             self._stylesheets[path] = (contents, transform)
         return transform
 
-    def tei_to_jats(self, tei_xml: str, xslt_path: Path | str) -> str | None:
+    def tei_to_jats(
+        self,
+        tei_xml: str,
+        xslt_path: Path | str,
+        *,
+        corpus_source: str | None = None,
+    ) -> str | None:
         """Convert TEI XML to JATS XML via XSLT.
 
         Args:
             tei_xml: TEI XML string from GROBID.
             xslt_path: Path to tei2jats.xsl stylesheet.
+            corpus_source: Optional corpus-relative POSIX path to attach as
+                ``<article-id pub-id-type="publisher-id" specific-use="corpus-source">``.
 
         Returns:
             JATS XML string or None on failure.
@@ -151,7 +159,13 @@ class GROBIDClient:
         try:
             transform = self._stylesheet(xslt_path)
             tei_doc = etree.fromstring(tei_xml.encode("utf-8"))
-            jats_doc = transform(tei_doc)
+            if corpus_source:
+                jats_doc = transform(
+                    tei_doc,
+                    **{"corpus-source": etree.XSLT.strparam(corpus_source)},  # type: ignore[arg-type]
+                )
+            else:
+                jats_doc = transform(tei_doc)
             return etree.tostring(jats_doc, encoding="unicode", pretty_print=True)
         except Exception as e:
             logger.error("TEI to JATS conversion failed: %s", e)
@@ -162,6 +176,8 @@ class GROBIDClient:
         pdf_content: bytes,
         xslt_path: Path | str,
         ocr: bool = False,
+        *,
+        corpus_source: str | None = None,
     ) -> str | None:
         """Full pipeline: PDF → TEI → JATS.
 
@@ -169,6 +185,7 @@ class GROBIDClient:
             pdf_content: PDF file bytes.
             xslt_path: Path to tei2jats.xsl stylesheet.
             ocr: If True, run OCRmyPDF on the PDF first (see `process_pdf`).
+            corpus_source: Optional corpus-relative POSIX path to embed in JATS.
 
         Returns:
             JATS XML string or None on failure.
@@ -179,4 +196,4 @@ class GROBIDClient:
         tei = self.process_pdf(pdf_content, ocr=ocr)
         if not tei:
             return None
-        return self.tei_to_jats(tei, xslt_path)
+        return self.tei_to_jats(tei, xslt_path, corpus_source=corpus_source)

@@ -37,3 +37,13 @@ url = "http://localhost:8070"
 # lang = "eng"
 # tesseract_cmd = "/usr/bin/tesseract"
 # tessdata_dir = "/usr/share/tesseract-ocr/5/tessdata"
+
+[pdf]
+# PDF backend for `text-fetch corpus import`: "auto", "docling", "fast", or "grobid"
+# backend = "auto"
+#
+# Optional IBM Granite-Docling settings (Apache 2.0):
+# docling_model = "ibm-granite/granite-docling-258M"
+# docling_revision = ""
+# docling_device = "auto"    # auto, cuda, mps, or cpu
+# docling_runtime = "auto"   # auto, transformers, or mlx

@@ -6,6 +6,9 @@
     exclude-result-prefixes="tei"
     version="2.0">
 
+    <!-- Optional relative path for local corpus provenance (ADR 0003) -->
+    <xsl:param name="corpus-source" select="''"/>
+
     <!-- Strip random whitespace in source -->
     <xsl:strip-space elements="*"/>
 
@@ -33,6 +36,12 @@
     <xsl:template name="build-front">
         <j:front>
             <j:article-meta>
+                <xsl:if test="normalize-space($corpus-source) != ''">
+                    <j:article-id pub-id-type="publisher-id" specific-use="corpus-source">
+                        <xsl:value-of select="$corpus-source"/>
+                    </j:article-id>
+                </xsl:if>
+
                 <!-- Article title: take first title in titleStmt -->
                 <xsl:variable name="title"
                               select="tei:teiHeader/tei:fileDesc/tei:titleStmt/tei:title[1]"/>

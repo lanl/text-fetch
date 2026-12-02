@@ -37,6 +37,19 @@ ocr-macos = [
     "pillow>=10.0.0",
     "pyobjc-framework-Vision>=10.0; sys_platform == 'darwin'",
 ]
+docling = [
+    "pypdfium2>=4.30.0",
+    "pillow>=10.0.0",
+    "transformers>=4.49.0,<5",
+    "huggingface-hub>=0.25.0,<1",
+    "safetensors>=0.4.0",
+    "torch>=2.5.0",
+]
+docling-macos = [
+    "pypdfium2>=4.30.0",
+    "pillow>=10.0.0",
+    "mlx-vlm>=0.1.25; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 dev = [
     "pre-commit>=3.7.0",
     "ruff>=0.4.4",
