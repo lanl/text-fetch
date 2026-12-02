@@ -523,10 +523,17 @@ def process_pdf_batch(
             # Competing batches can finish in different modes.
             # Serialize publication and removal of the old class.
             with FileLock(output_path / ".text-fetch-pdf.lock", mode=0o666):
+                old_path = (incomplete_dir if is_valid else valid_dir) / jats_filename
                 with staged_file(file_path) as staged:
                     staged.write_text(jats_xml, encoding="utf-8")
-                old_dir = incomplete_dir if is_valid else valid_dir
-                (old_dir / jats_filename).unlink(missing_ok=True)
+                try:
+                    old_path.unlink(missing_ok=True)
+                except OSError:
+                    if os.path.lexists(old_path):
+                        # The old article can't be deleted (a locked file, a
+                        # read-only folder): leave it as the only copy.
+                        file_path.unlink()
+                    raise
 
         if file_path is None:
             duplicates_skipped += 1

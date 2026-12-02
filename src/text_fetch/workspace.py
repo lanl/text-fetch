@@ -11,17 +11,19 @@ __all__ = [
     "WorkspaceManifest",
 ]
 
+import errno
 import json
 import logging
 import os
 from collections.abc import Collection, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from itertools import chain
 from pathlib import Path
 from shutil import copymode
+from stat import S_ISDIR, S_ISREG
 from threading import RLock
 from typing import Any
 from unicodedata import normalize
@@ -31,6 +33,12 @@ from filelock import FileLock
 from .common import file_identity, iter_saved_articles, staged_file
 
 logger = logging.getLogger(__name__)
+
+
+# Hidden names in an article folder: the next version of an article, and the
+# article a move to the other folder sets aside until the move is finished.
+_STAGE_NAME = ".text-fetch-article.stage"
+_SET_ASIDE_NAME = ".text-fetch-article.old"
 
 
 def _stored_article_name(name: str) -> str:
@@ -327,6 +335,74 @@ class DOIIndex:
         return iter(self._records())
 
 
+def _lexists(path: Path) -> bool:
+    """Whether anything, even a broken link, is at the path.
+
+    Unlike os.path.lexists, only a missing path counts as nothing there. Any
+    other error (an I/O error, a folder that can't be searched) is raised:
+    taking it for a missing article could finish a move without deleting the
+    article's old copy.
+    """
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Whether the path leads to a regular file, raising errors as _lexists does."""
+    try:
+        return S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return False
+        raise
+
+
+def _exists(path: Path) -> bool:
+    """Whether the path leads to something, raising errors as _lexists does."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return False
+        raise
+    return True
+
+
+def _search_files(searches_dir: Path) -> list[Path]:
+    """The search records in `searches_dir`; an error listing it is raised."""
+    try:
+        names = os.listdir(searches_dir)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return [
+        searches_dir / name
+        for name in names
+        if name.startswith("search_") and name.endswith(".json")
+    ]
+
+
+def _check_movable(path: Path) -> None:
+    """Refuse to set aside an article that the move couldn't delete afterwards.
+
+    As for replacing an article, moving one needs write access to it, so a
+    read-only article stays where it is. (On Windows it could be set aside,
+    but the copy couldn't be deleted.) Nor can a folder be deleted. Anything
+    else, such as a link to nothing, is deleted as earlier versions did;
+    opening a FIFO to check it would wait for a reader.
+    """
+    if S_ISDIR(os.lstat(path).st_mode):
+        raise IsADirectoryError(errno.EISDIR, "Not a workspace article", str(path))
+    if _is_regular_file(path):
+        os.close(os.open(path, os.O_WRONLY))
+
+
 def _workspace_write(method):
     """Serialize workspace mutations and refresh snapshots left by other writers."""
 
@@ -451,7 +527,7 @@ class Workspace:
         if not path.resolve().is_relative_to((self.path / parts[0]).resolve()):
             raise WorkspaceError(f"Article path leaves the workspace: {relative}")
         if any(
-            part.rstrip(" .").casefold() == ".text-fetch-article.stage"
+            part.rstrip(" .").casefold() in (_STAGE_NAME, _SET_ASIDE_NAME)
             for part in parts[1:]
         ):
             raise WorkspaceError(f"Reserved workspace article name: {relative}")
@@ -463,7 +539,7 @@ class Workspace:
         current = self.path / folder
         for part in parts:
             candidate = current / part
-            if candidate.exists():
+            if _exists(candidate):
                 names = os.listdir(current)
                 if part not in names:
                     folded = normalize("NFC", part).casefold()
@@ -502,11 +578,9 @@ class Workspace:
                 raise
             self._publication_path.replace(self._pending_path)
             return
-        staged = target.with_name(".text-fetch-article.stage")
-        if staged.is_file():
-            staged.replace(target)
-        elif not target.is_file():
-            raise WorkspaceError(f"Cannot recover missing workspace article: {target}")
+        staged = target.with_name(_STAGE_NAME)
+        old = set_aside = None
+        linked_out: WorkspaceError | None = None
         if pending.get("reclassified"):
             other = (
                 self.incomplete_dir
@@ -514,23 +588,125 @@ class Workspace:
                 else self.valid_dir
             )
             relative = Path(other.name, *target.relative_to(self.path).parts[1:])
-            self._article_path(str(relative)).unlink(missing_ok=True)
+            old = self.path / relative
+            set_aside = old.with_name(_SET_ASIDE_NAME)
+            try:
+                old = self._article_path(str(relative))
+            except WorkspaceError as e:
+                # Linked out of its folder: linked after a stop, or by an
+                # earlier version, which didn't check.
+                linked_out = e
+            else:
+                with suppress(OSError):  # A folder that can't be listed.
+                    old = self._existing_spelling(old)
+            if _lexists(old) and _lexists(set_aside):
+                # add_file deletes any earlier copy before journaling a move,
+                # so a copy set aside is this article, and something else has
+                # taken its place since; or an earlier version journaled the
+                # move. Moving or deleting either could lose the article.
+                raise WorkspaceError(
+                    f"Cannot tell which is the workspace article to move: "
+                    f"{old} or {set_aside}"
+                )
+        if _is_regular_file(staged):
+            # Nothing is published yet. Setting the other folder's article
+            # aside, unlike deleting it, can be undone if publishing the new
+            # version is refused (a locked file, a read-only folder).
+            try:
+                if old is not None and set_aside is not None:
+                    if _lexists(set_aside):
+                        # Set aside before a stop: check the copy instead.
+                        _check_movable(set_aside)
+                    elif linked_out is not None and _lexists(old):
+                        raise linked_out  # As for a new move, it stays.
+                    elif _lexists(old):
+                        _check_movable(old)
+                        old.replace(set_aside)
+                staged.replace(target)
+            except (OSError, WorkspaceError):
+                if not _lexists(staged):
+                    raise  # Published despite the error: finish on the next open.
+                self._undo_publication(staged, old, set_aside)
+                raise
+        elif not _is_regular_file(target):
+            raise WorkspaceError(f"Cannot recover missing workspace article: {target}")
+        elif (
+            old is not None
+            and _is_regular_file(old)
+            and not os.path.samefile(old, target)
+        ):
+            # Earlier versions published the new version before deleting the
+            # other folder's article, and may have stopped in between.
+            try:
+                if linked_out is not None:
+                    raise linked_out  # As for a new move, it stays.
+                old.unlink()
+            except (OSError, WorkspaceError):
+                if not _lexists(old):
+                    raise  # Deleted despite the error: finish on the next open.
+                # Take the new version back to the stage, so that a stop
+                # leaves a move that the next open can publish or undo. A
+                # read-only new version stays: as a stage, it couldn't be
+                # deleted or replaced, and would block the folder.
+                os.close(os.open(target, os.O_WRONLY))
+                target.replace(staged)
+                self._undo_publication(staged, None, None)
+                raise
+        elif old is not None and _lexists(old):
+            # Not the other folder's article: something took its place after
+            # it was deleted. Delete it, as earlier versions did (a link to
+            # nothing or to the new version, a FIFO); a folder stays.
+            try:
+                old.unlink()
+            except OSError as e:
+                logger.warning("Cannot delete %s: %s", old, e)
+        if set_aside is not None:
+            try:
+                set_aside.unlink(missing_ok=True)
+            except OSError as e:
+                # Not an article: the next move from this folder deletes it
+                # before it starts.
+                logger.warning("Cannot delete %s: %s", set_aside, e)
         self._publication_path.replace(self._pending_path)
+
+    def _undo_publication(
+        self, staged: Path, old: Path | None, set_aside: Path | None
+    ) -> None:
+        """Put back what a refused publication changed, then drop its record.
+
+        The last snapshot still describes the article as it was. If the
+        article set aside can't be put back, the record stays, and the next
+        write or open tries the publication again.
+        """
+        if (
+            old is not None
+            and set_aside is not None
+            and _lexists(set_aside)
+            and not _lexists(old)
+        ):
+            set_aside.replace(old)
+        self._publication_path.unlink()
+        with suppress(OSError):
+            staged.unlink(missing_ok=True)
 
     def _refresh_metadata(self) -> None:
         versions = self._metadata_versions()
         while versions != self._versions:
             if versions[3] is not None:
                 with self._write_lock:
-                    if self._publication_path.exists():
+                    if _lexists(self._publication_path):
                         try:
                             self._finish_publication(
                                 self._read_pending(self._publication_path)
                             )
-                        except OSError as e:
-                            if self._publication_path.exists():
+                        except (OSError, WorkspaceError) as e:
+                            if _lexists(self._publication_path):
                                 raise
-                            logger.warning("Kept a workspace article: %s", e)
+                            logger.warning(
+                                "A workspace article change met an error and "
+                                "was settled (finished or undone): %s",
+                                e,
+                            )
                 versions = self._metadata_versions()
                 continue
             # The pending file changes on every add. Retain the much larger
@@ -649,11 +825,12 @@ class Workspace:
     def _read_manifest(self) -> WorkspaceManifest:
         """Load manifest from disk."""
         manifest_path = self.meta_dir / self.MANIFEST_FILE
-        if manifest_path.exists():
+        try:
             with open(manifest_path, encoding="utf-8") as f:
                 data = json.load(f)
-                return WorkspaceManifest.from_dict(data)
-        return WorkspaceManifest()
+        except (FileNotFoundError, NotADirectoryError):
+            return WorkspaceManifest()
+        return WorkspaceManifest.from_dict(data)
 
     def _save_manifest(self) -> None:
         """Save manifest to disk."""
@@ -668,12 +845,9 @@ class Workspace:
     def _get_next_search_id(self) -> str:
         """Get next search ID."""
         searches_dir = self.meta_dir / self.SEARCHES_DIR
-        if not searches_dir.exists():
-            return "search_001"
-
         # Find highest existing search number
         max_num = 0
-        for search_file in searches_dir.glob("search_*.json"):
+        for search_file in _search_files(searches_dir):
             try:
                 num = int(search_file.stem.split("_")[1])
                 max_num = max(max_num, num)
@@ -1006,9 +1180,13 @@ class Workspace:
         target_path = self._existing_spelling(
             self._article_path((Path(target_dir.name) / filename).as_posix())
         )
-        target_exists = target_path.is_file()
+        target_exists = _is_regular_file(target_path)
         opposite = self.incomplete_dir if is_valid else self.valid_dir
-        reclassified = pdf_sha1 is not None and (opposite / filename).is_file()
+        reclassified = pdf_sha1 is not None and _is_regular_file(opposite / filename)
+        # Looked up before staging, so that an error here leaves nothing behind.
+        old_path = (
+            self._existing_spelling(opposite / filename) if reclassified else None
+        )
         if (
             doi
             and pdf_sha1
@@ -1024,13 +1202,17 @@ class Workspace:
         # Stage the bytes fully before publishing the recovery record. The old
         # target remains visible until we can finish both XML and metadata.
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        staged = target_path.with_name(".text-fetch-article.stage")
+        staged = target_path.with_name(_STAGE_NAME)
         staged.unlink(missing_ok=True)
         try:
             staged.write_text(jats_content, encoding="utf-8")
-            if target_path.exists():
+            if _exists(target_path):
                 os.close(os.open(target_path, os.O_WRONLY))
                 copymode(target_path, staged)
+            if reclassified:
+                # Delete a copy an earlier move couldn't, so that any copy
+                # set aside once this move is journaled is this article's.
+                (opposite / filename).with_name(_SET_ASIDE_NAME).unlink(missing_ok=True)
         except BaseException:
             staged.unlink(missing_ok=True)
             raise
@@ -1038,8 +1220,8 @@ class Workspace:
         rel_path = target_path.relative_to(self.path).as_posix()
         if target_exists or reclassified:
             replaced = {target_path}
-            if reclassified:
-                replaced.add(self._existing_spelling(opposite / filename))
+            if old_path is not None:
+                replaced.add(old_path)
             self._forget_articles(replaced)
         if doi:
             key = self.doi_index._normalize_doi(doi)
@@ -1060,7 +1242,7 @@ class Workspace:
         try:
             self._save_article_change(target_path, reclassified)
         except BaseException:
-            if not self._publication_path.exists():
+            if not _lexists(self._publication_path):
                 staged.unlink(missing_ok=True)
             raise
 
@@ -1121,10 +1303,7 @@ class Workspace:
         searches: list[SearchRecord] = []
         searches_dir = self.meta_dir / self.SEARCHES_DIR
 
-        if not searches_dir.exists():
-            return searches
-
-        for search_file in searches_dir.glob("search_*.json"):
+        for search_file in _search_files(searches_dir):
             try:
                 with open(search_file, encoding="utf-8") as f:
                     data = json.load(f)
