@@ -14,13 +14,13 @@ from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.ocr import OCRUnavailableError
 from text_fetch.pdf import (
     PDFProcessingResult,
-    _earlier_pdf_articles,
     _parse_tei_metadata,
     find_pdfs,
     process_pdf_batch,
 )
-from text_fetch.pmc import ValidationStatus
+from text_fetch.pmc import JATSValidator, ValidationStatus
 from text_fetch.preprint_files import owns_legacy_pdf_name
+from text_fetch import workspace as workspace_module
 from text_fetch.workspace import Workspace
 
 
@@ -822,15 +822,13 @@ class TestPdfBatchOCR:
 
     @pytest.mark.usefixtures("no_rate_limit")
     @pytest.mark.parametrize("owner", ["pmc", "pdf"])
-    def test_rerun_reports_the_earlier_article_it_keeps(
+    def test_rerun_removes_the_earlier_article_a_fresh_run_lacks(
         self, tmp_path, requests_mock, fake_ocrmypdf, owner
     ) -> None:
-        """A rerun keeps, and reports, the article a fresh run wouldn't save.
+        """A rerun removes, and reports, the article a fresh run wouldn't save.
 
         The fallback extraction of the scan has no DOI; the OCR'd one has a
-        DOI that a PMC article, or another PDF, already owns. Removing the
-        scan's earlier article safely needs the DOI owners of the whole batch
-        settled, so the batch keeps it and says so.
+        DOI that a PMC article, or another PDF, already owns (issue #64).
         """
 
         def tei(request, context) -> str:
@@ -881,22 +879,25 @@ class TestPdfBatchOCR:
         second = process_pdf_batch(pdf_dir, rerun, ws, ocr=True)
         scan = second["results"][-1]
         assert "duplicate_doi_skipped" in scan["notes"]
-        assert [n for n in scan["notes"] if n.startswith("kept_earlier_article:")] == [
-            f"kept_earlier_article:{name}" for name in earlier
-        ]
-        # The owner's article is never reported.
+        assert [
+            n for n in scan["notes"] if n.startswith("removed_earlier_article:")
+        ] == [f"removed_earlier_article:{name}" for name in earlier]
+        # The owner's article is never touched.
         others = [r for r in second["results"] if r is not scan]
         assert not any(
-            n.startswith("kept_earlier_article:") for r in others for n in r["notes"]
+            n.startswith(("removed_earlier_article:", "kept_earlier_article:"))
+            for r in others
+            for n in r["notes"]
         )
 
         clean = tmp_path / "clean"
-        process_pdf_batch(pdf_dir, clean, workspace(clean), ocr=True)
-        files, counts = corpus(rerun)
-        clean_files, clean_counts = corpus(clean)
-        # The only difference from a fresh run is the reported article.
-        assert sorted(set(files) - set(clean_files)) == sorted(earlier)
-        assert set(clean_files) <= set(files)
+        fresh = process_pdf_batch(pdf_dir, clean, workspace(clean), ocr=True)
+        assert corpus(rerun) == corpus(clean)
+        # A rerun counts an unchanged PDF as a duplicate of its own article.
+        assert (second["valid"], second["duplicates_skipped"]) == (
+            fresh["valid"] - len(names) + 1,
+            fresh["duplicates_skipped"] + len(names) - 1,
+        )
 
     @pytest.mark.usefixtures("no_rate_limit")
     def test_earlier_ocr_mode_cache_is_not_ocr_output(
@@ -970,15 +971,16 @@ class TestPdfBatchOCR:
     @pytest.mark.parametrize(
         "spelling", ["Scan.1234abcd.jats.xml", "scan.1234abcd.jats.xml"]
     )
-    def test_the_dois_own_article_is_never_reported_as_kept(
-        self, tmp_path, spelling
-    ) -> None:
+    def test_the_dois_own_article_is_never_removed(self, tmp_path, spelling) -> None:
         """A PDF renamed only in case still owns its article (case-insensitive volumes)."""
         ws = Workspace.init(tmp_path)
-        ws.add_file(
+        owner = ws.add_file(
             "<a/>", "10.1/d", "pdf", "s", True, "Scan.1234abcd.jats.xml", pdf_sha1="abc"
         )
-        assert _earlier_pdf_articles(ws, spelling, "10.1/d") == []
+        assert ws.earlier_pdf_articles("10.1/d", spelling) == []
+        assert ws.remove_earlier_pdf_articles("10.1/d", spelling, owner) == []
+        assert owner.read_text() == "<a/>"
+        assert ws.doi_index.get("10.1/d")["file"] == "valid/Scan.1234abcd.jats.xml"
 
     def test_missing_ocrmypdf_stops_before_any_work(
         self, tmp_path, requests_mock, monkeypatch
@@ -1001,6 +1003,566 @@ class TestPdfBatchOCR:
             process_pdf_batch(pdf_dir, tmp_path / "out", ocr=True)
         assert fake_ocrmypdf.inputs == [b"%PDF-1.4 a"]
         assert requests_mock.call_count == 0
+
+
+class TestEarlierExtractions:
+    """A rerun removes what a fresh run wouldn't save (issue #64).
+
+    A PDF's new extraction can have a DOI that another article owns. What
+    its earlier extraction saved is then stale. It is removed once the
+    DOI's owner is settled: an article not saved from a PDF, or a PDF's
+    article that this run saved or found unchanged. Otherwise it is kept
+    and reported.
+    """
+
+    URL = "http://localhost:8070/api/processFulltextDocument"
+
+    @pytest.fixture
+    def grobid(self, requests_mock) -> dict:
+        """GROBID finds in PDF `name` the DOI `grobid[name]`, or none, or fails.
+
+        A list gives the DOI of each request in turn, as for identical copies.
+        """
+        dois: dict = {}
+
+        def tei(request, context) -> str:
+            name = request.body.decode("latin-1").split("%PDF-1.4 ")[1].split()[0]
+            doi = dois[name]
+            if isinstance(doi, list):
+                doi = doi.pop(0)
+            if doi == "fail":
+                context.status_code = 500
+                return "GROBID error"
+            idno = f'<idno type="DOI">{doi}</idno>' if doi else ""
+            return f"""<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader>
+                <fileDesc><titleStmt><title>{name} {doi}</title></titleStmt>
+                <sourceDesc>{idno}</sourceDesc></fileDesc></teiHeader>
+                <text><body><p>Body.</p></body></text></TEI>"""
+
+        requests_mock.post(self.URL, text=tei)
+        return dois
+
+    @staticmethod
+    def _workspace(path: Path, pmc_doi: str | None) -> Workspace:
+        ws = Workspace.init(path)
+        if pmc_doi:
+            ws.add_file("<article/>", pmc_doi, "pmc", "s", True, "PMC1.xml")
+        return ws
+
+    @staticmethod
+    def _run(grobid: dict, pdf_dir: Path, ws: Workspace, dois: dict) -> dict:
+        pdf_dir.mkdir(exist_ok=True)
+        for name in dois:
+            (pdf_dir / f"{name}.pdf").write_bytes(f"%PDF-1.4 {name}".encode())
+        grobid.clear()
+        grobid.update(dois)
+        return process_pdf_batch(pdf_dir, ws.path, ws, save_tei=False)
+
+    @staticmethod
+    def _corpus(path: Path) -> tuple[dict[str, tuple[str, str | None]], dict]:
+        """Each article's title and the DOI the index gives it; stored counts."""
+        ws = Workspace.load(path)
+        owners = {ws.doi_index.get(d)["file"]: d for d in ws.doi_index}
+        files = {}
+        for article in path.glob("*/*.xml"):
+            if article.parent.name in {"valid", "incomplete"}:
+                name = article.relative_to(path).as_posix()
+                title = ElementTree.parse(article).findtext(".//{*}article-title")
+                files[name] = (title, owners.pop(name, None))
+        assert not owners, f"DOI index entries without a file: {owners}"
+        stats = ws.manifest.statistics
+        counts = {
+            k: stats[k] for k in ("total_valid", "total_incomplete", "unique_dois")
+        }
+        assert counts["total_valid"] == len([f for f in files if f[0] == "v"])
+        assert counts["total_incomplete"] == len([f for f in files if f[0] == "i"])
+        assert counts["unique_dois"] == len(ws.doi_index)
+        return files, counts
+
+    @staticmethod
+    def _check_notes(ws: Workspace, result: dict) -> None:
+        """Totals add up, and every note about an earlier article is true."""
+        assert result["total"] == sum(
+            result[k] for k in ("valid", "incomplete", "duplicates_skipped", "errors")
+        )
+        for r in result["results"]:
+            for note in r["notes"]:
+                kind, _, name = note.partition(":")
+                if kind == "removed_earlier_article":
+                    assert not (ws.path / name).exists(), note
+                if kind == "kept_earlier_article":
+                    assert (ws.path / name).is_file(), note
+            if r["jats_path"]:
+                assert Path(r["jats_path"]).is_file()
+
+    # pmc_doi, DOIs of the first run, DOIs of the rerun. A PDF before its
+    # DOI's owner would get the DOI on a fresh run, but an article that has a
+    # DOI keeps it (as for PMC articles), so the fresh run leaves those out.
+    CASES = {
+        # The issue: a scan saved without a DOI, then read with PMC's DOI.
+        "pmc-owns-new-doi": ("10.1/pmc", {"scan": None}, {"scan": "10.1/pmc"}),
+        # d, earlier in the input, is saved again before s needs its DOI.
+        "pdf-owner-earlier-in-input": (
+            None,
+            {"d": "10.1/d", "s": None},
+            {"d": "10.1/d", "s": "10.1/d"},
+        ),
+        # d comes after a: a's earlier article goes at the end of the batch.
+        "pdf-owner-later-in-input": (
+            None,
+            {"a": None, "d": "10.1/d"},
+            {"a": "10.1/d", "d": "10.1/d"},
+            {"a"},
+        ),
+        "two-earlier-articles-one-owner": (
+            None,
+            {"a": None, "b": None, "d": "10.1/d"},
+            {"a": "10.1/d", "b": "10.1/d", "d": "10.1/d"},
+            {"a", "b"},
+        ),
+        # Removing a's earlier article frees b's DOI, later in the input.
+        "removal-frees-doi": (
+            "10.1/pmc",
+            {"a": "10.1/b"},
+            {"a": "10.1/pmc", "b": "10.1/b"},
+        ),
+        # The owner's article moves from incomplete/ to valid/.
+        "owner-changes-class": (
+            None,
+            {"a": None, "d": ("10.1/d", False)},
+            {"a": "10.1/d", "d": "10.1/d"},
+            {"a"},
+        ),
+    }
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("case", CASES)
+    def test_rerun_matches_a_fresh_run(self, tmp_path, grobid, case) -> None:
+        pmc_doi, before, after, *incumbent = self.CASES[case]
+        rerun_ws = self._workspace(tmp_path / "rerun", pmc_doi)
+        with self._incomplete(before):
+            first = self._run(grobid, tmp_path / "pdfs", rerun_ws, self._dois(before))
+        assert first["errors"] == 0
+        rerun = self._run(grobid, tmp_path / "pdfs", rerun_ws, after)
+
+        fresh_ws = self._workspace(tmp_path / "fresh", pmc_doi)
+        left_out = incumbent[0] if incumbent else set()
+        fresh_after = {k: v for k, v in after.items() if k not in left_out}
+        fresh = self._run(grobid, tmp_path / "fresh-pdfs", fresh_ws, fresh_after)
+
+        assert self._corpus(rerun_ws.path) == self._corpus(fresh_ws.path)
+        assert rerun["errors"] == 0
+        self._check_notes(rerun_ws, rerun)
+        notes = [n for r in rerun["results"] for n in r["notes"]]
+        assert any(n.startswith("removed_earlier_article:") for n in notes)
+        assert not any(n.startswith("kept_earlier_article:") for n in notes)
+        # Results stay in input order.
+        assert [Path(r["pdf_path"]).stem for r in rerun["results"]] == sorted(after)
+        assert fresh["errors"] == 0
+
+    @staticmethod
+    def _dois(spec: dict) -> dict:
+        return {k: v[0] if isinstance(v, tuple) else v for k, v in spec.items()}
+
+    @staticmethod
+    def _incomplete(spec: dict):
+        """Save the PDFs whose spec is (doi, False) as incomplete articles."""
+        names = {k for k, v in spec.items() if isinstance(v, tuple) and not v[1]}
+        real = JATSValidator.validate
+
+        def validate(self, jats_xml):
+            report = real(self, jats_xml)
+            if any(f"<article-title>{n} " in jats_xml for n in names):
+                report.status = ValidationStatus.INCOMPLETE
+            return report
+
+        return patch.object(JATSValidator, "validate", validate)
+
+    # PDFs whose DOI another PDF's earlier article owns: left as on main
+    # (see "Left alone" in the pull request), but no paper goes unreported.
+    # pdf DOIs of the first run, of the rerun; whether a later run settles it.
+    WAITING = {
+        # x's earlier article holds a's DOI until x is saved, after a.
+        "owner-freed-later": (
+            {"a": None, "x": "10.1/a"},
+            {"a": "10.1/a", "x": "10.1/x"},
+            True,
+        ),
+        # a waits on x's earlier article, which goes once b is saved.
+        "chain": (
+            {"a": None, "b": "10.1/b", "x": "10.1/a"},
+            {"a": "10.1/a", "b": "10.1/b", "x": "10.1/b"},
+            True,
+        ),
+        "swap": ({"a": "10.1/x", "x": "10.1/a"}, {"a": "10.1/a", "x": "10.1/x"}, False),
+        "three-way": (
+            {"a": "10.1/b", "b": "10.1/c", "c": "10.1/a"},
+            {"a": "10.1/a", "b": "10.1/b", "c": "10.1/c"},
+            False,
+        ),
+    }
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("case", WAITING)
+    def test_pdf_waiting_on_another_pdfs_earlier_article_keeps_and_reports_it(
+        self, tmp_path, grobid, case
+    ) -> None:
+        """No paper goes unreported, and chains settle on a later run (#71).
+
+        Control except for "chain": main also keeps and reports these.
+        """
+        before, after, settles = self.WAITING[case]
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        fresh = self._workspace(tmp_path / "fresh", None)
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+
+        for _ in range(2):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+            self._corpus(ws.path)
+            self._check_notes(ws, result)
+            for r in result["results"]:
+                if r["jats_path"]:
+                    continue
+                # Not saved: its DOI has an article, or its earlier one is kept.
+                doi = after[Path(r["pdf_path"]).stem]
+                kept = [n for n in r["notes"] if n.startswith("kept_earlier_article:")]
+                assert ws.has_doi(doi) or kept, r
+        if settles:
+            assert self._corpus(ws.path) == self._corpus(fresh.path)
+        else:
+            assert any(n.startswith("kept_earlier_article:") for n in r["notes"])
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_earlier_article_is_kept_while_its_dois_owner_is_missing(
+        self, tmp_path, grobid, caplog
+    ) -> None:
+        """Without the owner's file, removing the PDF's article could lose the paper."""
+        ws = self._workspace(tmp_path / "ws", "10.1/pmc")
+        first = self._run(grobid, tmp_path / "pdfs", ws, {"scan": None})
+        earlier = Path(first["results"][0]["jats_path"])
+        (ws.valid_dir / "PMC1.xml").unlink()
+
+        result = self._run(grobid, tmp_path / "pdfs", ws, {"scan": "10.1/pmc"})
+        name = earlier.relative_to(ws.path).as_posix()
+        assert result["results"][0]["notes"] == [
+            f"kept_earlier_article:{name}",
+            "duplicate_doi_skipped",
+        ]
+        assert earlier.is_file()
+        assert "valid/PMC1.xml, is missing" in caplog.text
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize(
+        "why", ["owner-pdf-failed", "owner-kept", "owner-elsewhere"]
+    )
+    def test_earlier_article_is_kept_while_its_dois_owner_is_unconfirmed(
+        self, tmp_path, grobid, caplog, why
+    ) -> None:
+        """x's stale article owns a's new DOI, and this run can't settle it.
+
+        x failed at GROBID, x's own earlier article was kept, or x is in
+        another folder. Removing a's article would leave x's text as the
+        only article under a's DOI. A later run that settles x saves a.
+        """
+        pmc = "10.1/x" if why == "owner-kept" else None
+        ws = self._workspace(tmp_path / "ws", pmc)
+        pdfs = tmp_path / "pdfs"
+        x_dir = tmp_path / "other" if why == "owner-elsewhere" else pdfs
+        first = self._run(grobid, pdfs, ws, {"a": None})
+        self._run(grobid, x_dir, ws, {"x": "10.1/a"})
+        a_article = Path(first["results"][0]["jats_path"])
+        name = a_article.relative_to(ws.path).as_posix()
+        if why == "owner-kept":
+            (ws.valid_dir / "PMC1.xml").rename(tmp_path / "PMC1.xml")
+
+        x_now = "fail" if why == "owner-pdf-failed" else "10.1/x"
+        rerun = {"a": "10.1/a"} | ({} if why == "owner-elsewhere" else {"x": x_now})
+        result = self._run(grobid, pdfs, ws, rerun)
+        a = next(r for r in result["results"] if Path(r["pdf_path"]).stem == "a")
+        assert a["notes"] == [f"kept_earlier_article:{name}", "duplicate_doi_skipped"]
+        assert a_article.read_text(encoding="utf-8")
+        assert "didn't confirm as current" in caplog.text
+        assert not any(
+            n.startswith("removed_earlier_article:")
+            for r in result["results"]
+            for n in r["notes"]
+        )
+
+        # Once x is settled, a gets its DOI.
+        if why == "owner-kept":
+            (tmp_path / "PMC1.xml").rename(ws.valid_dir / "PMC1.xml")
+        self._run(grobid, x_dir, ws, {"x": "10.1/x"})
+        self._run(grobid, pdfs, ws, {"a": "10.1/a"})
+        assert ws.doi_owner_file("10.1/a") == a_article
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_owner_changed_by_another_run_keeps_the_earlier_article(
+        self, tmp_path, grobid, caplog
+    ) -> None:
+        """Another run frees the DOI between this run's check and its removal."""
+        ws = self._workspace(tmp_path / "ws", "10.1/pmc")
+        first = self._run(grobid, tmp_path / "pdfs", ws, {"scan": None})
+        earlier = Path(first["results"][0]["jats_path"])
+        real = Workspace.remove_earlier_pdf_articles
+
+        def replaced_meanwhile(self, *args):
+            Workspace.load(self.path).add_file(
+                "<new/>", "10.1/new", "pmc", "s", True, "PMC1.xml"
+            )
+            return real(self, *args)
+
+        with patch.object(Workspace, "remove_earlier_pdf_articles", replaced_meanwhile):
+            result = self._run(grobid, tmp_path / "pdfs", ws, {"scan": "10.1/pmc"})
+        assert earlier.is_file()
+        assert result["results"][0]["notes"][0].startswith("kept_earlier_article:")
+        assert "no article owns it now" in caplog.text
+
+    # Where the removal happens: (pmc_doi, first run, rerun, PDF removing).
+    WHERE = {
+        "in-the-loop": ("10.1/pmc", {"scan": None}, {"scan": "10.1/pmc"}, "scan"),
+        "at-the-end": (
+            None,
+            {"a": None, "d": "10.1/d"},
+            {"a": "10.1/d", "d": "10.1/d"},
+            "a",
+        ),
+    }
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("where", WHERE)
+    @pytest.mark.parametrize("fails", ["before-removing", "after-removing"])
+    def test_pdf_whose_removal_fails_is_an_error_and_the_batch_finishes(
+        self, tmp_path, grobid, where, fails
+    ) -> None:
+        pmc_doi, before, after, name = self.WHERE[where]
+        ws = self._workspace(tmp_path / "ws", pmc_doi)
+        first = self._run(grobid, tmp_path / "pdfs", ws, before)
+        earlier = next(
+            Path(r["jats_path"])
+            for r in first["results"]
+            if Path(r["pdf_path"]).stem == name
+        )
+        real = Workspace.remove_earlier_pdf_articles
+
+        def fail(self, *args):
+            if fails == "after-removing":
+                real(self, *args)
+            raise OSError("read-only")
+
+        with patch.object(Workspace, "remove_earlier_pdf_articles", fail):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert list(records) == sorted(after)
+        assert result["errors"] == 1
+        # A removal made before the failure is reported.
+        removed = earlier.relative_to(ws.path).as_posix()
+        assert records[name]["notes"] == ["processing_error:read-only"] + (
+            [f"removed_earlier_article:{removed}"] if fails == "after-removing" else []
+        )
+        assert earlier.exists() == (fails == "before-removing")
+        self._check_notes(ws, result)
+        self._corpus(ws.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("where", WHERE)
+    def test_pdf_failing_after_its_removal_reports_the_removal(
+        self, tmp_path, grobid, where
+    ) -> None:
+        """Recording the duplicate fails after the earlier article is gone: the
+        PDF is an error, and its notes and the summary still name the removal."""
+        pmc_doi, before, after, name = self.WHERE[where]
+        ws = self._workspace(tmp_path / "ws", pmc_doi)
+        first = self._run(grobid, tmp_path / "pdfs", ws, before)
+        earlier = next(
+            Path(r["jats_path"])
+            for r in first["results"]
+            if Path(r["pdf_path"]).stem == name
+        )
+        removed = earlier.relative_to(ws.path).as_posix()
+
+        def disk_full(self, doi):
+            raise OSError(28, "No space left on device")
+
+        with patch.object(Workspace, "record_duplicate_skip", disk_full):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert result["errors"] == 1
+        assert records[name]["notes"][0].startswith("processing_error:")
+        assert records[name]["notes"][1:] == [f"removed_earlier_article:{removed}"]
+        assert not earlier.exists()
+        self._check_notes(ws, result)
+        self._corpus(ws.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("where", WHERE)
+    def test_undeletable_earlier_article_is_kept_and_the_batch_finishes(
+        self, tmp_path, grobid, where
+    ) -> None:
+        """The earlier article can't be deleted (a locked file): the PDF is an
+        error, the article stays, later PDFs are saved, the workspace opens,
+        and a run once it can be deleted removes it."""
+        pmc_doi, before, after, name = self.WHERE[where]
+        ws = self._workspace(tmp_path / "ws", pmc_doi)
+        first = self._run(grobid, tmp_path / "pdfs", ws, before)
+        earlier = next(
+            Path(r["jats_path"])
+            for r in first["results"]
+            if Path(r["pdf_path"]).stem == name
+        )
+        unlink = Path.unlink
+
+        def locked(self, missing_ok=False):
+            if self == earlier:
+                raise PermissionError(1, "Operation not permitted", str(self))
+            return unlink(self, missing_ok=missing_ok)
+
+        after = after | {"z": "10.1/z"}
+        with patch.object(Path, "unlink", locked):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+            records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+            assert result["errors"] == 1
+            assert records[name]["notes"] == [
+                f"processing_error:[Errno 1] Operation not permitted: '{earlier}'"
+            ]
+            assert records["z"]["jats_path"]
+            assert earlier.is_file()
+            self._check_notes(ws, result)
+            self._corpus(ws.path)
+            assert Workspace.load(ws.path).doi_owner_file("10.1/z")
+
+        self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), after)
+        assert not earlier.exists()
+        fresh = self._workspace(tmp_path / "fresh", pmc_doi)
+        owners = {k: v for k, v in after.items() if k != name}
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, owners)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("where", WHERE)
+    def test_disk_error_while_journaling_a_removal_leaves_a_consistent_workspace(
+        self, tmp_path, grobid, where
+    ) -> None:
+        """The removal's journal can't be written: the PDF is an error, and the
+        workspace on disk still matches its files. A later run removes it."""
+        pmc_doi, before, after, name = self.WHERE[where]
+        ws = self._workspace(tmp_path / "ws", pmc_doi)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        real = workspace_module._write_json_atomically
+
+        def disk_full(path, data):
+            if path.name == "publishing-article.json" and data.get("removed"):
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+
+        with patch.object(workspace_module, "_write_json_atomically", disk_full):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert result["errors"] == 1
+        assert records[name]["notes"][0].startswith("processing_error:")
+        self._check_notes(ws, result)
+        self._corpus(ws.path)
+
+        reopened = Workspace.load(ws.path)
+        self._run(grobid, tmp_path / "pdfs", reopened, after)
+        fresh = self._workspace(tmp_path / "fresh", pmc_doi)
+        owners = {k: v for k, v in after.items() if k != name}
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, owners)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("where", WHERE)
+    def test_earlier_article_linked_out_of_its_folder_is_an_error(
+        self, tmp_path, grobid, where
+    ) -> None:
+        """The removal is refused before it is journaled, so the workspace opens."""
+        pmc_doi, before, after, name = self.WHERE[where]
+        ws = self._workspace(tmp_path / "ws", pmc_doi)
+        first = self._run(grobid, tmp_path / "pdfs", ws, before)
+        article = next(
+            Path(r["jats_path"])
+            for r in first["results"]
+            if Path(r["pdf_path"]).stem == name
+        )
+        elsewhere = tmp_path / "elsewhere.xml"
+        article.rename(elsewhere)
+        try:
+            article.symlink_to(elsewhere)
+        except OSError:
+            pytest.skip("symbolic links aren't available")
+
+        result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert result["errors"] == 1
+        (note,) = records[name]["notes"]
+        assert note.startswith("processing_error:Article path leaves the workspace")
+        assert article.is_symlink() and elsewhere.is_file()
+        assert not list(ws.meta_dir.glob("publishing-article.json"))
+        reopened = Workspace.load(ws.path)
+        assert self._run(grobid, tmp_path / "pdfs", reopened, after)["errors"] == 1
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("order", ["doi-copy-first", "no-doi-copy-first"])
+    def test_identical_copies_with_different_extractions(
+        self, tmp_path, grobid, order
+    ) -> None:
+        """Copies share one article: neither removes what this run saved.
+
+        Control: main removes nothing, so this guards the removal.
+
+        GROBID (or OCR) gives one copy PMC's DOI and the other none. A fresh
+        run saves the copy without a DOI; so does the rerun, and its notes
+        name no article as removed that exists.
+        """
+        ws = self._workspace(tmp_path / "ws", "10.1/pmc")
+        pdfs = tmp_path / "pdfs"
+        self._run(grobid, pdfs, ws, {"s": None})
+        (pdfs / "s~copy.pdf").write_bytes(b"%PDF-1.4 s")
+        dois = ["10.1/pmc", None] if order == "doi-copy-first" else [None, "10.1/pmc"]
+        result = self._run(grobid, pdfs, ws, {"s": dois})
+        self._check_notes(ws, result)
+        # The copies' article holds this run's extraction: it isn't stale.
+        assert not any(
+            n.startswith("kept_earlier_article:")
+            for r in result["results"]
+            for n in r["notes"]
+        )
+
+        fresh = self._workspace(tmp_path / "fresh", "10.1/pmc")
+        fresh_pdfs = tmp_path / "fresh-pdfs"
+        fresh_pdfs.mkdir()
+        (fresh_pdfs / "s~copy.pdf").write_bytes(b"%PDF-1.4 s")
+        dois = ["10.1/pmc", None] if order == "doi-copy-first" else [None, "10.1/pmc"]
+        self._run(grobid, fresh_pdfs, fresh, {"s": dois})
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_interrupted_end_of_batch_then_rerun_matches_a_fresh_run(
+        self, tmp_path, grobid
+    ) -> None:
+        """Stopped right after the first of two removals at the end of the batch."""
+        _, before, after, left_out = self.CASES["two-earlier-articles-one-owner"]
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        real = Workspace.remove_earlier_pdf_articles
+
+        def stop_after_removing(self, *args):
+            real(self, *args)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(Workspace, "remove_earlier_pdf_articles", stop_after_removing),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            self._run(grobid, tmp_path / "pdfs", ws, after)
+        reopened = Workspace.load(ws.path)
+        self._corpus(ws.path)
+        self._run(grobid, tmp_path / "pdfs", reopened, after)
+
+        fresh = self._workspace(tmp_path / "fresh", None)
+        fresh_after = {k: v for k, v in after.items() if k not in left_out}
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, fresh_after)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
 
 
 class TestCliPdfBatch:
@@ -1148,7 +1710,7 @@ class TestCliPdfBatch:
         assert "OCR failed: 1 " in result.output
 
     @pytest.mark.usefixtures("no_rate_limit")
-    def test_summary_counts_earlier_articles_kept(
+    def test_summary_counts_earlier_articles_removed_and_kept(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1163,7 +1725,7 @@ class TestCliPdfBatch:
         corpus = tmp_path / "corpus"
         ws = Workspace.init(corpus)
         ws.add_file("<article/>", "10.1234/scan", "pmc", "s", True, "PMC1.xml")
-        # The first extraction finds no DOI; OCR fails, so it is kept.
+        # The first extraction finds no DOI: OCR fails.
         fake_ocrmypdf.exit_codes[b"%PDF-1.4 scan"] = [7]
 
         def tei(request, context) -> str:
@@ -1188,9 +1750,21 @@ class TestCliPdfBatch:
             "--ocr",
         ]
         assert CliRunner().invoke(cli, args).exit_code == 0
+        [earlier] = corpus.glob("*/*.jats.xml")
+        # The PMC article, deleted by hand, can't show the earlier one is stale.
+        (corpus / "valid" / "PMC1.xml").rename(tmp_path / "PMC1.xml")
         result = CliRunner().invoke(cli, args)
         assert result.exit_code == 0, result.output
         assert "Earlier articles kept: 1 " in result.output
+        assert "Earlier articles removed" not in result.output
+        assert earlier.is_file()
+
+        (tmp_path / "PMC1.xml").rename(corpus / "valid" / "PMC1.xml")
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 0, result.output
+        assert "Earlier articles removed: 1 " in result.output
+        assert "Earlier articles kept" not in result.output
+        assert not earlier.exists()
 
     def test_pdf_batch_help(self) -> None:
         """pdf batch shows help."""

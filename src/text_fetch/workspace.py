@@ -14,7 +14,7 @@ __all__ = [
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -28,7 +28,7 @@ from unicodedata import normalize
 
 from filelock import FileLock
 
-from .common import iter_saved_articles, staged_file
+from .common import file_identity, iter_saved_articles, staged_file
 
 logger = logging.getLogger(__name__)
 
@@ -480,13 +480,28 @@ class Workspace:
         # The write lock covers the stage, article rename, old class, and journal.
         # Each step can run again after the process stops at any rename.
         name = pending.get("article")
-        if not isinstance(name, str) or not isinstance(
-            pending.get("reclassified"), bool
+        if not isinstance(name, str) or not (
+            pending.get("removed") is True
+            if "removed" in pending
+            else isinstance(pending.get("reclassified"), bool)
         ):
             raise WorkspaceError(
                 f"Invalid article publication in {self._publication_path}"
             )
         target = self._article_path(name)
+        if pending.get("removed"):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                if not os.path.lexists(target):
+                    raise
+                # The article can't be removed (a locked file, a read-only
+                # folder). Drop the removal: the last snapshot still lists it,
+                # so the workspace keeps the article and stays usable.
+                self._publication_path.unlink()
+                raise
+            self._publication_path.replace(self._pending_path)
+            return
         staged = target.with_name(".text-fetch-article.stage")
         if staged.is_file():
             staged.replace(target)
@@ -508,9 +523,14 @@ class Workspace:
             if versions[3] is not None:
                 with self._write_lock:
                     if self._publication_path.exists():
-                        self._finish_publication(
-                            self._read_pending(self._publication_path)
-                        )
+                        try:
+                            self._finish_publication(
+                                self._read_pending(self._publication_path)
+                            )
+                        except OSError as e:
+                            if self._publication_path.exists():
+                                raise
+                            logger.warning("Kept a workspace article: %s", e)
                 versions = self._metadata_versions()
                 continue
             # The pending file changes on every add. Retain the much larger
@@ -576,7 +596,11 @@ class Workspace:
             self._pending_count = 0
 
     def _save_article_change(
-        self, target: Path | None = None, reclassified: bool = False
+        self,
+        target: Path | None = None,
+        reclassified: bool = False,
+        *,
+        removed: bool = False,
     ) -> None:
         self._pending_count += 1
         # Keep only this batch's DOI entries and absolute counters. Replay
@@ -591,7 +615,12 @@ class Workspace:
             _write_json_atomically(self._pending_path, pending)
         else:
             pending["article"] = target.relative_to(self.path).as_posix()
-            pending["reclassified"] = reclassified
+            if removed:
+                # Versions that don't know "removed" require "reclassified",
+                # so they refuse this record instead of keeping the file.
+                pending["removed"] = True
+            else:
+                pending["reclassified"] = reclassified
             _write_json_atomically(self._publication_path, pending)
             self._finish_publication(pending)
         if self._batch_depth and self._pending_count < self.BATCH_SIZE:
@@ -779,6 +808,128 @@ class Workspace:
             or entry.get("pdf_sha1", pdf_sha1) != pdf_sha1
         )
 
+    def _forget_articles(self, paths: set[Path]) -> None:
+        """Drop the DOI entries of articles, given by their on-disk spelling."""
+        aliases = {
+            normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
+            for path in paths
+        }
+        index = self.doi_index._index
+        removed = []
+        for key, record in index.items():
+            stored = _stored_article_name(record.get("file", ""))
+            if (
+                normalize("NFC", stored).casefold() in aliases
+                and self._existing_spelling(self.path / stored) in paths
+            ):
+                removed.append(key)
+        for key in removed:
+            del index[key]
+            self._pending_dois[key] = None
+
+    def doi_owner_file(self, doi: str) -> Path | None:
+        """The saved file of the article that owns `doi`, if it exists.
+
+        Returns:
+            The file as the DOI index names it, or None when no article owns
+            `doi` or the owner's file is missing.
+        """
+        entry = self.doi_index.get(doi)
+        if entry is None:
+            return None
+        try:
+            owner = self._article_path(str(entry.get("file", "")))
+        except WorkspaceError:
+            return None
+        return owner if owner.is_file() else None
+
+    def _owns(self, doi: str, owner: Path) -> bool:
+        """Whether `owner` is the file of the article that owns `doi`."""
+        current = self.doi_owner_file(doi)
+        identity = file_identity(owner)
+        return (
+            current is not None
+            and identity is not None
+            and file_identity(current) == identity
+        )
+
+    def earlier_pdf_articles(
+        self,
+        doi: str,
+        filename: str,
+        current: Collection[tuple[int, int]] = (),
+    ) -> list[Path]:
+        """Articles named `filename` other than the article that owns `doi`.
+
+        `filename` is a local PDF's article name. When the PDF's new
+        extraction has a DOI that another article owns, these are what an
+        earlier extraction of the PDF saved under another DOI or none.
+        Articles whose `file_identity` is in `current` hold an extraction
+        from this run, such as an identical copy's, so they aren't earlier.
+        """
+        owner = self.doi_owner_file(doi)
+        owner_identity = file_identity(owner) if owner is not None else None
+        earlier = []
+        for class_dir in (self.valid_dir, self.incomplete_dir):
+            path = class_dir / filename
+            identity = file_identity(path)
+            # On a case-insensitive volume the owner may be this file by
+            # another spelling.
+            if identity is None or identity == owner_identity or identity in current:
+                continue
+            earlier.append(self._existing_spelling(path))
+        return earlier
+
+    @_workspace_write
+    def remove_earlier_pdf_articles(
+        self,
+        doi: str,
+        filename: str,
+        owner: Path,
+        current: Collection[tuple[int, int]] = (),
+    ) -> list[Path]:
+        """Remove what an earlier extraction of a local PDF saved.
+
+        A PDF's new extraction isn't saved when its DOI belongs to another
+        article, so the articles its earlier extraction saved under another
+        DOI or none are ones a fresh run wouldn't have. They are removed,
+        with their DOI entries and counts, only while `owner` is still the
+        article that owns `doi` and its file exists. The caller decides that
+        `owner` is current; another process may have changed it since.
+
+        Args:
+            doi: DOI of the PDF's new extraction.
+            filename: The PDF's article name.
+            owner: The article the caller found owning `doi`.
+            current: As for `earlier_pdf_articles`.
+
+        Returns:
+            The removed articles.
+
+        Raises:
+            WorkspaceError: An article is a link out of its folder. Nothing
+                is removed.
+        """
+        if not self._owns(doi, owner):
+            return []
+        removed = self.earlier_pdf_articles(doi, filename, current)
+        for path in removed:
+            # Check before journaling: a record naming a path that leaves
+            # its folder can't be finished, so the workspace wouldn't open.
+            self._article_path(path.relative_to(self.path).as_posix())
+        stats = self.manifest.statistics
+        for path in removed:
+            self._forget_articles({path})
+            count = (
+                "total_valid" if path.parent == self.valid_dir else "total_incomplete"
+            )
+            stats[count] = max(0, stats.get(count, 0) - 1)
+            stats["unique_dois"] = len(self.doi_index)
+            self.manifest.updated = datetime.now(UTC).isoformat()
+            self._save_article_change(path, removed=True)
+            logger.debug("Removed earlier PDF article from workspace: %s", path)
+        return removed
+
     @_workspace_write
     def record_duplicate_skip(self, doi: str) -> None:
         """Record that a duplicate DOI was skipped.
@@ -889,22 +1040,7 @@ class Workspace:
             replaced = {target_path}
             if reclassified:
                 replaced.add(self._existing_spelling(opposite / filename))
-            aliases = {
-                normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
-                for path in replaced
-            }
-            index = self.doi_index._index
-            removed = []
-            for key, record in index.items():
-                stored = _stored_article_name(record.get("file", ""))
-                if (
-                    normalize("NFC", stored).casefold() in aliases
-                    and self._existing_spelling(self.path / stored) in replaced
-                ):
-                    removed.append(key)
-            for key in removed:
-                del index[key]
-                self._pending_dois[key] = None
+            self._forget_articles(replaced)
         if doi:
             key = self.doi_index._normalize_doi(doi)
             entry = self.doi_index._entry(rel_path, source, search_id)

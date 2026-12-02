@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from text_fetch.common import normalize_pmcid
+from text_fetch.common import file_identity, normalize_pmcid
 
 
 class TestNormalizePmcid:
@@ -30,3 +30,22 @@ class TestNormalizePmcid:
         """Anything other than an optional PMC prefix plus ASCII digits raises."""
         with pytest.raises(ValueError, match="Invalid PMC ID"):
             normalize_pmcid(raw)
+
+
+class TestFileIdentity:
+    """Telling whether two paths name one saved file."""
+
+    def test_links_to_one_file_share_its_identity(self, tmp_path) -> None:
+        article = tmp_path / "a.jats.xml"
+        article.write_text("<a/>")
+        (tmp_path / "link.jats.xml").symlink_to(article)
+        (tmp_path / "other.jats.xml").write_text("<a/>")
+        identity = file_identity(article)
+        assert identity is not None
+        assert file_identity(tmp_path / "link.jats.xml") == identity
+        assert file_identity(tmp_path / "other.jats.xml") != identity
+
+    def test_no_identity_for_a_missing_file_or_a_folder(self, tmp_path) -> None:
+        (tmp_path / "folder.jats.xml").mkdir()
+        assert file_identity(tmp_path / "folder.jats.xml") is None
+        assert file_identity(tmp_path / "missing.jats.xml") is None

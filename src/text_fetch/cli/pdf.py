@@ -249,11 +249,27 @@ def pdf_batch(
             f"  OCR failed: {ocr_failed} (extracted from the original PDF; "
             "see ocr_failed in the notes)"
         )
-    kept = count_notes("kept_earlier_article:")
+
+    def count_articles(prefix: str) -> int:
+        return sum(
+            note.startswith(prefix)
+            for r in result["results"]
+            for note in r.get("notes", [])
+        )
+
+    removed = count_articles("removed_earlier_article:")
+    if removed:
+        click.echo(
+            f"  Earlier articles removed: {removed} (their PDF's new extraction "
+            "has a DOI another article owns; see removed_earlier_article in the "
+            "notes)"
+        )
+    kept = count_articles("kept_earlier_article:")
     if kept:
         click.echo(
             f"  Earlier articles kept: {kept} (their PDF's new extraction has a "
-            "DOI another article owns; see kept_earlier_article in the notes)"
+            "DOI whose article is missing or another PDF's that this run didn't "
+            "confirm as current; see kept_earlier_article in the notes)"
         )
     if ws:
         click.echo(f"\nWorkspace: {ws.path}")

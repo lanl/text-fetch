@@ -643,13 +643,28 @@ each run tries OCR again.
 
 In a workspace, a scan's OCR'd extraction may have a DOI that another article
 already owns, such as the same paper from PMC. The batch skips it as a duplicate
-and keeps the scan's article from an earlier run without OCR, which a fresh run
-wouldn't save. The summary counts these (`Earlier articles kept`), and their
-notes include `kept_earlier_article` with the article's path. Don't delete these
-files by hand: the workspace's DOI index would keep a deleted article's DOI, if
-it had one, and skip a later article with that DOI as a duplicate, and the
-totals stored in `.text-fetch/workspace.json` would still count it. See
-[issue #64](https://github.com/lanl/text-fetch/issues/64).
+and removes the scan's article from an earlier run without OCR, which a fresh
+run wouldn't have, along with its entries in the workspace's DOI index and
+totals. Switching a PDF between full text and `--header-only` can lead to the
+same. The summary counts these (`Earlier articles removed`), and the notes
+include `removed_earlier_article` with the article's path. When the DOI belongs
+to another PDF's article that this batch saves later, the earlier article is
+removed at the end of the batch. As with PMC articles, an article that already
+has a DOI keeps it.
+
+The batch keeps the earlier article and reports it (`Earlier articles kept`,
+`kept_earlier_article`) when the file of the article that owns the DOI is
+missing, or when that article belongs to another PDF that the batch didn't
+confirm as current: one in another folder, one GROBID failed on, or one whose
+own earlier article is stale too. Removing it then could leave the paper with
+no current article. A later batch that processes both PDFs (for PDFs in two
+folders, a batch on a folder that contains both, since the batch searches
+subfolders) and saves the other PDF's article removes it, but PDFs that took
+each other's DOIs keep their stale articles; see
+[issue #71](https://github.com/lanl/text-fetch/issues/71). An earlier article
+that is a link to a file outside its folder, or that can't be deleted (a locked
+file, a read-only folder), isn't removed; its PDF is reported as an error and a
+later run removes it once it can.
 
 OCRmyPDF skips every page that has any text, so a scanned page that carries a
 little real text, such as a "Downloaded from ..." stamp, isn't OCR'd, and an old

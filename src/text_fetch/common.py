@@ -33,6 +33,7 @@ import json
 import lzma
 import os
 import re
+import stat
 import tarfile
 import tempfile
 import time
@@ -87,6 +88,20 @@ def sha1_of_file(path: str) -> str:
         for chunk in iter(lambda: f.read(8192), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def file_identity(path: Path) -> tuple[int, int] | None:
+    """The device and inode of the regular file at `path`, or None.
+
+    Two paths with one identity name the same file, whatever their spelling
+    on a case-insensitive volume. Unlike `Path.samefile`, a missing file
+    gives None instead of raising.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else None
 
 
 def sha1_of_bytes(data: bytes) -> str:
