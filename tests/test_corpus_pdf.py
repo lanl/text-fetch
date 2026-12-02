@@ -17,6 +17,16 @@ from text_fetch.pmc import JATSValidator, ValidationStatus
 PDFS = Path(__file__).parent / "fixtures" / "corpus"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_docling_auto_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure local Granite-Docling HF caches never hijack fast+OCR PDF tests."""
+    from text_fetch import corpus_docling
+
+    monkeypatch.setattr(
+        corpus_docling, "resolve_cached_docling_for_auto", lambda **_: None
+    )
+
+
 def test_pdf_title_abstract_and_two_column_reading_order(tmp_path: Path) -> None:
     output = tmp_path / "study.xml"
     result = CliRunner().invoke(

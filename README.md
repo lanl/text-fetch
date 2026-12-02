@@ -181,7 +181,24 @@ text-fetch corpus import ./scans  --out ./tars/scans.tar  --ocr force --ocr-engi
 text-fetch corpus import ./papers --out ./tars/papers.tar --ocr off
 ```
 
-When `--ocr off` is set or no local OCR backend is installed, purely image-only PDFs are skipped with an actionable `no extractable text (OCR is needed)` notice (or fail fast with `--strict`). You can also set default OCR options under `[ocr]` in `text-fetch.toml` / `~/.config/text-fetch/config.toml` or via `TEXT_FETCH_OCR` / `TEXT_FETCH_OCR_ENGINE`. For structured scientific papers requiring bibliographic metadata via GROBID, see [PDF Processing](#pdf-processing).
+When `--ocr off` is set or no local OCR backend is installed, purely image-only PDFs are skipped with an actionable `no extractable text (OCR is needed)` notice (or fail fast with `--strict`). You can also set default OCR options under `[ocr]` in `text-fetch.toml` / `~/.config/text-fetch/config.toml` or via `TEXT_FETCH_OCR` / `TEXT_FETCH_OCR_ENGINE`.
+
+For physics papers with inline/display LaTeX equations, complex policy/scientific tables, multi-column layouts, and scanned PDFs, use the optional IBM **Granite-Docling** (Apache 2.0) backend via `--pdf-backend docling`:
+
+```sh
+# Install optional Granite-Docling extra (PyTorch/Transformers on Linux/Windows/CUDA, or MLX on Apple Silicon)
+pip install 'text-fetch[docling]'        # Linux, Windows, macOS, CUDA HPC
+pip install 'text-fetch[docling-macos]'  # Apple Silicon MLX acceleration
+
+# Convert PDFs with Granite-Docling into ADR 0003 JATS (<inline-formula>, <disp-formula>, <table-wrap>)
+text-fetch corpus import ./papers --out ./tars/papers.tar --pdf-backend docling
+
+# Air-gapped / HPC operation (uses cached .safetensors weights from HF_HOME with zero network calls)
+HF_HOME=/shared/hf_cache HF_HUB_OFFLINE=1 TRANSFORMERS_USE_SAFE_TENSORS=1 \
+  text-fetch corpus import ./papers --out-dir /shared/shards --pdf-backend docling --slurm-array
+```
+
+`--pdf-backend auto` (default) uses Granite-Docling automatically when its runtime and local cached weights are already present, and otherwise uses the lightweight `fast` + per-page OCR backend without triggering unsolicited downloads. For structured scientific papers requiring bibliographic metadata via GROBID, pass `--pdf-backend grobid` or use `text-fetch pdf batch --corpus-source` (see [PDF Processing](#pdf-processing)).
 
 ### PubMed Central
 

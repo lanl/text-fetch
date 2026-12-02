@@ -63,6 +63,17 @@ def config_cmd(ctx: click.Context, show: bool) -> None:
         if config.ocr.tessdata_dir:
             click.echo(f"    tessdata_dir: {config.ocr.tessdata_dir}")
         click.echo("")
+        click.echo("  [pdf]")
+        click.echo(f"    backend: {config.pdf.backend or 'auto (default)'}")
+        if config.pdf.docling_model:
+            click.echo(f"    docling_model: {config.pdf.docling_model}")
+        if config.pdf.docling_revision:
+            click.echo(f"    docling_revision: {config.pdf.docling_revision}")
+        if config.pdf.docling_device:
+            click.echo(f"    docling_device: {config.pdf.docling_device}")
+        if config.pdf.docling_runtime:
+            click.echo(f"    docling_runtime: {config.pdf.docling_runtime}")
+        click.echo("")
         click.echo("Search paths:")
         click.echo("  1. ./text-fetch.toml")
         click.echo("  2. ~/.config/text-fetch/config.toml")

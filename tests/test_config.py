@@ -342,3 +342,54 @@ class TestOCRConfig:
         assert get_ocr_mode() == "auto"
         assert get_ocr_engine() == "auto"
         assert get_ocr_lang() == "eng"
+
+
+class TestPDFConfig:
+    """Tests for [pdf] configuration loading and resolution."""
+
+    def test_load_pdf_config_from_toml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from text_fetch.config import (
+            get_docling_device,
+            get_docling_model,
+            get_docling_revision,
+            get_docling_runtime,
+            get_pdf_backend,
+        )
+
+        for var in (
+            "TEXT_FETCH_PDF_BACKEND",
+            "TEXT_FETCH_DOCLING_MODEL",
+            "TEXT_FETCH_DOCLING_REVISION",
+            "TEXT_FETCH_DOCLING_DEVICE",
+            "TEXT_FETCH_DOCLING_RUNTIME",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        cfg_file = tmp_path / "text-fetch.toml"
+        cfg_file.write_text(
+            '[pdf]\nbackend = "docling"\n'
+            'docling_model = "ibm-granite/granite-docling-258M"\n'
+            'docling_revision = "deadbeef"\n'
+            'docling_device = "cuda"\n'
+            'docling_runtime = "transformers"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_file)
+        assert get_pdf_backend(config=cfg) == "docling"
+        assert get_docling_model(config=cfg) == "ibm-granite/granite-docling-258M"
+        assert get_docling_revision(config=cfg) == "deadbeef"
+        assert get_docling_device(config=cfg) == "cuda"
+        assert get_docling_runtime(config=cfg) == "transformers"
+
+        # Blank env vars fall through to config
+        monkeypatch.setenv("TEXT_FETCH_PDF_BACKEND", "   ")
+        monkeypatch.setenv("TEXT_FETCH_DOCLING_MODEL", "")
+        assert get_pdf_backend(config=cfg) == "docling"
+        assert get_docling_model(config=cfg) == "ibm-granite/granite-docling-258M"
+
+        # Non-empty env overrides config; CLI overrides env
+        monkeypatch.setenv("TEXT_FETCH_PDF_BACKEND", "fast")
+        assert get_pdf_backend(config=cfg) == "fast"
+        assert get_pdf_backend(cli_value="grobid", config=cfg) == "grobid"

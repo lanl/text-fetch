@@ -17,12 +17,18 @@ __all__ = [
     "GrobidConfig",
     "NCBIConfig",
     "OCRConfig",
+    "PDFConfig",
+    "get_docling_device",
+    "get_docling_model",
+    "get_docling_revision",
+    "get_docling_runtime",
     "get_grobid_url",
     "get_ncbi_api_key",
     "get_ncbi_email",
     "get_ocr_engine",
     "get_ocr_lang",
     "get_ocr_mode",
+    "get_pdf_backend",
     "get_setting",
     "load_config",
 ]
@@ -64,12 +70,24 @@ class OCRConfig:
 
 
 @dataclass
+class PDFConfig:
+    """PDF backend configuration for ``text-fetch corpus import``."""
+
+    backend: str | None = None
+    docling_model: str | None = None
+    docling_revision: str | None = None
+    docling_device: str | None = None
+    docling_runtime: str | None = None
+
+
+@dataclass
 class Config:
     """Application configuration container."""
 
     ncbi: NCBIConfig = field(default_factory=NCBIConfig)
     grobid: GrobidConfig = field(default_factory=GrobidConfig)
     ocr: OCRConfig = field(default_factory=OCRConfig)
+    pdf: PDFConfig = field(default_factory=PDFConfig)
     _config_path: str | None = field(default=None, repr=False)
 
     @property
@@ -88,6 +106,11 @@ ENV_MAPPINGS = {
     "ocr.tesseract_cmd": "TEXT_FETCH_TESSERACT_CMD",
     "ocr.tessdata_dir": "TESSDATA_PREFIX",
     "ocr.lang": "TEXT_FETCH_OCR_LANG",
+    "pdf.backend": "TEXT_FETCH_PDF_BACKEND",
+    "pdf.docling_model": "TEXT_FETCH_DOCLING_MODEL",
+    "pdf.docling_revision": "TEXT_FETCH_DOCLING_REVISION",
+    "pdf.docling_device": "TEXT_FETCH_DOCLING_DEVICE",
+    "pdf.docling_runtime": "TEXT_FETCH_DOCLING_RUNTIME",
 }
 
 
@@ -192,6 +215,17 @@ def load_config(config_path: str | Path | None = None) -> Config:
             lang=_as_optional_str(ocr_data.get("lang")),
         )
 
+    # Extract PDF backend settings
+    pdf_data = data.get("pdf", {})
+    if isinstance(pdf_data, dict):
+        config.pdf = PDFConfig(
+            backend=_as_optional_str(pdf_data.get("backend")),
+            docling_model=_as_optional_str(pdf_data.get("docling_model")),
+            docling_revision=_as_optional_str(pdf_data.get("docling_revision")),
+            docling_device=_as_optional_str(pdf_data.get("docling_device")),
+            docling_runtime=_as_optional_str(pdf_data.get("docling_runtime")),
+        )
+
     logger.info("Loaded config from %s", path)
     return config
 
@@ -256,6 +290,10 @@ def get_setting(
                     return str(value) if value else None
             elif section == "ocr":
                 value = getattr(config.ocr, setting, None)
+                if value is not None:
+                    return str(value) if value else None
+            elif section == "pdf":
+                value = getattr(config.pdf, setting, None)
                 if value is not None:
                     return str(value) if value else None
 
@@ -339,3 +377,48 @@ def get_ocr_lang(cli_value: str | None = None, config: Config | None = None) -> 
     """Get local corpus OCR language with priority resolution (default: ``eng``)."""
     value = get_setting("ocr.lang", cli_value=cli_value, config=config, default="eng")
     return (value or "").strip() or "eng"
+
+
+def get_pdf_backend(cli_value: str | None = None, config: Config | None = None) -> str:
+    """Get local corpus PDF backend with priority resolution (default: ``auto``)."""
+    value = get_setting(
+        "pdf.backend", cli_value=cli_value, config=config, default="auto"
+    )
+    return (value or "").strip().lower() or "auto"
+
+
+def get_docling_model(
+    cli_value: str | None = None, config: Config | None = None
+) -> str | None:
+    """Get configured Granite-Docling model ID or local path, if any."""
+    value = get_setting("pdf.docling_model", cli_value=cli_value, config=config)
+    cleaned = (value or "").strip()
+    return cleaned or None
+
+
+def get_docling_revision(
+    cli_value: str | None = None, config: Config | None = None
+) -> str | None:
+    """Get configured Granite-Docling Hugging Face revision, if any."""
+    value = get_setting("pdf.docling_revision", cli_value=cli_value, config=config)
+    cleaned = (value or "").strip()
+    return cleaned or None
+
+
+def get_docling_device(
+    cli_value: str | None = None, config: Config | None = None
+) -> str | None:
+    """Get configured Granite-Docling device (``auto``/``cuda``/``mps``/``cpu``), if any."""
+    value = get_setting("pdf.docling_device", cli_value=cli_value, config=config)
+    cleaned = (value or "").strip().lower()
+    return cleaned or None
+
+
+def get_docling_runtime(
+    cli_value: str | None = None, config: Config | None = None
+) -> str:
+    """Get configured Granite-Docling runtime (``auto``/``transformers``/``mlx``)."""
+    value = get_setting(
+        "pdf.docling_runtime", cli_value=cli_value, config=config, default="auto"
+    )
+    return (value or "").strip().lower() or "auto"

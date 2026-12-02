@@ -98,6 +98,16 @@ def pdf(ctx: click.Context) -> None:
     help="OCR pages that have no text layer (scans) with OCRmyPDF before GROBID. "
     "Needs ocrmypdf on PATH.",
 )
+@click.option(
+    "--corpus-source",
+    is_flag=True,
+    default=False,
+    help=(
+        "Attach each PDF's path relative to --dir as "
+        "<article-id pub-id-type='publisher-id' specific-use='corpus-source'> "
+        "in generated JATS XML."
+    ),
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
@@ -118,6 +128,7 @@ def pdf_batch(
     csv_path: str | None,
     normalize_unicode: bool,
     ocr: bool,
+    corpus_source: bool,
     tarball: bool,
     tarball_name: str | None,
     verbose: bool,
@@ -165,7 +176,7 @@ def pdf_batch(
         api_key_val = api_key or get_ncbi_api_key(config=config)
         if not email_val:
             click.echo(
-                "Error: --email or config email required " "with --resolve-ncbi",
+                "Error: --email or config email required with --resolve-ncbi",
                 err=True,
             )
             raise SystemExit(1)
@@ -215,6 +226,7 @@ def pdf_batch(
             normalize_unicode=normalize_unicode,
             ocr=ocr,
             progress_callback=progress_callback,
+            include_corpus_source=corpus_source,
         )
     except OCRUnavailableError as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -237,6 +249,7 @@ def pdf_batch(
     if result.get("duplicates_skipped"):
         click.echo(f"  Duplicates skipped: {result['duplicates_skipped']}")
     click.echo(f"  Errors: {result['errors']}")
+
     def count_notes(prefix: str) -> int:
         return sum(
             any(note.startswith(prefix) for note in r.get("notes", []))
@@ -318,5 +331,5 @@ def pdf_batch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )

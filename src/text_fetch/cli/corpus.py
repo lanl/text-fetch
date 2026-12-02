@@ -99,6 +99,25 @@ def corpus() -> None:
     ),
 )
 @click.option(
+    "--pdf-backend",
+    type=click.Choice(["auto", "docling", "fast", "grobid"], case_sensitive=False),
+    default=None,
+    help=(
+        "PDF conversion backend: auto (Granite-Docling when installed and cached, "
+        "else fast + OCR), docling (IBM Granite-Docling for equations, tables, and scans), "
+        "fast (pdfminer + per-page OCR), or grobid. Default: auto."
+    ),
+)
+@click.option(
+    "--docling-model",
+    type=str,
+    default=None,
+    help=(
+        "Hugging Face model ID or local path for --pdf-backend docling "
+        "(default: ibm-granite/granite-docling-258M, or -mlx on Apple Silicon)."
+    ),
+)
+@click.option(
     "--ocr",
     "ocr_mode",
     type=click.Choice(["auto", "force", "off"], case_sensitive=False),
@@ -138,16 +157,36 @@ def corpus_import(
     world_size: int | None,
     slurm_array: bool,
     tmp_dir: str | None,
+    pdf_backend: str | None,
+    docling_model: str | None,
     ocr_mode: str | None,
     ocr_engine: str | None,
     strict: bool,
 ) -> None:
     """Convert a Markdown, TXT, or PDF file or recursively import a directory."""
-    from ..config import get_ocr_engine, get_ocr_lang, get_ocr_mode, get_setting
+    from ..config import (
+        get_docling_device,
+        get_docling_model,
+        get_docling_revision,
+        get_docling_runtime,
+        get_grobid_url,
+        get_ocr_engine,
+        get_ocr_lang,
+        get_ocr_mode,
+        get_pdf_backend,
+        get_setting,
+    )
     from ..corpus import CorpusFileOutcome, import_corpus, parse_byte_size
+    from ..corpus_docling import DoclingError
     from ..corpus_ocr import CorpusOCRError
 
     config = ctx.obj.get("config") if isinstance(ctx.obj, dict) else None
+    resolved_pdf_backend = get_pdf_backend(cli_value=pdf_backend, config=config)
+    resolved_docling_model = get_docling_model(cli_value=docling_model, config=config)
+    resolved_docling_revision = get_docling_revision(config=config)
+    resolved_docling_device = get_docling_device(config=config)
+    resolved_docling_runtime = get_docling_runtime(config=config)
+    resolved_grobid_url = get_grobid_url(config=config)
     resolved_ocr = get_ocr_mode(cli_value=ocr_mode, config=config)
     resolved_engine = get_ocr_engine(cli_value=ocr_engine, config=config)
     resolved_lang = get_ocr_lang(config=config)
@@ -189,6 +228,12 @@ def corpus_import(
             slurm_array=slurm_array,
             tmp_dir=resolved_tmp_dir,
             strict=strict,
+            pdf_backend=resolved_pdf_backend,
+            docling_model=resolved_docling_model,
+            docling_revision=resolved_docling_revision,
+            docling_device=resolved_docling_device,
+            docling_runtime=resolved_docling_runtime,
+            grobid_url=resolved_grobid_url,
             ocr=resolved_ocr,
             ocr_engine=resolved_engine,
             ocr_lang=resolved_lang,
@@ -196,7 +241,7 @@ def corpus_import(
             tessdata_dir=resolved_tessdata_dir,
             on_outcome=report_issue,
         )
-    except (ValueError, OSError, CorpusOCRError) as exc:
+    except (ValueError, OSError, CorpusOCRError, DoclingError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     target = out if out is not None else out_dir
