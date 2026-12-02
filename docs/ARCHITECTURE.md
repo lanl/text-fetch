@@ -78,6 +78,7 @@ text-fetch/
 │   │   ├── biorxiv.py    # bioRxiv commands (~190 lines)
 │   │   ├── medrxiv.py    # medRxiv commands (~190 lines)
 │   │   ├── chemrxiv.py   # ChemRxiv commands (~200 lines)
+│   │   ├── osti.py       # OSTI.GOV commands (~230 lines)
 │   │   ├── europepmc.py  # Europe PMC commands (~220 lines)
 │   │   ├── fetch.py      # Unified fetch command (~270 lines)
 │   │   ├── workspace.py  # Workspace commands (~440 lines)
@@ -96,6 +97,7 @@ text-fetch/
 │   ├── arxiv.py          # ArxivClient and fetch_arxiv orchestrator
 │   ├── biorxiv.py        # BiorxivClient for bioRxiv/medRxiv (v0.1.3)
 │   ├── chemrxiv.py       # ChemrxivClient for ChemRxiv (v0.1.4)
+│   ├── osti.py           # OstiClient for OSTI.GOV
 │   ├── pdf.py            # PDF batch processing via GROBID
 │   ├── ocr.py            # OCRmyPDF pass for scanned PDFs (pdf batch --ocr)
 │   └── data/
@@ -173,6 +175,10 @@ ChemRxiv API → ChemrxivClient → PDF Download → GROBID → TEI → XSLT →
 - **ChemrxivClient** (`chemrxiv.py`): Search, item lookup, PDF download
 - **fetch_chemrxiv()**: Orchestrates the full pipeline
 
+OSTI.GOV (`osti.py`) uses the same pipeline for DOE reports, articles, theses
+and patents: OSTI.GOV API → OstiClient → PDF download → GROBID → JATS. Its
+updates go by the date OSTI.GOV added or last changed a record.
+
 ### 6. Europe PMC (v0.1.5)
 
 Native JATS access without GROBID:
@@ -205,6 +211,7 @@ JSON Config → unified_fetch() → [per-source fetchers] → deduplicate_by_doi
 | medRxiv | JATS XML | Direct (PDF fallback) |
 | arXiv | PDF | PDF → GROBID → JATS |
 | ChemRxiv | PDF | PDF → GROBID → JATS |
+| OSTI.GOV | PDF | PDF → GROBID → JATS |
 
 ## Core Modules
 
@@ -316,6 +323,7 @@ class SearchConfig:
     def to_europepmc_query(self) -> str: ...  # v0.1.6
     def to_biorxiv_params(self) -> dict: ...  # v0.1.6
     def to_chemrxiv_params(self) -> dict: ... # v0.1.6
+    def to_osti_params(self) -> dict: ...
 ```
 
 ### Unified Fetch (`fetch.py`)
@@ -414,6 +422,7 @@ An article qualifies as valid with any one of these fields:
 | arXiv PDF | PDF download | 1 req/3 sec | `arxiv.py` |
 | bioRxiv API | Preprint search | None documented | `biorxiv.py` |
 | ChemRxiv API | Preprint search | None documented | `chemrxiv.py` |
+| OSTI.GOV API | DOE record search, PDF download | None documented (1 req/sec used) | `osti.py` |
 | Europe PMC | Article search | None documented | `europepmc.py` |
 
 Rate limiting is handled by the `RateLimiter` class in `common.py`.

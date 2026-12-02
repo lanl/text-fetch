@@ -41,6 +41,7 @@ from .fetch import (
 )
 from .grobid import GROBIDClient, GROBIDOCRError, get_default_xslt_path
 from .ocr import OCRError, OCRFailedError, OCRUnavailableError
+from .osti import OstiClient, OstiRecord, fetch_osti
 from .pdf import (
     PDFProcessingResult,
     find_pdfs,
@@ -79,6 +80,8 @@ __all__ = [
     "OCRError",
     "OCRFailedError",
     "OCRUnavailableError",
+    "OstiClient",
+    "OstiRecord",
     "PDFProcessingResult",
     "SearchConfig",
     "SearchConfigError",
@@ -94,6 +97,7 @@ __all__ = [
     "fetch_chemrxiv",
     "fetch_europepmc",
     "fetch_medrxiv",
+    "fetch_osti",
     "find_pdfs",
     "get_category_id",
     "get_category_ids",

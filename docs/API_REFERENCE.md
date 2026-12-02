@@ -11,6 +11,7 @@ This document provides comprehensive API documentation for text-fetch's Python l
    - [EuropePMCClient](#europepmcclient)
    - [BiorxivClient](#biorxivclient)
    - [ChemrxivClient](#chemrxivclient)
+   - [OstiClient](#osticlient)
 4. [GROBID Client](#grobid-client)
 5. [PDF Processing](#pdf-processing)
 6. [Corpus Workspace](#corpus-workspace)
@@ -160,7 +161,7 @@ def unified_fetch(
         workspace: Optional Workspace for deduplication and file management.
         email: Email for NCBI API (required for the pmc and europepmc sources).
         api_key: NCBI API key (optional, for higher rate limits).
-        grobid_url: GROBID service URL (required for arxiv, chemrxiv).
+        grobid_url: GROBID service URL (required for arxiv, chemrxiv, osti).
         verbose: Enable verbose logging.
         progress_callback: Optional callback(source, article_id, current, total).
     
@@ -558,6 +559,52 @@ publisher PDF, then open repository links from OpenAlex where the repository
 identifies the same DOI and file. It returns `None` if no usable PDF is available.
 
 [Crossref REST API](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) · [OpenAlex work locations](https://developers.openalex.org/api-reference/works/work-object#locations)
+
+### OstiClient
+
+The client searches the OSTI.GOV records API for U.S. Department of Energy
+reports, articles, theses and patents, always asking for records with public
+full text. The API needs no key. With `max_results`, the records are the first
+ones OSTI.GOV returns.
+
+```python
+from text_fetch.osti import OstiClient, fetch_osti
+
+client = OstiClient()
+for record in client.iter_search(
+    query='"x-ray microscopy"',
+    author="Hlavacek, William",
+    product_types=["Technical Report", "Journal Article"],
+    date_from="2020-01-01",
+    max_results=10,
+):
+    print(record.osti_id, record.doi, record.title)
+
+record = client.get_by_id("https://www.osti.gov/biblio/3019978")
+if record:
+    pdf_bytes = client.download_pdf(record)
+
+stats = fetch_osti(
+    query="ebola AND vaccine",
+    grobid_url="http://localhost:8070",
+    output_dir="./output",
+)
+```
+
+Dates are `YYYY-MM-DD`; `date_from` and `date_to` bound the publication date.
+`iter_search` also takes `entry_from`, the earliest date OSTI.GOV added or
+changed a record, which `fetch_osti(update=True)` uses. Authors must be written
+`"Last, First"` or as a surname alone. OSTI.GOV matches each word anywhere in
+a record's author list, so `search_params`, `iter_search` and `fetch_osti`
+raise `ValueError` for names such as `"hlavacek ws"`. `get_by_id` accepts an
+OSTI ID or an OSTI.GOV record URL and returns `None` for an unknown record.
+`download_pdf` returns `None` when the full text is missing, isn't a PDF or is
+over 250 MB.
+
+In a search config, `source_options.osti.categories` lists product types and
+`source_options.osti.author` replaces `author` for this source.
+
+[OSTI.GOV API](https://www.osti.gov/api/v1/docs)
 
 ---
 
