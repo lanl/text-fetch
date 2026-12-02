@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import re
+import struct
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 
 from lxml import etree
 from pdfminer.converter import PDFPageAggregator
 from pdfminer.layout import LAParams, LTFigure, LTPage, LTTextBox
-from pdfminer.pdfdocument import PDFDocument, PDFPasswordIncorrect
+from pdfminer.pdfdocument import (
+    PDFDocument,
+    PDFEncryptionError,
+    PDFPasswordIncorrect,
+)
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import PDFException, PDFStream, resolve1
 from pdfminer.psparser import PSException
 from pdfminer.utils import decode_text
+
+from .corpus import CorpusFileError
 
 # Unmapped glyphs in otherwise readable PDFs can produce XML-forbidden characters.
 _INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -58,7 +66,23 @@ def _pdf_title(document: PDFDocument) -> str:
                 stream.get_data(),
                 etree.XMLParser(resolve_entities=False, no_network=True),
             )
-        except (etree.XMLSyntaxError, PSException, PDFException):
+        except (
+            etree.XMLSyntaxError,
+            PSException,
+            PDFException,
+            zlib.error,
+            struct.error,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+            ZeroDivisionError,
+            ValueError,
+            AssertionError,
+            NotImplementedError,
+            RecursionError,
+        ):
             return ""
         dc_title = xml.find(".//{http://purl.org/dc/elements/1.1/}title")
         if dc_title is not None:
@@ -133,8 +157,8 @@ def _page_paragraphs(page: LTPage) -> list[str]:
 def read_pdf(path: Path) -> tuple[str, list[list[str]]]:
     """Return the title and ordered text boxes for every physical page."""
     pages = []
-    try:
-        with path.open("rb") as stream:
+    with path.open("rb") as stream:
+        try:
             document = PDFDocument(PDFParser(stream))
             title = _pdf_title(document) or path.stem
             resources = PDFResourceManager()
@@ -143,12 +167,41 @@ def read_pdf(path: Path) -> tuple[str, list[list[str]]]:
             for page in PDFPage.create_pages(document):
                 interpreter.process_page(page)
                 pages.append(_page_paragraphs(device.get_result()))
-    except PDFPasswordIncorrect as exc:
-        raise ValueError("PDF requires a password") from exc
-    except (PSException, PDFException) as exc:
-        raise ValueError(f"Cannot read PDF: {exc}") from exc
+        except PDFPasswordIncorrect as exc:
+            raise CorpusFileError(
+                "skipped", "password-protected", "PDF requires a password"
+            ) from exc
+        except PDFEncryptionError as exc:
+            raise CorpusFileError(
+                "skipped",
+                "password-protected",
+                f"PDF encryption is unsupported: {exc}",
+            ) from exc
+        except (
+            PSException,
+            PDFException,
+            zlib.error,
+            struct.error,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+            ZeroDivisionError,
+            ValueError,
+            AssertionError,
+            NotImplementedError,
+            RecursionError,
+        ) as exc:
+            raise CorpusFileError(
+                "failed", "corrupt PDF", f"Cannot read PDF: {exc}"
+            ) from exc
     if not any(pages):
-        raise ValueError("PDF has no extractable text. OCR is needed to import it.")
+        raise CorpusFileError(
+            "skipped",
+            "no extractable text (OCR is needed)",
+            "PDF has no extractable text. OCR is needed to import it.",
+        )
     return title, pages
 
 
