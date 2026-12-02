@@ -230,7 +230,9 @@ def workspace_list_searches(path: str) -> None:
 @click.argument("path", type=click.Path(exists=True))
 @click.option(
     "--source",
-    type=click.Choice(["europepmc", "biorxiv", "medrxiv", "arxiv", "chemrxiv", "pmc"]),
+    type=click.Choice(
+        ["europepmc", "biorxiv", "medrxiv", "arxiv", "chemrxiv", "osti", "pmc"]
+    ),
     help="Only update specific source (default: all sources)",
 )
 @click.option(
@@ -238,7 +240,7 @@ def workspace_list_searches(path: str) -> None:
     is_flag=True,
     help="Show what would be fetched without downloading",
 )
-@click.option("--grobid-url", help="GROBID service URL (for arxiv, chemrxiv)")
+@click.option("--grobid-url", help="GROBID service URL (for arxiv, chemrxiv, osti)")
 @click.option(
     "--email",
     envvar="NCBI_EMAIL",
@@ -408,7 +410,7 @@ def _known_sources(ws: Any, searches: list[SearchRecord]) -> list[str]:
     return list(dict.fromkeys(sources))
 
 
-_UPDATABLE = ("europepmc", "biorxiv", "medrxiv", "arxiv", "chemrxiv", "pmc")
+_UPDATABLE = ("europepmc", "biorxiv", "medrxiv", "arxiv", "chemrxiv", "osti", "pmc")
 
 # Fields of a source's search record that list papers by ID. A fetch of a
 # list isn't a search, so it can't be repeated to find new papers.
@@ -417,6 +419,7 @@ _ID_LISTS = {
     "biorxiv": "dois",
     "medrxiv": "dois",
     "chemrxiv": "item_ids",
+    "osti": "osti_ids",
 }
 
 
@@ -655,6 +658,26 @@ def _run_source_update(
         return fetch_chemrxiv(
             term=search_config.get("term"),
             category_ids=search_config.get("category_ids"),
+            date_from=search_config.get("date_from"),
+            date_to=search_config.get("date_to"),
+            output_dir=str(workspace.path),
+            workspace=workspace,
+            grobid_url=grobid_url,
+            max_results=search_config.get("max_results", 100),
+            verbose=verbose,
+            update=True,
+        )
+
+    elif src == "osti":
+        from ..osti import fetch_osti
+
+        if not grobid_url:
+            raise ValueError("GROBID URL required for OSTI update")
+
+        return fetch_osti(
+            query=search_config.get("query"),
+            author=search_config.get("author"),
+            product_types=search_config.get("product_types"),
             date_from=search_config.get("date_from"),
             date_to=search_config.get("date_to"),
             output_dir=str(workspace.path),

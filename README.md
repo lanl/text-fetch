@@ -342,6 +342,53 @@ text-fetch checks open repository locations from OpenAlex. It accepts a mirror
 whose own record identifies the exact version DOI and links to the PDF.
 A paper without a downloadable PDF is reported as an error.
 
+### OSTI.GOV
+
+Fetch U.S. Department of Energy research from [OSTI.GOV](https://www.osti.gov):
+technical reports, journal articles, conference papers, theses and patents.
+text-fetch searches only records with public full text, downloads each PDF and
+converts it to JATS with GROBID. The OSTI.GOV API needs no key.
+
+```bash
+./scripts/start_grobid.sh
+
+# Search terms; AND, OR, quotes and parentheses work
+uv run text-fetch osti fetch --query '"x-ray microscopy" AND tomography' --out ./output
+
+# Technical reports by an author, published since 2020
+uv run text-fetch osti fetch --author "Hlavacek, William" --product-type "Technical Report" --date-from 2020-01-01 --out ./output
+
+# Specific records, by OSTI ID or record URL
+uv run text-fetch osti fetch --osti-id 3019978 --osti-id https://www.osti.gov/biblio/2999095 --out ./output
+
+# Add to a workspace, then fetch only records added or changed since
+uv run text-fetch osti fetch --query "plutonium aging" --workspace ./my-corpus --out ./output
+uv run text-fetch osti fetch --query "plutonium aging" --workspace ./my-corpus --out ./output --update
+```
+
+- **Authors:** write the name as `"Last, First"` or give the surname alone.
+  OSTI.GOV matches each word of the name anywhere in a record's author list,
+  so initials match poorly. `"Hlavacek, W"` mostly finds other people's
+  papers, and `"hlavacek ws"` finds none, so text-fetch refuses names in that
+  form. In a search config, `source_options.osti.author` gives OSTI.GOV its
+  own author name.
+- **Product types:** `--product-type` accepts OSTI's types, such as
+  `"Technical Report"`, `"Journal Article"`, `"Conference"`,
+  `"Thesis/Dissertation"` and `"Patent"`. Repeat it to match any of several.
+- **Dates:** `--date-from` and `--date-to` bound the publication date.
+  `--update` asks for records OSTI.GOV added or changed since the search's
+  last complete run, with a seven-day overlap.
+- **Duplicates:** in a workspace, a record whose DOI is already there, for
+  example from PMC, isn't downloaded. Records without a DOI, such as patents,
+  are identified by OSTI ID.
+- **Full text:** for a journal article, OSTI.GOV often holds the accepted
+  manuscript rather than the published version. Older scanned reports may
+  have no text layer, and GROBID does no OCR, so they yield little or no
+  text. `text-fetch osti fetch` doesn't run OCR; download such a report and
+  convert it with `text-fetch pdf batch --ocr` (see
+  [OCR for scanned PDFs](#ocr-for-scanned-pdfs)). PDFs over 250 MB are
+  skipped and reported as errors.
+
 ### Europe PMC
 
 Fetch articles from Europe PMC (native JATS XML - no GROBID required). Europe PMC
@@ -501,8 +548,8 @@ An expansion saves its plan, the PMC IDs of the seed and expanded papers, to `.e
 - `author` - Author name to search
 - `keywords` - Keywords to search in title/abstract
 - `keyword_groups` - Groups of alternative terms, such as `[["sleep", "circadian rhythm"], ["memory"]]`. A JSON object can also name each group.
-- `sources` - Array of sources: `pmc`, `europepmc`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`
-- `source_options` - Per-source configuration (categories, etc.)
+- `sources` - Array of sources: `pmc`, `europepmc`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`, `osti`
+- `source_options` - Per-source configuration (categories, etc.). For `osti`, `categories` lists product types, such as `"Technical Report"`, and `author` gives the name OSTI.GOV searches, written `"Last, First"`.
 - `max_results_per_source` - Maximum search results per source. Omit it or use `0` for unlimited. Set `source_options.<source>.max_results` to override the limit for one source. An explicit `--max-results N` or `--max-results all` overrides both settings for the run.
 - PMC applies the limit to matching PubMed IDs before looking up full text. Its summary reports how many IDs were selected out of all matches. arXiv serves the first 10,000 results per query. For a broader search, split the query by date.
 - `open_access_only` - Only fetch open access articles (default: true)
@@ -544,7 +591,7 @@ output/
 └── manifest.json     # Unified manifest with stats
 ```
 
-**Deduplication priority:** PMC > Europe PMC > bioRxiv > medRxiv > arXiv > ChemRxiv
+**Deduplication priority:** PMC > Europe PMC > bioRxiv > medRxiv > arXiv > ChemRxiv > OSTI.GOV
 
 ### PDF Processing
 
@@ -913,7 +960,7 @@ uv run text-fetch workspace update ./my-corpus --source arxiv --grobid-url http:
 **Key features:**
 - **Checkpoint-based resume** - Progress saved every 10 papers or 30 seconds
 - **Retry failures** - A fetch that ends with failed or unfinished papers keeps its checkpoint. `--resume` downloads only those papers and skips the rest. Each source has its own checkpoint, so sources that share a workspace don't interfere. With citation expansion, `text-fetch fetch --resume` also reuses the saved expansion plan instead of expanding again.
-- **Search dates** — Each distinct search keeps its own completion date. Europe PMC filters on full-text availability, and the preprint sources filter on posting date. Each update starts seven days early to catch late indexing. PMC repeats the original search because PubMed does not expose the full-text availability date.
+- **Search dates** — Each distinct search keeps its own completion date. Europe PMC filters on full-text availability, OSTI.GOV on the date a record was added or last changed, and the preprint sources filter on posting date. Each update starts seven days early to catch late indexing. PMC repeats the original search because PubMed does not expose the full-text availability date.
 - **Result limits** — A search that leaves matches beyond the result limit keeps its earlier date. Raise the limit or use an unlimited search to include the remaining papers. A citation expansion that exhausts its expansion budget also keeps its earlier date.
 - **Citation expansion** — Updates retry seeds with failed citation or identifier lookups alongside the new seeds. To discover new citations to older, successfully expanded seeds, repeat the search without `--update`. Fetching an explicit plan or ID list leaves search dates alone.
 - **Workspace history** — `workspace update` replays every distinct recorded search, including searches made with `text-fetch fetch`. The first update of a workspace created with source-wide dates replays each search in full. `workspace clear` resets these dates.

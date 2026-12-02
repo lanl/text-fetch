@@ -70,6 +70,7 @@ def _register_commands() -> None:
         europepmc,
         fetch,
         medrxiv,
+        osti,
         pdf,
         pmc,
         tarball,
@@ -83,6 +84,7 @@ def _register_commands() -> None:
     cli.add_command(biorxiv.biorxiv)
     cli.add_command(medrxiv.medrxiv)
     cli.add_command(chemrxiv.chemrxiv)
+    cli.add_command(osti.osti)
     cli.add_command(europepmc.europepmc)
     cli.add_command(fetch.unified_fetch_cmd, name="fetch")
     cli.add_command(workspace.workspace)

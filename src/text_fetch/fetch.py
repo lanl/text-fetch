@@ -179,7 +179,7 @@ def unified_fetch(
         workspace: Optional workspace for deduplication and output.
         email: NCBI email (required for the pmc and europepmc sources).
         api_key: NCBI API key (optional).
-        grobid_url: GROBID URL (required for arxiv, chemrxiv).
+        grobid_url: GROBID URL (required for arxiv, chemrxiv, osti).
         verbose: Enable verbose logging.
         progress_callback: Optional callback(source, id, current, total).
         resume: Resume from checkpoints for interrupted fetches.
@@ -544,6 +544,23 @@ def _fetch_from_source(
             resume=resume,
             update=update,
             **params,
+        )
+
+    elif source == "osti":
+        from .osti import fetch_osti
+
+        if not grobid_url:
+            raise ValueError("GROBID URL required for OSTI")
+
+        return fetch_osti(
+            output_dir=output_dir,
+            workspace=workspace,
+            grobid_url=grobid_url,
+            verbose=verbose,
+            progress_callback=_wrap_callback(progress_callback, source),
+            resume=resume,
+            update=update,
+            **config.to_osti_params(),
         )
 
     else:
@@ -1231,7 +1248,15 @@ def deduplicate_by_doi(output_dir: Path) -> dict[str, Any]:
     duplicates: list[tuple[str, str]] = []  # (path, duplicate_of)
 
     # Priority order: native JATS sources first
-    source_priority = ["pmc", "europepmc", "biorxiv", "medrxiv", "arxiv", "chemrxiv"]
+    source_priority = [
+        "pmc",
+        "europepmc",
+        "biorxiv",
+        "medrxiv",
+        "arxiv",
+        "chemrxiv",
+        "osti",
+    ]
 
     for source in source_priority:
         source_dir = output_dir / source

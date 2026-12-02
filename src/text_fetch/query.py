@@ -2,7 +2,7 @@
 
 Provides SearchConfig dataclass for loading JSON search configurations
 and converting them to queries for various sources (PubMed, Europe PMC,
-arXiv, bioRxiv, ChemRxiv).
+arXiv, bioRxiv, ChemRxiv, OSTI.GOV).
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ from typing import Any, Literal
 logger = logging.getLogger(__name__)
 
 # Type alias for supported source names
-SourceName = Literal["pmc", "europepmc", "arxiv", "biorxiv", "medrxiv", "chemrxiv"]
+SourceName = Literal[
+    "pmc", "europepmc", "arxiv", "biorxiv", "medrxiv", "chemrxiv", "osti"
+]
 
 ALL_SOURCES: list[SourceName] = [
     "pmc",
@@ -33,6 +35,7 @@ ALL_SOURCES: list[SourceName] = [
     "biorxiv",
     "medrxiv",
     "chemrxiv",
+    "osti",
 ]
 
 
@@ -47,6 +50,14 @@ def _result_limit(value: Any, field_name: str) -> int:
         return 0
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise SearchConfigError(f"{field_name} must be a nonnegative integer")
+    return value
+
+
+def _optional_text(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SearchConfigError(f"{field_name} must be a nonempty string")
     return value
 
 
@@ -71,7 +82,7 @@ def _max_expansion(value: Any) -> int | None:
 class SourceOptions:
     """Source-specific options for multi-source queries."""
 
-    # arXiv/biorxiv/medrxiv/chemrxiv categories
+    # arXiv/biorxiv/medrxiv/chemrxiv categories; OSTI product types
     categories: list[str] = field(default_factory=list)
 
     # Extra query terms for this source only
@@ -79,6 +90,10 @@ class SourceOptions:
 
     # Override max_results for this source
     max_results: int | None = None
+
+    # Author for this source only. OSTI needs "Last, First", not the
+    # "hlavacek ws" form PubMed and Europe PMC use.
+    author: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SourceOptions:
@@ -91,6 +106,7 @@ class SourceOptions:
                 if data.get("max_results") is not None
                 else None
             ),
+            author=_optional_text(data.get("author"), "author"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -102,6 +118,8 @@ class SourceOptions:
             result["extra_keywords"] = self.extra_keywords
         if self.max_results is not None:
             result["max_results"] = self.max_results
+        if self.author:
+            result["author"] = self.author
         return result
 
 
@@ -503,7 +521,11 @@ class SearchConfig:
         )
 
     def _europepmc_terms(
-        self, keyword_field: str = "", extra_keywords: list[str] | None = None
+        self,
+        keyword_field: str = "",
+        extra_keywords: list[str] | None = None,
+        *,
+        author: bool = True,
     ) -> list[str]:
         """Combine quoted author and keyword clauses, with OR within each group."""
 
@@ -511,7 +533,7 @@ class SearchConfig:
             escaped = value.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{escaped}"'
 
-        parts = [f"AUTH:{quote(self.author)}"] if self.author else []
+        parts = [f"AUTH:{quote(self.author)}"] if self.author and author else []
         for group in (*self._all_keyword_groups, extra_keywords):
             if group:
                 terms = [f"{keyword_field}{quote(kw)}" for kw in group]
@@ -618,6 +640,33 @@ class SearchConfig:
             params["date_from"] = self._date_iso("start")
             params["date_to"] = self._date_iso("end")
 
+        return params
+
+    def to_osti_params(self) -> dict[str, Any]:
+        """Convert config to OSTI.GOV fetch parameters.
+
+        Keyword groups become a query with OR within each group and AND
+        across groups. The author is searched in OSTI's author field; OSTI
+        needs it written "Last, First", so ``source_options.osti.author``
+        can replace a PubMed-style ``author`` for this source. The source's
+        categories are OSTI product types, such as "Technical Report".
+
+        Returns:
+            Dictionary of parameters for fetch_osti.
+        """
+        params: dict[str, Any] = {"max_results": self.result_limit("osti")}
+        opts = self.source_options.get("osti", SourceOptions())
+        terms = self._europepmc_terms("", opts.extra_keywords, author=False)
+        if terms:
+            params["query"] = " AND ".join(terms)
+        author = opts.author or self.author
+        if author:
+            params["author"] = author
+        if opts.categories:
+            params["product_types"] = list(opts.categories)
+        if self.date_range:
+            params["date_from"] = self._date_iso("start")
+            params["date_to"] = self._date_iso("end")
         return params
 
     def _date_iso(self, which: str) -> str | None:

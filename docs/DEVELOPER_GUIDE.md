@@ -112,6 +112,7 @@ text-fetch/
 │       ├── arxiv.py          # ArxivClient and fetch_arxiv
 │       ├── biorxiv.py        # BiorxivClient for bioRxiv/medRxiv
 │       ├── chemrxiv.py       # ChemrxivClient for ChemRxiv
+│       ├── osti.py           # OstiClient for OSTI.GOV
 │       ├── pdf.py            # PDF batch processing via GROBID
 │       ├── ocr.py            # OCRmyPDF pass for scanned PDFs (pdf batch --ocr)
 │       └── data/
