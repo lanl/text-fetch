@@ -1423,7 +1423,7 @@ class TestEarlierExtractions:
             records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
             assert result["errors"] == 1
             assert records[name]["notes"] == [
-                f"processing_error:[Errno 1] Operation not permitted: '{earlier}'"
+                f"processing_error:[Errno 1] Operation not permitted: {str(earlier)!r}"
             ]
             assert records["z"]["jats_path"]
             assert earlier.is_file()
