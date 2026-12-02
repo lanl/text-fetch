@@ -396,6 +396,182 @@ def test_interrupted_pdf_reclassification_finishes_cleanup(tmp_path):
     )
 
 
+def _workspace_with_earlier_pdf_article(path: Path) -> Workspace:
+    ws = Workspace.init(path)
+    ws.add_file("<pmc/>", "10.1234/pmc", "pmc", "s", True, "PMC1.xml")
+    ws.add_file(
+        "<old/>", "10.1234/old", "pdf", "s", True, "abc.jats.xml", pdf_sha1="abc"
+    )
+    return ws
+
+
+@pytest.mark.parametrize("halt", ["after-intent", "after-unlink"])
+def test_interrupted_removal_of_earlier_pdf_article_finishes(tmp_path, halt):
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        replace, unlink = os.replace, Path.unlink
+        def stop_after_intent(src, dst):
+            replace(src, dst)
+            if Path(dst).name == "publishing-article.json":
+                os._exit(73)
+        def stop_after_unlink(self, missing_ok=False):
+            unlink(self, missing_ok=missing_ok)
+            if self.name == "abc.jats.xml":
+                os._exit(73)
+        if sys.argv[2] == "after-intent":
+            os.replace = stop_after_intent
+        else:
+            Path.unlink = stop_after_unlink
+        ws.remove_earlier_pdf_articles("10.1234/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml")
+    """)
+    _run_interrupted_writer(writer, ws.path, halt)
+    assert (ws.valid_dir / "abc.jats.xml").exists() == (halt == "after-intent")
+    intent = json.loads(ws._publication_path.read_text())
+    assert intent["removed"] is True
+    # Versions that predate removals require this field, so they refuse the
+    # record instead of replaying it as a publication of the file.
+    assert "reclassified" not in intent
+    restored = Workspace.load(tmp_path)
+    assert not (restored.valid_dir / "abc.jats.xml").exists()
+    assert set(restored.doi_index) == {"10.1234/pmc"}
+    assert restored.manifest.statistics["total_valid"] == 1
+    assert restored.manifest.statistics["unique_dois"] == 1
+    assert not restored._publication_path.exists()
+
+
+def test_unpublished_removal_keeps_the_earlier_pdf_article(tmp_path, monkeypatch):
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    replace = os.replace
+
+    def fail_before_intent(src, dst):
+        if Path(dst).name == "publishing-article.json":
+            raise OSError("disk full")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_before_intent)
+    with pytest.raises(OSError, match="disk full"):
+        ws.remove_earlier_pdf_articles(
+            "10.1234/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+        )
+    monkeypatch.setattr(os, "replace", replace)
+    assert (ws.valid_dir / "abc.jats.xml").read_text() == "<old/>"
+    restored = Workspace.load(tmp_path)
+    assert set(restored.doi_index) == {"10.1234/pmc", "10.1234/old"}
+    assert restored.manifest.statistics["total_valid"] == 2
+
+
+def _refuse_unlink(monkeypatch, name: str) -> None:
+    """Refuse to delete `name`, as for a locked file or a read-only folder."""
+    unlink = Path.unlink
+
+    def refuse(self, missing_ok=False):
+        if self.name == name:
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+
+def _assert_earlier_article_kept(ws: Workspace) -> None:
+    assert (ws.valid_dir / "abc.jats.xml").read_text() == "<old/>"
+    assert not ws._publication_path.exists()
+    assert set(ws.doi_index) == {"10.1234/pmc", "10.1234/old"}
+    assert ws.manifest.statistics["total_valid"] == 2
+    assert ws.manifest.statistics["unique_dois"] == 2
+
+
+def test_undeletable_earlier_pdf_article_is_kept(tmp_path, monkeypatch):
+    """The removal is dropped, and the workspace keeps working and opens."""
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    _refuse_unlink(monkeypatch, "abc.jats.xml")
+    with pytest.raises(PermissionError):
+        ws.remove_earlier_pdf_articles(
+            "10.1234/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+        )
+    _assert_earlier_article_kept(ws)
+    ws.add_file("<new/>", "10.1234/new", "pmc", "s", True, "PMC2.xml")
+    restored = Workspace.load(tmp_path)
+    assert set(restored.doi_index) == {"10.1234/pmc", "10.1234/old", "10.1234/new"}
+    assert restored.manifest.statistics["total_valid"] == 3
+
+
+def test_removal_that_deleted_its_article_but_reported_an_error_finishes(
+    tmp_path, monkeypatch
+):
+    """The article is gone despite the error, so the removal can't be dropped."""
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    unlink = Path.unlink
+
+    def deleted_but_failed(self, missing_ok=False):
+        unlink(self, missing_ok=missing_ok)
+        if self.name == "abc.jats.xml":
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(Path, "unlink", deleted_but_failed)
+    with pytest.raises(OSError, match="Input/output"):
+        ws.remove_earlier_pdf_articles(
+            "10.1234/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+        )
+    monkeypatch.undo()
+    restored = Workspace.load(tmp_path)
+    assert not (restored.valid_dir / "abc.jats.xml").exists()
+    assert set(restored.doi_index) == {"10.1234/pmc"}
+    assert restored.manifest.statistics["total_valid"] == 1
+
+
+def test_interrupted_removal_of_an_undeletable_article_is_dropped_on_open(
+    tmp_path, monkeypatch
+):
+    """A stopped removal whose article can't be deleted now doesn't block opening."""
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        replace = os.replace
+        def stop_after_intent(src, dst):
+            replace(src, dst)
+            if Path(dst).name == "publishing-article.json":
+                os._exit(73)
+        os.replace = stop_after_intent
+        ws.remove_earlier_pdf_articles("10.1234/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml")
+    """)
+    _run_interrupted_writer(writer, ws.path, "after-intent")
+    assert ws._publication_path.exists()
+    _refuse_unlink(monkeypatch, "abc.jats.xml")
+    _assert_earlier_article_kept(Workspace.load(tmp_path))
+    monkeypatch.undo()
+    _assert_earlier_article_kept(Workspace.load(tmp_path))
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_invalid_removal_intent_stops_workspace_writes(tmp_path, value):
+    ws = _workspace_with_earlier_pdf_article(tmp_path)
+    (ws.meta_dir / "publishing-article.json").write_text(
+        json.dumps(
+            {
+                "count": 1,
+                "dois": {},
+                "statistics": {},
+                "updated": "2026-01-01T00:00:00+00:00",
+                "article": "valid/abc.jats.xml",
+                "reclassified": False,
+                "removed": value,
+            }
+        )
+    )
+    with pytest.raises(WorkspaceError, match="Invalid article publication"):
+        Workspace.load(tmp_path)
+    assert (ws.valid_dir / "abc.jats.xml").is_file()
+
+
 def test_unpublished_intent_preserves_existing_article(tmp_path, monkeypatch):
     ws = Workspace.init(tmp_path)
     ws.add_file("<original/>", "10.1234/old", "pmc", "s", True, "PMC1.xml")

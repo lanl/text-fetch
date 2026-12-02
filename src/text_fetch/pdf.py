@@ -14,6 +14,7 @@ __all__ = [
 ]
 
 import logging
+import os
 import re
 from collections import Counter
 from collections.abc import Callable
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 from filelock import FileLock
 from lxml import etree as ET
 
-from text_fetch.common import clean, sha1_of_file, staged_file
+from text_fetch.common import clean, file_identity, sha1_of_file, staged_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
 from text_fetch.ocr import OCRFailedError, OCRUnavailableError, require_ocrmypdf
 from text_fetch.pmc import JATSValidator, ValidationStatus
@@ -181,31 +182,6 @@ ProgressCallback = Callable[[str, int, int], None]
 # OCR output is cached under its own mode. Earlier versions cached TEI under
 # "-ocr" modes without doing OCR, so those entries are never read as OCR output.
 OCR_MODE_SUFFIX = "-ocrmypdf"
-
-EARLIER_ARTICLE_ISSUE = "https://github.com/lanl/text-fetch/issues/64"
-
-
-def _earlier_pdf_articles(workspace: Workspace, filename: str, doi: str) -> list[str]:
-    """Articles an earlier extraction of a PDF saved, other than the DOI's owner.
-
-    When a PDF's new extraction has a DOI another article owns, the batch skips
-    it, but an earlier run may have saved this PDF's article under another DOI
-    or none. Removing that article safely needs every DOI owner in the batch
-    settled first, so the batch keeps it and reports it.
-    """
-    entry = workspace.doi_index.get(doi) or {}
-    owner = workspace.path / str(entry.get("file", "")).replace("\\", "/")
-    kept = []
-    for class_dir in (workspace.valid_dir, workspace.incomplete_dir):
-        path = class_dir / filename
-        if not path.is_file():
-            continue
-        # On a case-insensitive volume the owner may be this file by another
-        # spelling.
-        if owner.is_file() and path.samefile(owner):
-            continue
-        kept.append(path.relative_to(workspace.path).as_posix())
-    return kept
 
 
 def plain_legacy_mode(mode: str | None) -> str | None:
@@ -485,17 +461,175 @@ def process_pdf_batch(
     incomplete_count = 0
     duplicates_skipped = 0
     error_count = 0
+    # Duplicates whose DOI another PDF's article owns, decided after the loop:
+    # (position in results, result, DOI, article name).
+    undecided: list[tuple[int, PDFProcessingResult, str, str]] = []
+    # Articles that hold their PDF's extraction from this run, by file identity.
+    confirmed: set[tuple[int, int]] = set()
+
+    def confirm(path: Path | None) -> None:
+        if path is not None and (identity := file_identity(path)) is not None:
+            confirmed.add(identity)
 
     validator = JATSValidator()
+
+    def save(result: PDFProcessingResult, doi: str | None, jats_filename: str) -> None:
+        nonlocal valid_count, incomplete_count, duplicates_skipped, error_count
+        if not result.tei_xml:
+            error_count += 1
+            return
+        jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
+        if not jats_xml:
+            result.notes.append("jats_conversion_failed")
+            error_count += 1
+            return
+        validation = validator.validate(jats_xml)
+        result.validation = validation.status
+        is_valid = validation.status == ValidationStatus.VALID
+
+        if workspace:
+            file_path = workspace.add_file(
+                jats_content=jats_xml,
+                doi=doi,
+                source="pdf",
+                search_id=search_id or "search_001",
+                is_valid=is_valid,
+                filename=jats_filename,
+                pdf_sha1=result.sha1,
+            )
+            if file_path is not None:
+                confirm(file_path)
+            elif doi and not workspace.has_other_pdf_source(
+                doi, jats_filename, result.sha1
+            ):
+                # Unchanged: the PDF's article already has this extraction.
+                confirm(workspace.doi_owner_file(doi))
+        else:
+            dest_dir = valid_dir if is_valid else incomplete_dir
+            file_path = dest_dir / jats_filename
+            # Competing batches can finish in different modes.
+            # Serialize publication and removal of the old class.
+            with FileLock(output_path / ".text-fetch-pdf.lock", mode=0o666):
+                with staged_file(file_path) as staged:
+                    staged.write_text(jats_xml, encoding="utf-8")
+                old_dir = incomplete_dir if is_valid else valid_dir
+                (old_dir / jats_filename).unlink(missing_ok=True)
+
+        if file_path is None:
+            duplicates_skipped += 1
+            result.notes.append("duplicate_doi_skipped")
+        else:
+            result.jats_path = str(file_path)
+            if is_valid:
+                valid_count += 1
+            else:
+                incomplete_count += 1
+
+    def remove_earlier(
+        result: PDFProcessingResult, doi: str, jats_filename: str, owner: Path
+    ) -> bool:
+        assert workspace is not None
+        candidates = workspace.earlier_pdf_articles(doi, jats_filename, confirmed)
+        try:
+            removed = workspace.remove_earlier_pdf_articles(
+                doi, jats_filename, owner, confirmed
+            )
+        except Exception:
+            # Report what was removed before the failure.
+            for path in candidates:
+                if not os.path.lexists(path):
+                    name = path.relative_to(workspace.path).as_posix()
+                    result.notes.append(f"removed_earlier_article:{name}")
+            raise
+        for path in removed:
+            name = path.relative_to(workspace.path).as_posix()
+            logger.info(
+                "Removed %s, saved from an earlier extraction of %s: the new "
+                "extraction has DOI %s, which %s owns",
+                name,
+                result.pdf_path,
+                doi,
+                owner.relative_to(workspace.path).as_posix(),
+            )
+            result.notes.append(f"removed_earlier_article:{name}")
+        return bool(removed)
+
+    def settled_owner(doi: str) -> Path | None:
+        """The DOI's owner, if this run can't change it: not a PDF's, or confirmed."""
+        assert workspace is not None
+        owner = workspace.doi_owner_file(doi)
+        entry = workspace.doi_index.get(doi) or {}
+        if owner is not None and (
+            entry.get("source") != "pdf" or file_identity(owner) in confirmed
+        ):
+            return owner
+        return None
+
+    def skip_duplicate(
+        result: PDFProcessingResult, doi: str, jats_filename: str
+    ) -> None:
+        """Skip a PDF whose DOI another article owns, and settle its earlier one.
+
+        What the PDF's earlier extraction saved is removed if the DOI's owner
+        is settled, and kept and reported otherwise.
+        """
+        nonlocal duplicates_skipped
+        assert workspace is not None
+        logger.debug("Skipping duplicate: %s", doi)
+        if owner := settled_owner(doi):
+            remove_earlier(result, doi, jats_filename, owner)
+        for path in workspace.earlier_pdf_articles(doi, jats_filename, confirmed):
+            entry = workspace.doi_index.get(doi)
+            owner = workspace.doi_owner_file(doi)
+            if entry is None:
+                reason = "no article owns it now"
+            elif owner is None:
+                reason = f"the article that owns it, {entry.get('file')}, is missing"
+            else:
+                reason = (
+                    f"the article that owns it, "
+                    f"{owner.relative_to(workspace.path).as_posix()}, is another "
+                    "PDF's article that this run didn't confirm as current"
+                )
+            name = path.relative_to(workspace.path).as_posix()
+            logger.warning(
+                "Kept %s, saved from an earlier extraction of %s: the new "
+                "extraction has DOI %s, but %s",
+                name,
+                result.pdf_path,
+                doi,
+                reason,
+            )
+            result.notes.append(f"kept_earlier_article:{name}")
+        workspace.record_duplicate_skip(doi)
+        duplicates_skipped += 1
+        result.notes.append("duplicate_doi_skipped")
+
+    def failed(
+        pdf_path: str | Path, e: Exception, partial: PDFProcessingResult | None = None
+    ) -> dict[str, Any]:
+        nonlocal error_count
+        logger.error("Failed to process %s: %s", pdf_path, e)
+        error_count += 1
+        # Removals made before the failure happened: report them.
+        removed = [
+            note
+            for note in (partial.notes if partial else [])
+            if note.startswith("removed_earlier_article:")
+        ]
+        return PDFProcessingResult(
+            pdf_path=str(pdf_path), sha1="", notes=[f"processing_error:{e}", *removed]
+        ).to_dict()
 
     with workspace.batch_articles() if workspace else nullcontext():
         for i, pdf_path in enumerate(pdfs, 1):
             if progress_callback:
                 progress_callback(pdf_path.name, i, total)
 
+            current: PDFProcessingResult | None = None
             try:
                 # Process PDF to get TEI
-                result = process_pdf(
+                result = current = process_pdf(
                     pdf_path,
                     grobid,
                     xslt,
@@ -536,93 +670,42 @@ def process_pdf_batch(
                     doi=doi,
                     history=legacy_history,
                 )
-                if (
+                if not (
                     workspace
                     and doi
                     and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
                 ):
-                    logger.debug("Skipping duplicate: %s", doi)
-                    for kept in _earlier_pdf_articles(workspace, jats_filename, doi):
-                        logger.warning(
-                            "Kept %s from an earlier extraction of %s: the new "
-                            "extraction has DOI %s, which another article owns, "
-                            "so a fresh run wouldn't save it. Deleting the file "
-                            "by hand leaves its DOI, if it has one, in the "
-                            "workspace's DOI index; see %s",
-                            kept,
-                            pdf_path,
-                            doi,
-                            EARLIER_ARTICLE_ISSUE,
-                        )
-                        result.notes.append(f"kept_earlier_article:{kept}")
-                    workspace.record_duplicate_skip(doi)
-                    duplicates_skipped += 1
-                    result.notes.append("duplicate_doi_skipped")
-                    results.append(result.to_dict())
-                    continue
-
-                # Convert TEI to JATS
-                if result.tei_xml:
-                    jats_xml = grobid.tei_to_jats(result.tei_xml, xslt)
-
-                    if jats_xml:
-                        # Validate
-                        validation = validator.validate(jats_xml)
-                        result.validation = validation.status
-                        is_valid = validation.status == ValidationStatus.VALID
-
-                        if workspace:
-                            file_path = workspace.add_file(
-                                jats_content=jats_xml,
-                                doi=doi,
-                                source="pdf",
-                                search_id=search_id or "search_001",
-                                is_valid=is_valid,
-                                filename=jats_filename,
-                                pdf_sha1=result.sha1,
-                            )
-                        else:
-                            dest_dir = valid_dir if is_valid else incomplete_dir
-                            file_path = dest_dir / jats_filename
-                            # Competing batches can finish in different modes.
-                            # Serialize publication and removal of the old class.
-                            with FileLock(
-                                output_path / ".text-fetch-pdf.lock", mode=0o666
-                            ):
-                                with staged_file(file_path) as staged:
-                                    staged.write_text(jats_xml, encoding="utf-8")
-                                old_dir = incomplete_dir if is_valid else valid_dir
-                                (old_dir / jats_filename).unlink(missing_ok=True)
-
-                        if file_path is None:
-                            duplicates_skipped += 1
-                            result.notes.append("duplicate_doi_skipped")
-                        else:
-                            result.jats_path = str(file_path)
-                            if is_valid:
-                                valid_count += 1
-                            else:
-                                incomplete_count += 1
-                    else:
-                        result.notes.append("jats_conversion_failed")
-                        error_count += 1
+                    save(result, doi, jats_filename)
+                elif settled_owner(doi) is None and (
+                    (workspace.doi_index.get(doi) or {}).get("source") == "pdf"
+                ):
+                    # This run may save the owner's PDF later: decide at the end.
+                    # The PDF itself is a duplicate either way.
+                    result.tei_xml = None
+                    undecided.append((len(results), result, doi, jats_filename))
                 else:
-                    error_count += 1
-
+                    skip_duplicate(result, doi, jats_filename)
                 results.append(result.to_dict())
 
             except OCRUnavailableError:
                 raise
             except Exception as e:
-                logger.error("Failed to process %s: %s", pdf_path, e)
-                error_count += 1
-                results.append(
-                    PDFProcessingResult(
-                        pdf_path=str(pdf_path),
-                        sha1="",
-                        notes=[f"processing_error:{e}"],
-                    ).to_dict()
-                )
+                results.append(failed(pdf_path, e, current))
+        for position, result, doi, jats_filename in undecided:
+            try:
+                skip_duplicate(result, doi, jats_filename)
+                results[position] = result.to_dict()
+            except Exception as e:
+                results[position] = failed(result.pdf_path, e, result)
+        # A copy of a PDF may save again an article another copy removed.
+        root = workspace.path if workspace else output_path
+        for record in results:
+            record["notes"] = [
+                note
+                for note in record["notes"]
+                if not note.startswith("removed_earlier_article:")
+                or not (root / note.split(":", 1)[1]).exists()
+            ]
 
     # Clean up
     if ncbi:

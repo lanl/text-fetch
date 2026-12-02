@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from text_fetch.common import file_identity
 from text_fetch.query import SearchConfig
 from text_fetch.workspace import (
     DOIIndex,
@@ -600,6 +602,138 @@ class TestWorkspace:
         assert stats["files_included"] == 2
         assert stats["valid_count"] == 1
         assert stats["incomplete_count"] == 1
+
+
+class TestRemoveEarlierPdfArticles:
+    """A PDF's earlier article goes once another article owns its new DOI."""
+
+    @staticmethod
+    def _workspace(tmp_path: Path, valid: bool = True) -> Workspace:
+        ws = Workspace.init(tmp_path)
+        ws.add_file("<pmc/>", "10.1/pmc", "pmc", "s", True, "PMC1.xml")
+        # What an earlier extraction of the PDF saved, under another DOI.
+        ws.add_file(
+            "<old/>", "10.1/old", "pdf", "s", valid, "abc.jats.xml", pdf_sha1="abc"
+        )
+        return ws
+
+    @staticmethod
+    def _state(path: Path) -> tuple:
+        ws = Workspace.load(path)
+        stats = ws.manifest.statistics
+        return (
+            sorted(p.relative_to(path).as_posix() for p in path.glob("*/*.xml")),
+            {doi: ws.doi_index.get(doi)["file"] for doi in ws.doi_index},
+            {k: stats[k] for k in ("total_valid", "total_incomplete", "unique_dois")},
+        )
+
+    @pytest.mark.parametrize("valid", [True, False], ids=["valid", "incomplete"])
+    def test_removes_the_article_its_doi_and_its_count(
+        self, tmp_path: Path, valid: bool
+    ) -> None:
+        ws = self._workspace(tmp_path, valid)
+        folder = "valid" if valid else "incomplete"
+        removed = ws.remove_earlier_pdf_articles(
+            "10.1/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+        )
+        assert removed == [tmp_path.resolve() / folder / "abc.jats.xml"]
+        assert self._state(tmp_path) == (
+            ["valid/PMC1.xml"],
+            {"10.1/pmc": "valid/PMC1.xml"},
+            {"total_valid": 1, "total_incomplete": 0, "unique_dois": 1},
+        )
+
+    def test_an_article_this_run_saved_is_not_earlier(self, tmp_path: Path) -> None:
+        """An identical copy of the PDF saved it in this run: it stays."""
+        ws = self._workspace(tmp_path)
+        article = ws.valid_dir / "abc.jats.xml"
+        current = {file_identity(article)}
+        owner = ws.valid_dir / "PMC1.xml"
+        assert ws.earlier_pdf_articles("10.1/pmc", "abc.jats.xml", current) == []
+        assert (
+            ws.remove_earlier_pdf_articles("10.1/pmc", "abc.jats.xml", owner, current)
+            == []
+        )
+        assert article.read_text() == "<old/>"
+        assert ws.has_doi("10.1/old")
+
+    def test_removal_inside_a_batch_is_published_when_it_ends(
+        self, tmp_path: Path
+    ) -> None:
+        ws = self._workspace(tmp_path)
+        with ws.batch_articles():
+            ws.remove_earlier_pdf_articles(
+                "10.1/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+            )
+            assert not ws.has_doi("10.1/old")
+        snapshot = json.loads((ws.meta_dir / ws.DOI_INDEX_FILE).read_text())
+        assert set(snapshot) == {"10.1/pmc"}
+        assert not (ws.meta_dir / "pending-articles.json").exists()
+
+    @pytest.mark.parametrize(
+        "case", ["doi-free", "doi-is-this-pdfs", "owner-missing", "other-owner"]
+    )
+    def test_keeps_the_article_unless_the_given_owner_still_owns_the_doi(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        ws = self._workspace(tmp_path)
+        doi = {"doi-free": "10.1/free", "doi-is-this-pdfs": "10.1/old"}.get(
+            case, "10.1/pmc"
+        )
+        owner = ws.valid_dir / "PMC1.xml"
+        if case == "doi-is-this-pdfs":
+            owner = ws.valid_dir / "abc.jats.xml"
+        if case == "owner-missing":
+            owner.unlink()
+        if case == "other-owner":
+            owner = ws.add_file("<other/>", "10.1/other", "pmc", "s", True, "PMC2.xml")
+        before = self._state(tmp_path)
+        assert ws.remove_earlier_pdf_articles(doi, "abc.jats.xml", owner) == []
+        assert self._state(tmp_path) == before
+        assert (ws.valid_dir / "abc.jats.xml").read_text() == "<old/>"
+
+    def test_owner_is_checked_again_under_the_write_lock(self, tmp_path: Path) -> None:
+        """Another process can free the DOI after this one last read the index."""
+        stale = self._workspace(tmp_path)
+        owner = stale.doi_owner_file("10.1/pmc")
+        assert owner == stale.valid_dir / "PMC1.xml"
+        other = Workspace.load(tmp_path)
+        other.add_file("<new/>", "10.1/new", "pmc", "s", True, "PMC1.xml")
+        assert (
+            stale.remove_earlier_pdf_articles("10.1/pmc", "abc.jats.xml", owner) == []
+        )
+        assert (stale.valid_dir / "abc.jats.xml").is_file()
+
+    def test_refuses_an_article_linked_out_of_its_folder(self, tmp_path: Path) -> None:
+        """Nothing is journaled, so the workspace still opens."""
+        ws = self._workspace(tmp_path / "ws")
+        article = ws.valid_dir / "abc.jats.xml"
+        elsewhere = tmp_path / "elsewhere.xml"
+        article.rename(elsewhere)
+        try:
+            article.symlink_to(elsewhere)
+        except OSError:
+            pytest.skip("symbolic links aren't available")
+        before = self._state(tmp_path / "ws")
+        with pytest.raises(WorkspaceError, match="leaves the workspace"):
+            ws.remove_earlier_pdf_articles(
+                "10.1/pmc", "abc.jats.xml", ws.valid_dir / "PMC1.xml"
+            )
+        assert not ws._publication_path.exists()
+        assert self._state(tmp_path / "ws") == before
+        assert elsewhere.read_text() == "<old/>"
+
+    def test_earlier_articles_survive_an_owner_removed_meanwhile(
+        self, tmp_path: Path
+    ) -> None:
+        """Another run removes the owner's file between lookup and comparison."""
+        ws = self._workspace(tmp_path)
+        gone = ws.valid_dir / "PMC1.xml"
+        gone.unlink()
+        with patch.object(Workspace, "doi_owner_file", return_value=gone):
+            assert ws.earlier_pdf_articles("10.1/pmc", "abc.jats.xml") == [
+                ws.valid_dir / "abc.jats.xml"
+            ]
 
 
 # =============================================================================
