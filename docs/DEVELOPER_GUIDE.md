@@ -113,6 +113,7 @@ text-fetch/
 │       ├── biorxiv.py        # BiorxivClient for bioRxiv/medRxiv
 │       ├── chemrxiv.py       # ChemrxivClient for ChemRxiv
 │       ├── osti.py           # OstiClient for OSTI.GOV
+│       ├── preview.py        # Search previews for --dry-run (no downloads)
 │       ├── pdf.py            # PDF batch processing via GROBID
 │       ├── ocr.py            # OCRmyPDF pass for scanned PDFs (pdf batch --ocr)
 │       └── data/
@@ -420,11 +421,12 @@ To add a new data source (e.g., arXiv):
        assert len(results) > 0
    ```
 
-3. **Update CLI** (if adding new commands):
-   ```python
-   # In main() or new entry point
-   ap.add_argument("--arxiv-query", help="arXiv search query")
-   ```
+3. **Update CLI** (if adding new commands): give the command the options for
+   scripts and agents from `cli/_agent.py` (`@agent_command`, `offline_option`,
+   `yes_option`, `max_results_option`), call `require_online()` before any
+   request, return a result dict for `--json`, and add a preview to
+   `preview.py` for `--dry-run`. `cli/biorxiv.py` is a short example, and
+   `tests/test_agent_cli.py` tests these options for every command.
 
 4. **Update documentation**:
    - Add to README.md usage section

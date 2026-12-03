@@ -1143,8 +1143,32 @@ def _plan_fetch_args(plan: Path, output: Path, *options: str) -> list[str]:
     ]
 
 
+def _fake_preview(source: str, config: object, **kwargs: object) -> dict:
+    """A preview_source result: 5 matches, 2 selected."""
+    return {
+        "source": source,
+        "query": "q",
+        "matched": 5,
+        "matched_is_estimate": False,
+        "max_results": 2,
+        "selected": 2,
+        "truncated": True,
+        "samples": [
+            {
+                "id": "PMC1",
+                "title": "A sample paper",
+                "doi": "10.1/1",
+                "pmcid": "PMC1",
+                "pmid": None,
+                "date": None,
+            }
+        ],
+        "notes": [],
+    }
+
+
 class TestFetchDryRunScope:
-    """fetch --dry-run is refused when it can't preview the whole fetch (#9)."""
+    """fetch --dry-run previews every source before downloading (#9, #70)."""
 
     @pytest.mark.parametrize(
         ("sources", "flags"),
@@ -1152,31 +1176,69 @@ class TestFetchDryRunScope:
             ("pmc", []),
             ("europepmc", []),
             ("pmc", ["--expand"]),
-            ("europepmc,pmc", ["--expand-references"]),
+            ("biorxiv,arxiv,osti", []),
         ],
-        ids=["pmc", "europepmc", "pmc-expand", "mixed-expand"],
+        ids=["pmc", "europepmc", "pmc-expand", "preprints"],
     )
+    @patch("text_fetch.preview.preview_source", side_effect=_fake_preview)
     @patch("text_fetch.fetch.unified_fetch")
-    def test_refused_without_a_europepmc_expansion(
+    def test_previews_and_fetches_nothing_when_declined(
         self,
         mock_fetch: MagicMock,
+        mock_preview: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
         mock_config_file: Path,
         sources: str,
         flags: list[str],
     ) -> None:
-        """Nothing is fetched; the error says how to use --dry-run."""
+        """Each source is searched for a count and samples; nothing is fetched."""
         result = runner.invoke(
             cli,
             ["fetch", "--config-file", str(mock_config_file), "--sources", sources]
             + [*flags, "--dry-run", "--email", "test@example.com"]
             + ["--out", str(tmp_path / "out")],
+            input="n\n",
         )
 
-        assert result.exit_code == 2
-        assert "--dry-run previews citation expansion" in result.output
+        assert result.exit_code == 0, result.output
+        assert "DRY-RUN PREVIEW (nothing downloaded)" in result.output
+        assert "5 matched, 2 selected" in result.output
+        assert "A sample paper (doi:10.1/1, PMC1)" in result.output
+        assert "Fetch cancelled." in result.output
+        assert [c.args[0] for c in mock_preview.call_args_list] == sources.split(",")
         mock_fetch.assert_not_called()
+        assert not (tmp_path / "out").exists()
+
+    @patch("text_fetch.preview.preview_source", side_effect=_fake_preview)
+    @patch("text_fetch.fetch.unified_fetch")
+    def test_yes_fetches_after_the_preview(
+        self,
+        mock_fetch: MagicMock,
+        mock_preview: MagicMock,
+        runner: CliRunner,
+        tmp_path: Path,
+        mock_config_file: Path,
+    ) -> None:
+        """--dry-run --yes shows the preview, then fetches without asking."""
+        mock_fetch.return_value = {
+            "per_source": {"pmc": {"fetched": 2, "valid": 2}},
+            "total_fetched": 2,
+            "total_valid": 2,
+            "total_incomplete": 0,
+            "duplicates_removed": 0,
+        }
+        result = runner.invoke(
+            cli,
+            ["fetch", "--config-file", str(mock_config_file), "--dry-run", "--yes"]
+            + ["--email", "test@example.com", "--out", str(tmp_path / "out")],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "DRY-RUN PREVIEW" in result.output
+        assert "Continue with fetch?" not in result.output
+        mock_fetch.assert_called_once()
+        assert mock_fetch.call_args.kwargs["expansion_plan"] is None
 
     @patch("text_fetch.fetch.unified_fetch")
     def test_refused_with_from_plan(
@@ -2436,6 +2498,11 @@ class TestEuropepmcCommandUpdate:
         if failure == "seed-search":
             assert result.exit_code == 1, result.output
             assert "Europe PMC search failed" in result.output
+            assert not apis.downloads
+        elif failure == "cancelled":
+            # A declined dry run downloads nothing, not even the seeds (#70)
+            assert result.exit_code == 0, result.output
+            assert "Fetch cancelled." in result.output
             assert not apis.downloads
         else:
             assert result.exit_code == 0, result.output

@@ -1481,6 +1481,63 @@ class TestExpandPapers:
 
         assert result.total_expanded <= 10
 
+    @staticmethod
+    def _mock_references(requests_mock, pmcid: str, ids: range) -> None:
+        requests_mock.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC/"
+            f"{pmcid}/references?page=1&pageSize=1000&format=json",
+            json={
+                "hitCount": len(ids),
+                "referenceList": {
+                    "reference": [
+                        {"id": str(i), "source": "MED", "pmid": str(i)} for i in ids
+                    ]
+                },
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("max_expansion", "max_reached", "left_out"),
+        [(10, True, 90), (100, False, 0), (0, False, 0)],
+        ids=["cut", "exact-fit", "no-cap"],
+    )
+    def test_expand_reports_what_max_expansion_left_out(
+        self, requests_mock, max_expansion: int, max_reached: bool, left_out: int
+    ) -> None:
+        self._mock_references(requests_mock, "PMC1", range(100))
+        seeds = [self._make_article(pmcid="PMC1", source="PMC")]
+
+        result = expand_papers(
+            client=EuropePMCClient(),
+            seeds=seeds,
+            expand_references=True,
+            max_expansion=max_expansion,
+        )
+
+        assert result.expansion_stats["max_reached"] is max_reached
+        assert result.expansion_stats["truncated_by_max"] == left_out
+
+    def test_expand_reports_seeds_max_expansion_skipped(self, requests_mock) -> None:
+        """A seed never expanded because the cap was full counts as a cut."""
+        self._mock_references(requests_mock, "PMC1", range(10, 15))
+        self._mock_references(requests_mock, "PMC2", range(100, 105))
+        seeds = [
+            self._make_article(pmcid="PMC1", source="PMC"),
+            self._make_article(pmcid="PMC2", pmid="2", source="PMC"),
+        ]
+
+        result = expand_papers(
+            client=EuropePMCClient(),
+            seeds=seeds,
+            expand_references=True,
+            max_expansion=5,
+        )
+
+        assert result.total_expanded == 5
+        assert result.expansion_stats["max_reached"] is True
+        # The second seed's list was never read, so its papers aren't counted
+        assert result.expansion_stats["truncated_by_max"] == 0
+
     def test_expand_deduplicates(self, requests_mock) -> None:
         """expand_papers deduplicates papers found from multiple seeds."""
         # Same reference found from two seeds

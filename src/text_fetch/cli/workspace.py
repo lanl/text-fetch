@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
+from ._agent import (
+    agent_command,
+    confirm,
+    failure,
+    is_json,
+    offline_option,
+    require_online,
+)
 
 if TYPE_CHECKING:
     from ..query import SearchConfig
@@ -22,9 +30,10 @@ def workspace(ctx: click.Context) -> None:
 
 
 @workspace.command(name="init")
+@agent_command
 @click.argument("path", type=click.Path())
 @click.option("--name", help="Workspace name (defaults to directory name)")
-def workspace_init(path: str, name: str | None) -> None:
+def workspace_init(path: str, name: str | None) -> dict[str, Any]:
     """Initialize a new workspace directory.
 
     Creates a workspace with the following structure:
@@ -45,11 +54,13 @@ def workspace_init(path: str, name: str | None) -> None:
         click.echo(f"  Name: {ws.manifest.name}")
     except WorkspaceError as e:
         raise click.ClickException(str(e)) from e
+    return {"path": str(ws.path), "name": ws.manifest.name}
 
 
 @workspace.command(name="status")
+@agent_command
 @click.argument("path", type=click.Path(exists=True))
-def workspace_status(path: str) -> None:
+def workspace_status(path: str) -> dict[str, Any]:
     """Show workspace statistics and status.
 
     \b
@@ -92,9 +103,24 @@ def workspace_status(path: str) -> None:
                 cmd = cmd[:47] + "..."
             click.echo(f"  {search.id} ({timestamp}): {fetched} articles")
             click.echo(f"    {cmd}")
+    return {**stats, "recent_searches": [_search_summary(s) for s in searches[:5]]}
+
+
+def _search_summary(search: SearchRecord) -> dict[str, Any]:
+    """A recorded search, for a JSON result."""
+    from ._common import scalar_details
+
+    return {
+        "id": search.id,
+        "timestamp": search.timestamp,
+        "source": search.config.get("source"),
+        "command": search.command,
+        "statistics": scalar_details(search.statistics),
+    }
 
 
 @workspace.command(name="build")
+@agent_command
 @click.argument("path", type=click.Path(exists=True))
 @click.option(
     "--tarball",
@@ -124,7 +150,7 @@ def workspace_build(
     out: str | None,
     include_incomplete: bool,
     compression: str,
-) -> None:
+) -> dict[str, Any]:
     """Build tarball from workspace contents.
 
     Creates a tarball containing all JATS XML files from the workspace,
@@ -187,12 +213,21 @@ def workspace_build(
     click.echo(f"  Files included: {stats['files_included']}")
     click.echo(f"  Valid: {stats['valid_count']}")
     click.echo(f"  Incomplete: {stats['incomplete_count']}")
-    click.echo(f"  Size: {tarball_path.stat().st_size:,} bytes")
+    size = tarball_path.stat().st_size
+    click.echo(f"  Size: {size:,} bytes")
+    return {
+        "tarball": str(tarball_path),
+        "files_included": stats["files_included"],
+        "valid": stats["valid_count"],
+        "incomplete": stats["incomplete_count"],
+        "size_bytes": size,
+    }
 
 
 @workspace.command(name="list-searches")
+@agent_command
 @click.argument("path", type=click.Path(exists=True))
-def workspace_list_searches(path: str) -> None:
+def workspace_list_searches(path: str) -> dict[str, Any]:
     """List all searches recorded in workspace.
 
     \b
@@ -208,9 +243,10 @@ def workspace_list_searches(path: str) -> None:
 
     searches = ws.get_searches()
 
+    result = {"searches": [_search_summary(s) for s in searches]}
     if not searches:
         click.echo("No searches recorded in this workspace.")
-        return
+        return result
 
     # Header
     click.echo(f"{'ID':<12} {'Timestamp':<20} {'Articles':>10}  Command")
@@ -224,9 +260,11 @@ def workspace_list_searches(path: str) -> None:
         if len(cmd) > 40:
             cmd = cmd[:37] + "..."
         click.echo(f"{search.id:<12} {timestamp:<20} {fetched:>5}/{valid:<4} {cmd}")
+    return result
 
 
 @workspace.command(name="update")
+@agent_command
 @click.argument("path", type=click.Path(exists=True))
 @click.option(
     "--source",
@@ -238,7 +276,8 @@ def workspace_list_searches(path: str) -> None:
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="Show what would be fetched without downloading",
+    help="List the searches that would be repeated, without searching or "
+    "downloading",
 )
 @click.option("--grobid-url", help="GROBID service URL (for arxiv, chemrxiv, osti)")
 @click.option(
@@ -251,6 +290,7 @@ def workspace_list_searches(path: str) -> None:
     envvar="NCBI_API_KEY",
     help="NCBI API key",
 )
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def workspace_update_cmd(
@@ -261,8 +301,9 @@ def workspace_update_cmd(
     grobid_url: str | None,
     email: str | None,
     api_key: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Re-run workspace searches to fetch new papers.
 
     Replay each distinct recorded search. Europe PMC and preprint sources
@@ -287,6 +328,10 @@ def workspace_update_cmd(
     import logging
 
     from ..workspace import Workspace, WorkspaceError
+
+    # A dry run only reads the workspace
+    if not dry_run:
+        require_online(offline)
 
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
@@ -317,6 +362,9 @@ def workspace_update_cmd(
     if not sources_to_update:
         click.echo("\nNo searches recorded. Nothing to update.")
         click.echo("Run a fetch command with --workspace first.")
+        message = "No searches recorded; run a fetch command with --workspace first"
+        if is_json(ctx):
+            return {"dry_run": dry_run, "sources": {}, **failure("error", message)}
         ctx.exit(1)
 
     click.echo(f"\nSources to update: {', '.join(sources_to_update)}")
@@ -324,6 +372,7 @@ def workspace_update_cmd(
     if dry_run:
         click.echo("\n[DRY RUN] Would repeat these workspace searches:")
     update_results: dict[str, dict[str, Any]] = {}
+    planned: dict[str, list[dict[str, Any]]] = {}
     total_new = 0
     for src in sources_to_update:
         recorded = _searches_for_source(searches, src)
@@ -332,6 +381,7 @@ def workspace_update_cmd(
             update_results[src] = {"status": "skipped", "reason": "no search config"}
             continue
 
+        planned[src] = [_search_summary(search) for search in recorded]
         result: dict[str, Any] = {"status": "success", "fetched": 0, "valid": 0}
         failures = []
         for search in recorded:
@@ -366,7 +416,13 @@ def workspace_update_cmd(
 
     if dry_run:
         click.echo("\nRun without --dry-run to fetch updates.")
-        return
+        return {
+            "dry_run": True,
+            "sources": {
+                src: {"searches": planned.get(src, []), **update_results.get(src, {})}
+                for src in sources_to_update
+            },
+        }
 
     # Summary
     updated = [r for r in update_results.values() if r["status"] == "success"]
@@ -392,8 +448,18 @@ def workspace_update_cmd(
     click.echo()
     click.echo(f"Sources updated: {len(updated)} of {len(update_results)}")
     click.echo(f"Total new papers: {total_new}")
+    summary = {
+        "dry_run": False,
+        "sources": update_results,
+        "updated": len(updated),
+        "total_new": total_new,
+    }
     if failed or not updated:
+        if is_json(ctx):
+            message = "A source failed" if failed else "No source was updated"
+            return {**summary, **failure("error", message)}
         ctx.exit(1)
+    return summary
 
 
 def _known_sources(ws: Any, searches: list[SearchRecord]) -> list[str]:
@@ -706,6 +772,7 @@ def _run_source_update(
             workspace=workspace,
             verbose=verbose,
             update=True,
+            max_results=search_config.get("max_results"),
         )
 
     else:
@@ -713,6 +780,7 @@ def _run_source_update(
 
 
 @workspace.command(name="clear")
+@agent_command
 @click.argument("path", type=click.Path(exists=True))
 @click.option(
     "--keep-history",
@@ -722,10 +790,13 @@ def _run_source_update(
 @click.option(
     "--force",
     "-f",
+    "--yes",
+    "-y",
+    "force",
     is_flag=True,
-    help="Skip confirmation prompt",
+    help="Don't ask before clearing",
 )
-def workspace_clear(path: str, keep_history: bool, force: bool) -> None:
+def workspace_clear(path: str, keep_history: bool, force: bool) -> dict[str, Any]:
     """Clear workspace contents.
 
     Removes all JATS files and resets the DOI index. Also forgets each
@@ -736,7 +807,7 @@ def workspace_clear(path: str, keep_history: bool, force: bool) -> None:
     \b
     Examples:
         text-fetch workspace clear ./my-corpus --keep-history
-        text-fetch workspace clear ./my-corpus --force
+        text-fetch workspace clear ./my-corpus --yes
     """
     from ..workspace import Workspace, WorkspaceError
 
@@ -758,9 +829,11 @@ def workspace_clear(path: str, keep_history: bool, force: bool) -> None:
             msg = "\nThis will clear ALL contents including search history."
             click.echo(msg)
 
-        if not click.confirm("Proceed?"):
-            click.echo("Aborted.")
-            return
+    # The listing above explains the prompt; JSON mode names the workspace
+    question = f"Clear workspace {ws.path}?" if is_json() else "Proceed?"
+    if not confirm(question, yes=force):
+        click.echo("Aborted.")
+        return {"path": str(ws.path), "cleared": False}
 
     ws.clear(keep_history=keep_history)
 
@@ -769,3 +842,4 @@ def workspace_clear(path: str, keep_history: bool, force: bool) -> None:
         click.echo("  Search history preserved.")
     else:
         click.echo("  All contents removed.")
+    return {"path": str(ws.path), "cleared": True, "keep_history": keep_history}

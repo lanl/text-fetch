@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
 from ..config import get_grobid_url
-from ._common import handle_tarball_creation
+from ._agent import (
+    agent_command,
+    command_error,
+    failure,
+    is_json,
+    max_results_option,
+    offline_option,
+    require_online,
+)
+from ._common import (
+    fetch_result,
+    handle_tarball_creation,
+    output_location,
+    preview_first,
+)
 
 
 @click.group()
@@ -18,6 +33,7 @@ def chemrxiv(ctx: click.Context) -> None:
 
 
 @chemrxiv.command(name="fetch")
+@agent_command
 @click.option("--term", help="Bibliographic search term (Crossref)")
 @click.option(
     "--category",
@@ -31,7 +47,7 @@ def chemrxiv(ctx: click.Context) -> None:
     multiple=True,
     help="ChemRxiv DOI, publisher URL or DOI-derived item ID (repeatable)",
 )
-@click.option("--max-results", default=100, help="Maximum results")
+@max_results_option(100, "preprints")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -50,8 +66,18 @@ def chemrxiv(ctx: click.Context) -> None:
     help="Update this search by posting date, with a seven-day overlap "
     "(requires workspace)",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show how many preprints match, with samples, and ask before "
+    "downloading anything. With --json, only preview.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, help="Don't ask before fetching after --dry-run"
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def chemrxiv_fetch(
@@ -67,10 +93,13 @@ def chemrxiv_fetch(
     grobid_url: str | None,
     resume: bool,
     update: bool,
+    dry_run: bool,
+    yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch preprints from ChemRxiv.
 
     Requires GROBID for PDF→JATS conversion (no native JATS available).
@@ -90,6 +119,10 @@ def chemrxiv_fetch(
         text-fetch chemrxiv fetch --term "catalysis" \\
             --workspace ./my-corpus --out ./output
 
+        # Preview the count and samples as JSON; nothing is downloaded
+        text-fetch chemrxiv fetch --term "perovskite" --dry-run --json \\
+            --grobid-url http://localhost:8070 --out ./output
+
         # Resume interrupted fetch
         text-fetch chemrxiv fetch --term "catalysis" --out ./output --resume
 
@@ -102,6 +135,8 @@ def chemrxiv_fetch(
 
     from ..chemrxiv import ChemrxivClient, fetch_chemrxiv
     from ..workspace import Workspace
+
+    require_online(offline)
 
     if category:
         raise click.UsageError(ChemrxivClient.CATEGORY_ERROR)
@@ -116,6 +151,28 @@ def chemrxiv_fetch(
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
         click.echo(f"GROBID URL: {resolved_grobid}")
+
+    caps = {"max_results": None if item_id else max_results or None}
+    if dry_run:
+        from ..preview import preview_chemrxiv
+
+        ended = preview_first(
+            ctx,
+            "chemrxiv",
+            lambda: preview_chemrxiv(
+                term=term,
+                date_from=date_from,
+                date_to=date_to,
+                item_ids=list(item_id) or None,
+                max_results=max_results,
+            ),
+            yes=yes,
+            caps=caps,
+            output=output_location(out, workspace),
+            update=update,
+        )
+        if ended is not None:
+            return ended
 
     # Load or create workspace if specified
     ws = None
@@ -162,7 +219,9 @@ def chemrxiv_fetch(
             progress_bar.__exit__(None, None, None)
 
     if stats.get("search_error"):
-        raise click.ClickException(stats["search_error"])
+        raise command_error(
+            stats.get("search_error_code") or "network_error", stats["search_error"]
+        )
 
     # Record search in workspace
     if ws:
@@ -197,9 +256,10 @@ def chemrxiv_fetch(
         click.echo(f"\nOutput: {out}/")
 
     # Create tarball if requested (only if not using workspace)
+    tarball_info = None
     if not ws:
         cmd = f"text-fetch chemrxiv fetch --term '{term or ''}' --out {out}"
-        handle_tarball_creation(
+        tarball_info = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -214,5 +274,12 @@ def chemrxiv_fetch(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
 
+    result = fetch_result(
+        "chemrxiv", stats, caps, output_location(out, ws), tarball_info
+    )
     if stats["errors"]:
-        raise click.ClickException(f"{stats['errors']} ChemRxiv item(s) failed")
+        message = f"{stats['errors']} ChemRxiv item(s) failed"
+        if is_json(ctx):
+            return {**result, **failure("error", message)}
+        raise click.ClickException(message)
+    return result

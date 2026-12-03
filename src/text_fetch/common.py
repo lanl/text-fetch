@@ -184,6 +184,43 @@ def retry_after_seconds(header: str | None, fallback: float) -> float:
 _PMCID_RE = re.compile(r"(?:pmc)?([0-9]+)", re.IGNORECASE)
 
 
+def error_code(exc: BaseException | None) -> str | None:
+    """The agent error code for a network or file error, or None.
+
+    ``rate_limited`` (HTTP 429 or NCBI's rate limit), ``auth_required``
+    (401, 403, 407), ``not_found`` (404 or a missing file) or
+    ``network_error`` (any other request failure). An exception raised
+    because of another is classified by its cause when it can be.
+    """
+    import requests
+
+    from .ncbi import NCBIRateLimitError
+    from .workspace import WorkspaceError
+
+    if exc is None:
+        return None
+    if isinstance(exc, NCBIRateLimitError):
+        return "rate_limited"
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
+    if status == 429:
+        return "rate_limited"
+    if status in (401, 403, 407):
+        return "auth_required"
+    if status == 404:
+        return "not_found"
+    # A wrapped failure, such as an invalid listing caused by a 429, is
+    # classified by its cause
+    cause = error_code(exc.__cause__) if exc.__cause__ else None
+    if isinstance(exc, requests.RequestException):
+        return cause or "network_error"
+    if isinstance(exc, FileNotFoundError):
+        return "not_found"
+    if isinstance(exc, WorkspaceError):
+        return None
+    return cause
+
+
 def normalize_pmcid(pmcid: str | int) -> str:
     """Return a PMC ID in canonical form: ``PMC`` followed by digits.
 

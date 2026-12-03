@@ -758,6 +758,7 @@ def _build_expansion_plan(
         expand_papers,
         resolve_expanded_pmcids,
     )
+    from .preview import SAMPLE_SIZE, europepmc_sample
 
     client = EuropePMCClient()
     max_results = expansion_config["max_results"]
@@ -921,6 +922,8 @@ def _build_expansion_plan(
                 | resolution.retry_seeds
                 | set(expansion_result.id_issues.get("retry_seeds", []))
             ),
+            "seeds_matched": total_from_api,
+            "seed_samples": [europepmc_sample(s) for s in seeds[:SAMPLE_SIZE]],
             "seeds_found": len(seeds),
             "seeds_with_pmcid": len(seeds_with_pmcid),
             "invalid_seed_pmcids": len(seeds_with_pmcid) - len(valid_seed_pmcids),
@@ -1024,6 +1027,10 @@ def _plan_preview(plan: ExpansionPlan) -> dict[str, Any]:
         "seed_stats": {
             "query": plan.query,
             "articles_found": _count(stats.get("seeds_found")),
+            # The search's hit count and first papers, for a dry run's
+            # preview (plans saved by text-fetch 0.3.4 and earlier lack them)
+            "matched": stats.get("seeds_matched"),
+            "samples": stats.get("seed_samples"),
             "with_pmcid": seeds_with_pmcid,
             "invalid_pmcid": _count(stats.get("invalid_seed_pmcids")),
             "missing_pmcid": _count(stats.get("missing_seed_pmcids")),

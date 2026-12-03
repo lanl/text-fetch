@@ -24,7 +24,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
     trim_search_results,
 )
-from .common import MAX_RETRY_WAIT, RateLimiter, retry_after_seconds
+from .common import MAX_RETRY_WAIT, RateLimiter, error_code, retry_after_seconds
 from .preprint_files import preprint_filename
 
 if TYPE_CHECKING:
@@ -483,6 +483,7 @@ def fetch_arxiv(
     except (requests.RequestException, ET.ParseError) as e:
         stats["errors"] = 1
         stats["search_error"] = f"arXiv search failed: {e}"
+        stats["search_error_code"] = error_code(e)
         logger.error(stats["search_error"])
         return stats
     limited = (

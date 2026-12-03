@@ -12,11 +12,12 @@ This document provides comprehensive API documentation for text-fetch's Python l
    - [BiorxivClient](#biorxivclient)
    - [ChemrxivClient](#chemrxivclient)
    - [OstiClient](#osticlient)
-4. [GROBID Client](#grobid-client)
-5. [PDF Processing](#pdf-processing)
-6. [Corpus Workspace](#corpus-workspace)
-7. [Corpus Comparison](#corpus-comparison)
-8. [Utilities](#utilities)
+4. [Search Previews](#search-previews)
+5. [GROBID Client](#grobid-client)
+6. [PDF Processing](#pdf-processing)
+7. [Corpus Workspace](#corpus-workspace)
+8. [Corpus Comparison](#corpus-comparison)
+9. [Utilities](#utilities)
 
 ---
 
@@ -250,6 +251,7 @@ with NCBIClient(email="user@example.com", api_key="optional") as client:
 | `esearch_ids(query, db, max_results)` | Search and return ID list |
 | `search_pubmed(query, max_results=0)` | Return selected PMIDs and the total hit count. Zero selects all matches, including searches above 9,999 hits. |
 | `get_pmcids(pmids)` | Convert PMIDs to PMCIDs |
+| `summarize_pubmed(pmids)` | Title, date, DOI and PMCID of each PubMed record, via ESummary |
 | `fetch_pmc_xml(pmcid)` | Fetch JATS XML for a PMC article |
 | `convert_ids(ids, id_type)` | Convert between ID types (doi, pmid, pmcid) |
 
@@ -502,6 +504,8 @@ pdf_bytes = client.download_pdf(article)
 |--------|-------------|
 | `search_by_dates(start_date, end_date, ...)` | Search by date range |
 | `get_by_doi(doi)` | Get article by DOI |
+| `first_listing_page(start_date, end_date, category=None)` | The first page of a date-range listing and the listing's total |
+| `europepmc_query(query, start_date, end_date)` | The Europe PMC query that finds this server's preprints |
 | `download_jats(article)` | Download JATS XML |
 | `download_pdf(article)` | Download PDF |
 
@@ -605,6 +609,54 @@ In a search config, `source_options.osti.categories` lists product types and
 `source_options.osti.author` replaces `author` for this source.
 
 [OSTI.GOV API](https://www.osti.gov/api/v1/docs)
+
+---
+
+## Search Previews
+
+`text_fetch.preview` searches a source and reports how many papers match, with a
+few samples, without downloading anything. It saves no files, writes no checkpoint
+and changes no workspace. `--dry-run` uses it.
+
+```python
+from text_fetch.preview import preview_europepmc, preview_source
+from text_fetch.query import SearchConfig
+
+preview = preview_europepmc('AUTH:"hlavacek ws"', max_results=50)
+print(preview["matched"], preview["selected"], preview["truncated"])
+
+config = SearchConfig.from_json("input/hlavacek.json")
+preview = preview_source("pmc", config, email="user@example.com")
+```
+
+Every preview is a dict with these keys:
+
+| Key | Description |
+|-----|-------------|
+| `source` | The source name |
+| `query` | The search as sent to the source (a string or a dict of parameters), or `None` for a list of IDs |
+| `matched` | How many papers the source says match, or `None` if it doesn't say |
+| `matched_is_estimate` | `True` when `matched` counts candidates the fetch filters further |
+| `max_results` | The cap on the search, or `None` for no cap |
+| `selected` | How many matches the fetch takes, at most `max_results`. Papers without downloadable full text are skipped, so a fetch saves at most this many |
+| `truncated` | Whether the cap leaves out matches |
+| `samples` | Up to `sample_size` (default 10) papers, each with `id`, `title`, `doi`, `pmcid`, `pmid` and `date` |
+| `notes` | Remarks about the counts, as sentences |
+
+| Function | Description |
+|----------|-------------|
+| `preview_source(source, config, *, email=None, api_key=None)` | Preview one source of a `SearchConfig`, as `unified_fetch` searches it |
+| `preview_pmc(query, *, email, api_key=None, max_results=0)` | PubMed search, with samples from ESummary |
+| `preview_europepmc(query=None, *, pmcids=None, max_results=0)` | Europe PMC search, or a list of PMC IDs |
+| `preview_preprints(server, *, start_date, end_date, category, days, dois, search_query, max_results=100)` | bioRxiv or medRxiv, with the arguments of `fetch_biorxiv` |
+| `preview_arxiv(query, *, max_results=100)` | arXiv search |
+| `preview_chemrxiv(*, term, category_ids, date_from, date_to, item_ids, max_results=100)` | ChemRxiv, with the arguments of `fetch_chemrxiv` |
+| `preview_osti(*, query, author, product_types, date_from, date_to, osti_ids, max_results=100)` | OSTI.GOV, with the arguments of `fetch_osti` |
+
+Each function also takes `sample_size`. A `max_results` of 0 or `None` means no
+cap. They raise `requests.RequestException` (`NCBIError` for PMC) when the search
+fails, and `preview_source` raises `ValueError` for an unknown source or PMC
+without an email.
 
 ---
 

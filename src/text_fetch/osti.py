@@ -34,7 +34,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
     trim_search_results,
 )
-from .common import RateLimiter
+from .common import RateLimiter, error_code
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -519,6 +519,7 @@ def fetch_osti(
         except requests.RequestException as exc:
             stats["errors"] = 1
             stats["search_error"] = f"OSTI search failed: {exc}"
+            stats["search_error_code"] = error_code(exc)
             logger.error(stats["search_error"])
             return stats
 

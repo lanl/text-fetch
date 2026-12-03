@@ -14,14 +14,37 @@ import click
 from .. import __version__
 from ..config import load_config
 from ..workspace import WorkspaceError
+from ._agent import AgentError, command_name, json_requested, to_agent_error
+
+_ARGS_KEY = "text_fetch.args"
 
 
 class _TextFetchGroup(click.Group):
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        # Kept to tell whether an error must be shown as JSON
+        ctx.meta[_ARGS_KEY] = list(args)
+        return super().parse_args(ctx, args)
+
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except WorkspaceError as e:
-            raise click.ClickException(str(e)) from e
+        except (click.exceptions.Exit, click.Abort):
+            raise
+        except AgentError as e:
+            if e.json_mode or not json_requested(ctx.meta.get(_ARGS_KEY, [])):
+                raise
+            e.json_mode = True
+            raise
+        except Exception as e:
+            if json_requested(ctx.meta.get(_ARGS_KEY, [])):
+                # An error before the command ran, such as a bad option
+                error = to_agent_error(e)
+                error.json_mode = True
+                error.command = error.command or command_name(getattr(e, "ctx", None))
+                raise error from e
+            if isinstance(e, WorkspaceError):
+                raise click.ClickException(str(e)) from e
+            raise
 
 
 @click.group(cls=_TextFetchGroup)

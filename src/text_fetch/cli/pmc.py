@@ -8,10 +8,29 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from ..config import get_ncbi_api_key, get_ncbi_email
-from ._common import handle_tarball_creation
+from ._agent import (
+    RESULT_LIMIT,
+    agent_command,
+    command_error,
+    confirm,
+    given,
+    max_results_option,
+    offline_option,
+    require_cap,
+    require_online,
+)
+from ._common import (
+    fetch_result,
+    handle_tarball_creation,
+    output_location,
+    preview_first,
+)
 
 if TYPE_CHECKING:
     pass
+
+# Paths listed in a JSON result, at most
+_MAX_LISTED = 100
 
 
 @click.group()
@@ -22,8 +41,10 @@ def pmc(ctx: click.Context) -> None:
 
 
 @pmc.command(name="fetch")
+@agent_command
 @click.option("--config-file", type=click.Path(exists=True), help="JSON search config")
 @click.option("--query", help="Raw PubMed query string")
+@max_results_option(None, "PubMed matches")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -53,24 +74,38 @@ def pmc(ctx: click.Context) -> None:
     help="Skip the papers already in the workspace without downloading "
     "them (requires workspace)",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show how many papers match, with samples, and ask before "
+    "downloading anything. With --json, only preview.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, help="Don't ask before fetching after --dry-run"
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def pmc_fetch(
     ctx: click.Context,
     config_file: str | None,
     query: str | None,
+    max_results: int | None,
     out: str,
     workspace: str | None,
     email: str | None,
     api_key: str | None,
     resume: bool,
     update: bool,
+    dry_run: bool,
+    yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch articles from PubMed Central via E-utilities.
 
     \b
@@ -85,6 +120,10 @@ def pmc_fetch(
         text-fetch pmc fetch --query "hlavacek ws[au]" \\
             --workspace ./my-corpus --out ./output
 
+        # Preview the count and samples as JSON; nothing is downloaded
+        text-fetch pmc fetch --query "hlavacek ws[au]" --dry-run --json \\
+            --out ./output
+
         # Resume interrupted fetch
         text-fetch pmc fetch --query "hlavacek ws[au]" --out ./output --resume
 
@@ -98,6 +137,8 @@ def pmc_fetch(
     from ..pmc import fetch_pmc
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
+
+    require_online(offline)
 
     if not config_file and not query:
         raise click.UsageError("Either --config-file or --query is required")
@@ -127,14 +168,6 @@ def pmc_fetch(
         if config.config_path:
             click.echo(f"Config loaded from: {config.config_path}")
 
-    # Load or create workspace if specified
-    ws = None
-    if workspace:
-        ws_path = Path(workspace)
-        ws = Workspace.load_or_init(ws_path)
-        if verbose:
-            click.echo(f"Using workspace: {ws_path}")
-
     # Load search config if provided
     search_config = None
     if config_file:
@@ -150,6 +183,44 @@ def pmc_fetch(
         search_config.to_pubmed_query() if search_config else (query or "")
     )
     click.echo(f"Query: {pubmed_query}")
+
+    # The option overrides the config's limit; 0 means no limit
+    limit = max_results
+    if limit is None:
+        limit = search_config.result_limit("pmc") if search_config else 0
+    caps = {"max_results": limit or None}
+    if not dry_run:
+        # A script or agent must ask for an unlimited fetch by name
+        uncapped = ["pmc"] if not limit and not given(ctx, "max_results") else []
+        require_cap(ctx, uncapped)
+    else:
+        from ..preview import preview_pmc
+
+        ended = preview_first(
+            ctx,
+            "pmc",
+            lambda: preview_pmc(
+                pubmed_query,
+                email=resolved_email,
+                api_key=resolved_api_key,
+                max_results=limit,
+            ),
+            yes=yes,
+            caps=caps,
+            output=output_location(out, workspace),
+            update=update,
+        )
+        if ended is not None:
+            return ended
+
+    # Load or create workspace if specified
+    ws = None
+    if workspace:
+        ws_path = Path(workspace)
+        ws = Workspace.load_or_init(ws_path)
+        if verbose:
+            click.echo(f"Using workspace: {ws_path}")
+
 
     # Progress callback for click progress bar
     progress_bar = None
@@ -181,6 +252,7 @@ def pmc_fetch(
             progress_callback=progress_callback,
             resume=resume,
             update=update,
+            max_results=max_results,
         )
 
     finally:
@@ -189,13 +261,16 @@ def pmc_fetch(
 
     # Record search in workspace
     if stats.get("search_error"):
-        raise click.ClickException(stats["search_error"])
+        raise command_error(
+            stats.get("search_error_code") or "network_error", stats["search_error"]
+        )
     if ws:
         cmd = " ".join(sys.argv)
         ws_search_config: dict[str, Any] = {
             "source": "pmc",
             "query": query,
             "config_file": config_file,
+            "max_results": max_results,
         }
         if search_config:
             # So `workspace update` can repeat the search without the file
@@ -226,10 +301,11 @@ def pmc_fetch(
         click.echo(f"Manifest: {out}/manifest.json")
 
     # Create tarball if requested (only if not using workspace)
+    tarball_info = None
     if not ws:
         search_config_dict = search_config.to_dict() if search_config else None
         cmd = f"text-fetch pmc fetch --query '{query or pubmed_query}' --out {out}"
-        handle_tarball_creation(
+        tarball_info = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -243,9 +319,11 @@ def pmc_fetch(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
         )
+    return fetch_result("pmc", stats, caps, output_location(out, ws), tarball_info)
 
 
 @pmc.command(name="sync")
+@agent_command
 @click.option(
     "--storage",
     required=True,
@@ -265,9 +343,10 @@ def pmc_fetch(
 )
 @click.option(
     "--max-files",
-    type=int,
+    type=RESULT_LIMIT,
     default=None,
-    help="Maximum files to download (for testing)",
+    help="Most files to download: a number, or 'all' (or 0) for every "
+    "update (default: all). With --json, --download needs it spelled out.",
 )
 @click.option(
     "--verify",
@@ -280,6 +359,7 @@ def pmc_fetch(
     is_flag=True,
     help="Skip confirmation prompts",
 )
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def pmc_sync(
@@ -290,8 +370,9 @@ def pmc_sync(
     max_files: int | None,
     verify: bool,
     yes: bool,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Check for PMC OA updates (dry-run by default).
 
     Shows what files would be downloaded. Use --download to fetch.
@@ -314,6 +395,14 @@ def pmc_sync(
 
     from ..pmc_oa import PMCOAClient, read_sync_manifest
 
+    # Verifying reads only local files
+    if not verify:
+        require_online(offline)
+        if download:
+            # A script or agent must ask for the whole corpus by name
+            uncapped = ["pmc-oa"] if not max_files and not given(ctx, "max_files") else []
+            require_cap(ctx, uncapped, options=("--max-files",))
+
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
     else:
@@ -321,6 +410,7 @@ def pmc_sync(
 
     # Determine subsets
     subsets = list(subset) if subset else ["oa_comm", "oa_noncomm", "oa_other"]
+    result: dict[str, Any] = {"storage": str(storage), "subsets": subsets}
 
     click.echo(f"Storage directory: {storage}")
     click.echo(f"Subsets: {', '.join(subsets)}")
@@ -333,13 +423,16 @@ def pmc_sync(
             click.echo(f"Last sync: {manifest.last_sync}")
     else:
         click.echo("Local files: 0 (no manifest)")
+    result["local_files"] = len(manifest.entries)
+    result["last_sync"] = manifest.last_sync
 
     with PMCOAClient(storage, subsets=subsets) as client:
         # Handle verification mode
         if verify:
             if not manifest.entries:
                 click.echo("\nNo files to verify. Run import first.")
-                return
+                result["verify"] = None
+                return result
 
             click.echo("\nVerifying local files...")
             with click.progressbar(
@@ -373,15 +466,23 @@ def pmc_sync(
                 if len(results["missing_files"]) > 10:
                     remaining = len(results["missing_files"]) - 10
                     click.echo(f"  ... and {remaining} more")
-            return
+            result["verify"] = {
+                key: results[key]
+                for key in ("total", "verified", "missing", "size_mismatch")
+            }
+            result["verify"]["missing_files"] = [
+                str(f) for f in results["missing_files"][:_MAX_LISTED]
+            ]
+            return result
 
         # Fetch file lists to show stats
         click.echo("\nFetching remote file lists...")
         all_entries = client.get_all_entries()
 
         if not all_entries:
-            click.echo("Error: Could not fetch file lists from PMC")
-            ctx.exit(1)
+            raise command_error(
+                "network_error", "Could not fetch file lists from PMC"
+            )
 
         # Calculate what needs to be downloaded (always incremental if we have
         # files)
@@ -411,24 +512,38 @@ def pmc_sync(
         else:
             click.echo()
 
+        result.update(
+            {
+                "download": download,
+                "remote_files": len(all_entries),
+                "to_download": len(to_download),
+                "estimated_bytes": estimated_size_mb * 1024 * 1024,
+                "max_files": max_files or None,
+                "up_to_date": not to_download,
+            }
+        )
         if not to_download:
             click.echo("\nAlready up to date!")
-            return
+            return result
 
         # If not downloading, show dry-run message
         if not download:
             click.echo("\nRun with --download to fetch updates.")
-            return
+            return result
 
         # Confirmation prompt for large downloads
-        if not yes and len(to_download) > 1000:
-            click.echo(
-                f"\nWarning: This will download {len(to_download):,} files "
-                f"(~{estimated_size_gb:.1f} GB)."
-            )
-            if not click.confirm("Proceed with download?"):
+        if len(to_download) > 1000:
+            if not yes:
+                click.echo(
+                    f"\nWarning: This will download {len(to_download):,} files "
+                    f"(~{estimated_size_gb:.1f} GB)."
+                )
+            if not confirm(
+                f"Proceed with download of {len(to_download):,} files?", yes=yes
+            ):
                 click.echo("Aborted.")
-                ctx.exit(0)
+                result["cancelled"] = True
+                return result
 
         # Progress bar for download
         click.echo()
@@ -455,9 +570,19 @@ def pmc_sync(
         click.echo(f"  Failed: {stats['failed']:,}")
         click.echo(f"  Total bytes: {stats['bytes_downloaded']:,}")
         click.echo(f"  Manifest: {storage}/sync_manifest.json")
+    result.update(
+        {
+            "downloaded": stats["downloaded"],
+            "failed": stats["failed"],
+            "bytes_downloaded": stats["bytes_downloaded"],
+            "manifest": str(Path(storage) / "sync_manifest.json"),
+        }
+    )
+    return result
 
 
 @pmc.command(name="status")
+@agent_command
 @click.option(
     "--storage",
     required=True,
@@ -470,7 +595,7 @@ def pmc_status(
     ctx: click.Context,
     storage: str,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Show status of local PMC OA mirror.
 
     \b
@@ -486,9 +611,22 @@ def pmc_status(
     click.echo("=" * 40)
     click.echo(f"Storage: {status['storage_dir']}")
 
+    result = {
+        key: status.get(key)
+        for key in (
+            "storage_dir",
+            "manifest_exists",
+            "last_sync",
+            "subsets",
+            "subset_counts",
+            "subset_bytes",
+            "total_files",
+            "total_bytes",
+        )
+    }
     if not status["manifest_exists"]:
         click.echo("\nNo manifest found. Run 'pmc import' or 'pmc sync' first.")
-        return
+        return result
 
     if status["last_sync"]:
         last_sync = status["last_sync"][:19].replace("T", " ")
@@ -505,9 +643,11 @@ def pmc_status(
     total_gb = status["total_bytes"] / (1024 * 1024 * 1024)
     click.echo()
     click.echo(f"Total: {status['total_files']:,} files ({total_gb:.1f} GB)")
+    return result
 
 
 @pmc.command(name="import")
+@agent_command
 @click.option(
     "--storage",
     required=True,
@@ -520,14 +660,16 @@ def pmc_status(
     type=click.Choice(["oa_comm", "oa_noncomm", "oa_other"]),
     help="Subset(s) to import (default: all)",
 )
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def pmc_import(
     ctx: click.Context,
     storage: str,
     subset: tuple[str, ...],
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Import existing .tar.gz files into sync manifest.
 
     Scans the storage directory for existing PMC .tar.gz files and
@@ -545,6 +687,9 @@ def pmc_import(
     import logging
 
     from ..pmc_oa import import_existing
+
+    # Matching needs PMC's file lists
+    require_online(offline)
 
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
@@ -598,3 +743,11 @@ def pmc_import(
         if len(results["unmatched_files"]) > 10:
             more = len(results["unmatched_files"]) - 10
             click.echo(f"  ... and {more} more")
+    return {
+        "storage": str(storage),
+        "scanned": results["scanned"],
+        "matched": results["matched"],
+        "unmatched": results["unmatched"],
+        "unmatched_files": [str(f) for f in results["unmatched_files"][:_MAX_LISTED]],
+        "manifest": str(Path(storage) / "sync_manifest.json"),
+    }
