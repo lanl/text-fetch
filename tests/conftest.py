@@ -25,6 +25,120 @@ def windows_rename(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def refuse_paths(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
+    """Refuse to delete, rename or replace the paths a test adds to this set.
+
+    As for a locked file (held open on Windows, ``chflags uchg`` on macOS),
+    an existing path can't be deleted or renamed, and nothing can be renamed
+    to the path, whether or not it exists (a folder that refuses the name).
+    Opening the file still works, as for a file held open on Windows.
+    """
+    refused: set[Path] = set()
+
+    def is_refused(path: str | os.PathLike) -> bool:
+        key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        return key in {os.path.normcase(os.path.abspath(p)) for p in refused}
+
+    def refuse(path: str | os.PathLike) -> None:
+        raise PermissionError(1, "Operation not permitted", os.fspath(path))
+
+    def deleting(real):
+        def delete(path, *args, **kwargs):
+            if is_refused(path) and os.path.lexists(path):
+                refuse(path)
+            return real(path, *args, **kwargs)
+
+        return delete
+
+    def moving(real):
+        def move(src, dst, *args, **kwargs):
+            if (is_refused(src) and os.path.lexists(src)) or is_refused(dst):
+                refuse(src)
+            return real(src, dst, *args, **kwargs)
+
+        return move
+
+    for name in ("unlink", "remove"):
+        monkeypatch.setattr(os, name, deleting(getattr(os, name)))
+    for name in ("replace", "rename"):
+        monkeypatch.setattr(os, name, moving(getattr(os, name)))
+    return refused
+
+
+class ReadOnlyFiles:
+    """Files marked read-only, tracked by identity so the mark survives a rename."""
+
+    def __init__(self) -> None:
+        self._marked: set[tuple[int, int]] = set()
+
+    @staticmethod
+    def _identity(path: str | os.PathLike) -> tuple[int, int] | None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino
+
+    def add(self, path: str | os.PathLike) -> None:
+        identity = self._identity(path)
+        assert identity is not None, path
+        self._marked.add(identity)
+
+    def clear(self) -> None:
+        self._marked.clear()
+
+    def __contains__(self, path: object) -> bool:
+        if not isinstance(path, (str, os.PathLike)):
+            return False
+        return self._identity(path) in self._marked
+
+
+@pytest.fixture
+def read_only_files(monkeypatch: pytest.MonkeyPatch) -> ReadOnlyFiles:
+    """Mark the files a test adds read-only, as Windows does.
+
+    A file with the read-only attribute can be read and renamed, and keeps
+    the attribute under its new name, but can't be deleted, opened for
+    writing, or replaced by a rename.
+    """
+    marked = ReadOnlyFiles()
+
+    def refuse(path: str | os.PathLike) -> None:
+        raise PermissionError(13, "Access is denied", os.fspath(path))
+
+    def deleting(real):
+        def delete(path, *args, **kwargs):
+            if path in marked:
+                refuse(path)
+            return real(path, *args, **kwargs)
+
+        return delete
+
+    def moving(real):
+        def move(src, dst, *args, **kwargs):
+            if dst in marked:
+                refuse(dst)
+            return real(src, dst, *args, **kwargs)
+
+        return move
+
+    def opening(real):
+        def open_for(path, flags, *args, **kwargs):
+            if flags & (os.O_WRONLY | os.O_RDWR) and path in marked:
+                refuse(path)
+            return real(path, flags, *args, **kwargs)
+
+        return open_for
+
+    for name in ("unlink", "remove"):
+        monkeypatch.setattr(os, name, deleting(getattr(os, name)))
+    for name in ("replace", "rename"):
+        monkeypatch.setattr(os, name, moving(getattr(os, name)))
+    monkeypatch.setattr(os, "open", opening(os.open))
+    return marked
+
+
+@pytest.fixture
 def sample_tei_xml() -> str:
     """Minimal TEI XML with bibliographic metadata."""
     return """<?xml version="1.0" encoding="UTF-8"?>

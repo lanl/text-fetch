@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 from xml.etree import ElementTree
@@ -1143,6 +1145,9 @@ class TestEarlierExtractions:
         with self._incomplete(before):
             first = self._run(grobid, tmp_path / "pdfs", rerun_ws, self._dois(before))
         assert first["errors"] == 0
+        assert first["incomplete"] == sum(
+            isinstance(v, tuple) and not v[1] for v in before.values()
+        )
         rerun = self._run(grobid, tmp_path / "pdfs", rerun_ws, after)
 
         fresh_ws = self._workspace(tmp_path / "fresh", pmc_doi)
@@ -1172,7 +1177,8 @@ class TestEarlierExtractions:
 
         def validate(self, jats_xml):
             report = real(self, jats_xml)
-            if any(f"<article-title>{n} " in jats_xml for n in names):
+            # The stylesheet writes namespaced JATS: <j:article-title>.
+            if any(f"article-title>{n} " in jats_xml for n in names):
                 report.status = ValidationStatus.INCOMPLETE
             return report
 
@@ -1563,6 +1569,100 @@ class TestEarlierExtractions:
         fresh_after = {k: v for k, v in after.items() if k not in left_out}
         self._run(grobid, tmp_path / "fresh-pdfs", fresh, fresh_after)
         assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+
+class TestLockedArticles:
+    """A rerun can't move or replace a PDF's locked article (issue #72)."""
+
+    URL = TestEarlierExtractions.URL
+    grobid = TestEarlierExtractions.grobid
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize(
+        "was_valid", [True, False], ids=["valid-to-incomplete", "incomplete-to-valid"]
+    )
+    @pytest.mark.parametrize(
+        "lock",
+        [
+            "locked",
+            pytest.param(
+                "read-only",
+                marks=pytest.mark.skipif(
+                    hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root can write to a read-only file",
+                ),
+            ),
+        ],
+    )
+    def test_locked_article_changing_folder_is_an_error(
+        self, tmp_path, grobid, refuse_paths, was_valid, lock
+    ) -> None:
+        """The PDF is an error and its article stays where it was; later PDFs
+        are saved and the workspace opens. Once unlocked, a rerun moves it.
+        A read-only file (on Windows, one that can be renamed but not
+        deleted) stays where it is, as when it's replaced in its folder."""
+        E = TestEarlierExtractions
+        ws = E._workspace(tmp_path / "ws", "10.1/pmc")
+        first_spec = {"a": ("10.1/a", was_valid)}
+        with E._incomplete(first_spec):
+            first = E._run(grobid, tmp_path / "pdfs", ws, E._dois(first_spec))
+        article = Path(first["results"][0]["jats_path"])
+        saved = article.read_text(encoding="utf-8")
+        if lock == "locked":
+            refuse_paths.add(article)
+        else:
+            os.chmod(article, stat.S_IREAD)
+
+        spec = {"a": ("10.1/a", not was_valid), "b": "10.1/b"}
+        with E._incomplete(spec):
+            result = E._run(
+                grobid, tmp_path / "pdfs", Workspace.load(ws.path), E._dois(spec)
+            )
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert (result["errors"], result["valid"]) == (1, 1)
+        assert records["a"]["notes"][0].startswith("processing_error:")
+        assert records["b"]["jats_path"]
+        assert article.read_text(encoding="utf-8") == saved
+        other = ws.path / ("incomplete" if was_valid else "valid") / article.name
+        assert not other.exists()
+        files, _ = E._corpus(ws.path)
+        assert article.relative_to(ws.path).as_posix() in files
+        assert [p.name for p in ws.path.glob("*/.*")] == []
+
+        refuse_paths.clear()
+        os.chmod(article, stat.S_IREAD | stat.S_IWRITE)
+        with E._incomplete(spec):
+            E._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), E._dois(spec))
+        fresh = E._workspace(tmp_path / "fresh", "10.1/pmc")
+        with E._incomplete(spec):
+            E._run(grobid, tmp_path / "fresh-pdfs", fresh, E._dois(spec))
+        assert E._corpus(ws.path) == E._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_locked_article_changing_folder_without_a_workspace(
+        self, tmp_path, grobid, refuse_paths
+    ) -> None:
+        """Without a workspace, the article stays the only copy, in its old
+        folder, until it can be moved."""
+        E = TestEarlierExtractions
+        out = tmp_path / "out"
+        pdfs = tmp_path / "pdfs"
+        pdfs.mkdir()
+        (pdfs / "a.pdf").write_bytes(b"%PDF-1.4 a")
+        grobid.update(a="10.1/a")
+        first = process_pdf_batch(pdfs, out, None, save_tei=False)
+        article = Path(first["results"][0]["jats_path"])
+        refuse_paths.add(article)
+        with E._incomplete({"a": ("10.1/a", False)}):
+            result = process_pdf_batch(pdfs, out, None, save_tei=False)
+        assert result["errors"] == 1
+        assert sorted(out.glob("*/*.xml")) == [article]
+
+        refuse_paths.clear()
+        with E._incomplete({"a": ("10.1/a", False)}):
+            result = process_pdf_batch(pdfs, out, None, save_tei=False)
+        assert result["incomplete"] == 1
+        assert sorted(out.glob("*/*.xml")) == [out / "incomplete" / article.name]
 
 
 class TestCliPdfBatch:
