@@ -8,7 +8,19 @@ from typing import Any
 import click
 
 from ..config import get_grobid_url
-from ._common import handle_tarball_creation
+from ._agent import (
+    agent_command,
+    command_error,
+    max_results_option,
+    offline_option,
+    require_online,
+)
+from ._common import (
+    fetch_result,
+    handle_tarball_creation,
+    output_location,
+    preview_first,
+)
 
 
 @click.group()
@@ -19,6 +31,7 @@ def arxiv(ctx: click.Context) -> None:
 
 
 @arxiv.command(name="fetch")
+@agent_command
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -30,7 +43,7 @@ def arxiv(ctx: click.Context) -> None:
     multiple=True,
     help="arXiv categories (e.g., q-bio.MN, cs.AI)",
 )
-@click.option("--max-results", default=100, help="Maximum results")
+@max_results_option(100, "preprints")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -49,8 +62,18 @@ def arxiv(ctx: click.Context) -> None:
     help="Update this search by submission date, with a seven-day overlap "
     "(requires workspace)",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show how many preprints match, with samples, and ask before "
+    "downloading anything. With --json, only preview.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, help="Don't ask before fetching after --dry-run"
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def arxiv_fetch(
@@ -64,10 +87,13 @@ def arxiv_fetch(
     grobid_url: str | None,
     resume: bool,
     update: bool,
+    dry_run: bool,
+    yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch preprints from arXiv.
 
     Downloads PDFs and converts to JATS via GROBID.
@@ -87,6 +113,10 @@ def arxiv_fetch(
         text-fetch arxiv fetch --categories q-bio.MN \\
             --workspace ./my-corpus --out ./output
 
+        # Preview the count and samples as JSON; nothing is downloaded
+        text-fetch arxiv fetch --categories q-bio.MN --dry-run --json \\
+            --out ./output
+
         # Resume interrupted fetch
         text-fetch arxiv fetch --categories q-bio.MN --out ./output --resume
 
@@ -100,6 +130,8 @@ def arxiv_fetch(
     from ..arxiv import fetch_arxiv
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
+
+    require_online(offline)
 
     if not config_file and not query and not categories:
         raise click.UsageError(
@@ -119,13 +151,6 @@ def arxiv_fetch(
         logging.basicConfig(level=logging.DEBUG)
         click.echo(f"GROBID URL: {resolved_grobid}")
 
-    # Load or create workspace if specified
-    ws = None
-    if workspace:
-        ws_path = Path(workspace)
-        ws = Workspace.load_or_init(ws_path)
-        if verbose:
-            click.echo(f"Using workspace: {ws_path}")
 
     # Build search config
     search_config = None
@@ -140,6 +165,30 @@ def arxiv_fetch(
     # Show query
     arxiv_query: str | None = search_config.to_arxiv_query() if search_config else query
     click.echo(f"Query: {arxiv_query}")
+
+    caps = {"max_results": max_results or None}
+    if dry_run:
+        from ..preview import preview_arxiv
+
+        ended = preview_first(
+            ctx,
+            "arxiv",
+            lambda: preview_arxiv(arxiv_query or "", max_results=max_results),
+            yes=yes,
+            caps=caps,
+            output=output_location(out, workspace),
+            update=update,
+        )
+        if ended is not None:
+            return ended
+
+    # Load or create workspace if specified
+    ws = None
+    if workspace:
+        ws_path = Path(workspace)
+        ws = Workspace.load_or_init(ws_path)
+        if verbose:
+            click.echo(f"Using workspace: {ws_path}")
 
     # Progress bar
     progress_bar = None
@@ -190,7 +239,7 @@ def arxiv_fetch(
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
     if "search_error" in stats:
-        raise click.ClickException(stats["search_error"])
+        raise command_error("network_error", stats["search_error"])
 
     # Summary
     click.echo("\n" + "=" * 50)
@@ -211,11 +260,12 @@ def arxiv_fetch(
         click.echo(f"\nOutput: {out}/")
 
     # Create tarball if requested (only if not using workspace)
+    tarball_info = None
     if not ws:
         search_config_dict = search_config.to_dict() if search_config else None
         q = query or arxiv_query
         cmd = f"text-fetch arxiv fetch --query '{q}' --out {out}"
-        handle_tarball_creation(
+        tarball_info = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -229,3 +279,4 @@ def arxiv_fetch(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
         )
+    return fetch_result("arxiv", stats, caps, output_location(out, ws), tarball_info)

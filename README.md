@@ -106,6 +106,69 @@ uv run text-fetch pmc fetch --help
 uv run text-fetch workspace update --help
 ```
 
+## Scripts and AI agents
+
+The commands that search, fetch or build a corpus (`fetch`, `corpus import`, `workspace`, `pmc`, `europepmc`, `biorxiv`, `medrxiv`, `arxiv`, `chemrxiv` and `osti`) take these options, so that a script or an AI agent can run them without reading text meant for people:
+
+- `--json` prints the result as one JSON object on stdout when the command finishes. Progress bars and messages for people are left out, and warnings logged along the way are listed in `warnings`. Every result has `schema_version`, `command` and `ok`. With `--json`, a command never prompts.
+- An error is printed as one JSON object on the last line of stderr, with a stable `code` and exit status (see the table below). A fetch that saved some papers before a source failed prints its result on stdout as well, with `"ok": false`.
+- `--dry-run` searches each source and shows how many papers match (`matched`), how many the caps let through (`selected`), whether the caps cut the list (`truncated`), and a few sample titles with their DOIs, PMC IDs and PubMed IDs, before anything is downloaded. Without `--json`, it then asks whether to fetch, and `--yes` fetches without asking. With `--json`, it only previews, even with `--yes`. A Europe PMC citation expansion is previewed in full, and its plan saved, as described under [Unified Multi-Source Fetch](#unified-multi-source-fetch).
+- `--yes` (`-y`) answers yes to every confirmation. Without it, a command run with `--json` that would ask stops with `confirmation_required`.
+- `--max-results N` (or `--max-papers N`) caps how many search results are fetched from each source, and `--max-expansion N` caps a citation expansion; `all` (or `0`) means no cap. `pmc sync --download` takes `--max-files`. With `--json`, a fetch whose search has no cap, from the options, their defaults or the search config, stops with `cap_required` unless the cap is given on the command line, so an agent asks for an unlimited fetch by name with `--max-results all`. A fetch of a list of IDs needs no cap. Results report the caps used in `caps`, and each source's `max_results` and `truncated`.
+- `--offline`, or `TEXT_FETCH_OFFLINE`, `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE` set to `1`, makes a command that needs the network stop at once with `offline_mode`, before it sends any request. `corpus import`, `tarball`, `workspace status`, `workspace build`, `workspace update --dry-run` and `pmc status` work offline.
+
+```bash
+# Preview a search, then fetch at most 50 papers
+uv run text-fetch biorxiv fetch --start-date 2024-01-01 --end-date 2024-01-31 \
+  --max-papers 50 --out ./output --dry-run --json
+uv run text-fetch biorxiv fetch --start-date 2024-01-01 --end-date 2024-01-31 \
+  --max-papers 50 --out ./output --json
+
+# Clear a workspace without a prompt
+uv run text-fetch workspace clear ./my-corpus --yes --json
+```
+
+The preview above prints (on one line):
+
+```json
+{"schema_version": 1, "command": "biorxiv fetch", "ok": true, "dry_run": true,
+ "sources": {"biorxiv": {"source": "biorxiv",
+   "query": {"start_date": "2024-01-01", "end_date": "2024-01-31", "category": null},
+   "matched": 142, "matched_is_estimate": false, "max_results": 50, "selected": 50,
+   "truncated": true,
+   "samples": [{"id": "10.1101/2024.01.15.580001", "title": "...",
+     "doi": "10.1101/2024.01.15.580001", "pmcid": null, "pmid": null,
+     "date": "2024-01-15"}],
+   "notes": []}},
+ "totals": {"matched": 142, "selected": 50, "expanded": 0, "truncated": true,
+   "failed_sources": []},
+ "caps": {"max_results": 50}, "output": {"dir": "./output", "workspace": null},
+ "warnings": []}
+```
+
+and an error looks like this, on stderr:
+
+```json
+{"schema_version": 1, "command": "europepmc fetch", "ok": false,
+ "error": {"code": "cap_required", "message": "No limit on how many papers to fetch (europepmc). ...",
+   "exit_code": 2, "uncapped": ["europepmc"]}}
+```
+
+| Code | Exit status | Meaning |
+|---|---|---|
+| `error` | 1 | Any other failure, such as a source that failed during a fetch |
+| `usage_error` | 2 | A missing or invalid option |
+| `cap_required` | 2 | `--json` fetch without a cap (see above) |
+| `not_found` | 3 | A server answered 404, or a file or folder doesn't exist |
+| `offline_mode` | 4 | The command needs the network, and offline mode is on |
+| `rate_limited` | 5 | A server answered 429 |
+| `auth_required` | 6 | A server answered 401, 403 or 407 |
+| `network_error` | 7 | A search or download failed: no connection, a timeout or a server error |
+| `confirmation_required` | 8 | `--json` without `--yes` where the command would ask |
+| `interrupted` | 130 | Stopped with Ctrl-C |
+
+Without `--json`, errors are printed as text. Usage errors and offline mode exit with the statuses above, and other failures with 1.
+
 ## Commands
 
 ### Show Configuration
@@ -595,7 +658,7 @@ uv run text-fetch fetch --config-file input/hlavacek.json --expand --out ./outpu
 
 The `pmc` and `europepmc` sources need an NCBI email, set with `--email`, `NCBI_EMAIL`, or `text-fetch.toml`.
 
-Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) applies to the `europepmc` source. The other sources are fetched without it. `--dry-run` previews an expansion before anything is downloaded, so it needs expansion turned on, by one of those flags or the config, and `europepmc` as the only source. Answering `y` to the preview fetches the papers it listed, without searching or expanding again.
+Citation expansion (`--expand`, `--expand-references`, `--expand-citations`) applies to the `europepmc` source. The other sources are fetched without it. `--dry-run` searches every source and shows how many papers match and how many will be fetched, with samples, before anything is downloaded (see [Scripts and AI agents](#scripts-and-ai-agents)). With an expansion, it also finds the references and citations of the Europe PMC results and saves the plan. Answering `y` to the preview, or passing `--yes`, fetches what it listed, without searching or expanding again. With `--update`, the counts are for the whole search; only the papers new since the last fetch are downloaded. `--dry-run` can't be used with `--from-plan`, which shows the plan and asks before fetching.
 
 An expansion saves its plan, the PMC IDs of the seed and expanded papers, to `.expansion_plan.json` at the top of the output directory or workspace before downloading. If the fetch is interrupted, run the same command with `--resume`: it fetches the saved plan, if it was made for the same search and expansion settings, and skips the papers already saved. Once every paper in the plan is saved, the plan records `fetched_at` and `--resume` searches and expands again. Until then, `--resume` keeps retrying the papers that failed, such as ones whose full text NCBI doesn't have; run without `--resume` to search and expand again. `--from-plan` with `--resume` resumes a plan you name.
 

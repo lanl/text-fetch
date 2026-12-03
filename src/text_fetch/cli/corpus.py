@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import click
+
+from ._agent import agent_command
+
+if TYPE_CHECKING:
+    from ..corpus import CorpusImportResult
+
+# Skipped and failed files listed in a JSON result, at most
+_MAX_ISSUES = 100
 
 
 @click.group()
@@ -13,6 +22,7 @@ def corpus() -> None:
 
 
 @corpus.command("import")
+@agent_command
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--out",
@@ -162,8 +172,12 @@ def corpus_import(
     ocr_mode: str | None,
     ocr_engine: str | None,
     strict: bool,
-) -> None:
-    """Convert a Markdown, TXT, or PDF file or recursively import a directory."""
+) -> dict[str, Any]:
+    """Convert a Markdown, TXT, or PDF file or recursively import a directory.
+
+    Works offline: nothing is fetched from the network, except from a
+    GROBID service with --pdf-backend grobid.
+    """
     from ..config import (
         get_docling_device,
         get_docling_model,
@@ -246,3 +260,47 @@ def corpus_import(
 
     target = out if out is not None else out_dir
     click.echo(result.format_summary(target=target))
+    return _json_result(source, result)
+
+
+def _json_result(source: Path, result: CorpusImportResult) -> dict[str, Any]:
+    """The JSON result of an import, with at most _MAX_ISSUES files listed."""
+    issues = [
+        {
+            "path": o.relative.as_posix(),
+            "status": o.status,
+            "reason": o.reason,
+            "detail": o.detail,
+        }
+        for o in result.outcomes
+        if o.status in ("skipped", "failed")
+    ]
+    skipped_ocr = [
+        {"path": o.relative.as_posix(), "pages": list(o.skipped_ocr_pages)}
+        for o in result.outcomes
+        if o.status == "imported" and o.skipped_ocr_pages
+    ]
+    return {
+        "source": str(source),
+        "imported": result.imported,
+        "skipped": result.skipped,
+        "failed": result.failed,
+        "outputs": [str(path) for path in result.outputs],
+        "manifest": str(result.manifest) if result.manifest else None,
+        "rank": result.rank,
+        "world_size": result.world_size,
+        "discovered": result.total_discovered,
+        "assigned": result.assigned,
+        "pdf": {
+            "imported": result.pdf_imported,
+            "digital": result.pdf_digital,
+            "with_ocr": result.pdf_with_ocr,
+            "docling": result.pdf_docling,
+            "grobid": result.pdf_grobid,
+            "ocr_pages": result.ocrd_pages,
+            "ocr_engines": list(result.ocr_engines_used),
+        },
+        "issues": issues[:_MAX_ISSUES],
+        "issues_omitted": max(0, len(issues) - _MAX_ISSUES),
+        "skipped_ocr_pages": skipped_ocr[:_MAX_ISSUES],
+    }

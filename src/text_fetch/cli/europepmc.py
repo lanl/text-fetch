@@ -5,11 +5,33 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 
-from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
+from ._agent import (
+    RESULT_LIMIT,
+    agent_command,
+    command_error,
+    confirm,
+    given,
+    is_json,
+    max_results_option,
+    offline_option,
+    require_cap,
+    require_online,
+)
+from ._common import (
+    NCBI_EMAIL_HINT,
+    UPDATE_NOTE,
+    dry_run_result,
+    expansion_preview,
+    handle_tarball_creation,
+    output_location,
+    preview_error,
+    show_previews,
+    source_result,
+)
 
 if TYPE_CHECKING:
     from ..fetch import ExpansionPlan
@@ -41,6 +63,7 @@ def europepmc(ctx: click.Context) -> None:
 
 
 @europepmc.command(name="fetch")
+@agent_command
 @click.option("--query", help="Raw Lucene query string")
 @click.option("--author", help="Author name")
 @click.option("--keyword", multiple=True, help="Keywords to search")
@@ -52,12 +75,7 @@ def europepmc(ctx: click.Context) -> None:
     callback=_validate_pmcids,
     help="Specific PMC IDs to fetch",
 )
-@click.option(
-    "--max-results",
-    default=None,
-    type=click.IntRange(min=0),
-    help="Maximum results (default: unlimited)",
-)
+@max_results_option(None, "search results", default_text="no limit")
 @click.option("--include-non-oa", is_flag=True, help="Include non-open-access")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
@@ -111,29 +129,33 @@ def europepmc(ctx: click.Context) -> None:
 )
 @click.option(
     "--expansion-depth",
-    type=int,
+    type=click.IntRange(min=1),
     default=1,
     help="Expansion depth / hops (default: 1)",
 )
 @click.option(
     "--max-expansion",
-    type=int,
+    type=RESULT_LIMIT,
     default=0,
-    help="Max expanded papers (0=unlimited, default: 0)",
+    help="Max expanded papers: a number, or 'all' or 0 for unlimited "
+    "(default: unlimited)",
 )
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="Preview expansion stats, prompt before proceeding",
+    help="Search, and expand if asked, then show how many papers match, with "
+    "samples, and ask before downloading anything. An expansion's plan is "
+    "saved and fetched as shown. With --json, only preview.",
 )
 @click.option(
     "--yes",
     "-y",
     is_flag=True,
-    help="Auto-confirm dry-run prompt",
+    help="Don't ask before fetching after --dry-run",
 )
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def europepmc_fetch(
@@ -161,8 +183,9 @@ def europepmc_fetch(
     yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch articles from Europe PMC with optional citation expansion.
 
     Downloads native JATS XML (no GROBID required).
@@ -193,9 +216,13 @@ def europepmc_fetch(
         text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
             --expand --email your@email.com --out ./output
 
-        # Preview expansion (dry-run)
+        # Preview the search and expansion, then ask before fetching
         text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
             --expand --dry-run --email your@email.com --out ./output
+
+        # Preview as JSON for a script or agent; nothing is downloaded
+        text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
+            --dry-run --json --email your@email.com --out ./output
 
         # Custom expansion options
         text-fetch europepmc fetch --keyword "ebolavirus vaccine" \\
@@ -216,8 +243,11 @@ def europepmc_fetch(
     from ..config import get_ncbi_api_key, get_setting, load_config
     from ..europepmc import EuropePMCClient, fetch_europepmc
     from ..fetch import _handle_europepmc_expansion
+    from ..preview import preview_europepmc
     from ..query import SearchConfig
     from ..workspace import Workspace
+
+    require_online(offline)
 
     # Validate update flag
     if update and not workspace:
@@ -240,21 +270,64 @@ def europepmc_fetch(
     # Resolve expansion flags
     do_expand_refs = expand_references or expand
     do_expand_cites = expand_citations or expand
+    has_expansion = do_expand_refs or do_expand_cites
 
     # Resolve max_expansion (0 means unlimited)
     effective_max_expansion = max_expansion if max_expansion > 0 else None
+    seed_ids = list(dict.fromkeys(normalize_pmcid(i) for i in pmcid)) or None
+    caps = {
+        "max_results": None if seed_ids else max_results or None,
+        "max_expansion": effective_max_expansion if has_expansion else None,
+    }
 
-    # Load or create workspace if specified
-    ws = None
-    if workspace:
-        ws_path = Path(workspace)
-        ws = Workspace.load_or_init(ws_path)
-        if verbose:
-            click.echo(f"Using workspace: {ws_path}")
+    # A script or agent must ask for an unlimited fetch by name
+    if not dry_run:
+        uncapped = []
+        if not seed_ids and not max_results and not given(ctx, "max_results"):
+            uncapped.append("europepmc")
+        if (
+            has_expansion
+            and effective_max_expansion is None
+            and not given(ctx, "max_expansion")
+        ):
+            uncapped.append("expansion")
+        require_cap(
+            ctx,
+            uncapped,
+            options=("--max-results", "--max-expansion")
+            if has_expansion
+            else ("--max-results",),
+        )
+
+    # The expansion's seed search
+    seed_query = "" if seed_ids else query
+    if seed_query is None:
+        seed_query = EuropePMCClient.build_query(
+            author=author,
+            keywords=list(keyword),
+            date_from=date_from,
+            date_to=date_to,
+            open_access_only=not include_non_oa,
+        )
+
+    # Load or create workspace if specified. A dry run without expansion
+    # loads it only to fetch.
+    ws: Workspace | None = None
+
+    def open_workspace() -> Workspace | None:
+        nonlocal ws
+        if workspace and ws is None:
+            ws_path = Path(workspace)
+            ws = Workspace.load_or_init(ws_path)
+            if verbose:
+                click.echo(f"Using workspace: {ws_path}")
+        return ws
+
     start = time.monotonic()
-    expansion = {}
+    expansion: dict[str, Any] = {}
     expanded = False
     download_label = "Downloading seeds"
+    plan: ExpansionPlan | None = None  # An expansion previewed by --dry-run
     with ExitStack() as bars:
         progress_bar = None
         phase = ""
@@ -280,54 +353,98 @@ def europepmc_fetch(
             else:
                 download_progress(article, current, total)
 
-        def confirm(plan: ExpansionPlan) -> bool:
+        def report(plan: ExpansionPlan) -> bool:
             nonlocal expanded, download_label
             bars.close()
             download_label = "Downloading expanded papers"
             if not plan.seed_pmcids:
                 click.echo("No seed papers with a PMCID available for expansion.")
                 return True
-            if dry_run:
-                _display_expansion_report(plan)
-                if not yes and not click.confirm("\nContinue with expansion?"):
-                    click.echo("Expansion cancelled.")
-                    return False
             expanded = True
             _report_expansion(plan, Path(out))
             return True
 
-        if do_expand_refs or do_expand_cites:
-            seed_ids = list(dict.fromkeys(normalize_pmcid(i) for i in pmcid)) or None
-            seed_query = "" if seed_ids else query
-            if seed_query is None:
-                seed_query = EuropePMCClient.build_query(
-                    author=author,
-                    keywords=list(keyword),
-                    date_from=date_from,
-                    date_to=date_to,
-                    open_access_only=not include_non_oa,
+        def expand_and_fetch(
+            dry: bool, expansion_plan: ExpansionPlan | None = None
+        ) -> dict[str, Any]:
+            return _handle_europepmc_expansion(
+                config=SearchConfig(max_results_per_source=max_results or 0),
+                seed_query=seed_query,
+                seed_pmcids=seed_ids,
+                output_dir=Path(out),
+                plan_dir=ws.path if ws else Path(out),
+                workspace=ws,
+                email=resolved_email,
+                api_key=resolved_api_key,
+                expand_references=do_expand_refs,
+                expand_citations=do_expand_cites,
+                expansion_depth=expansion_depth,
+                max_expansion=effective_max_expansion,
+                dry_run=dry,
+                verbose=verbose,
+                progress_callback=plan_progress,
+                resume=resume,
+                update=update,
+                expansion_plan=expansion_plan,
+                confirm_expansion=None if dry else report,
+            )
+
+        # Dry run: search, and expand in full, saving the plan. Nothing is
+        # downloaded.
+        if dry_run:
+            if has_expansion:
+                open_workspace()
+                try:
+                    preview_stats = expand_and_fetch(dry=True)
+                    bars.close()
+                    plan = preview_stats["expansion_plan"]
+                    preview = expansion_preview(preview_stats, max_results)
+                except (requests.RequestException, ValueError) as exc:
+                    preview = preview_error("europepmc", exc)
+            else:
+                try:
+                    preview = preview_europepmc(
+                        None
+                        if seed_ids
+                        else _search_query(
+                            query,
+                            author,
+                            list(keyword),
+                            date_from,
+                            date_to,
+                            include_non_oa,
+                        ),
+                        pmcids=seed_ids,
+                        max_results=max_results,
+                    )
+                    if update:
+                        preview["notes"].append(UPDATE_NOTE)
+                except (requests.RequestException, ValueError) as exc:
+                    preview = preview_error("europepmc", exc)
+            previews = {"europepmc": preview}
+            if is_json(ctx):
+                return {
+                    **dry_run_result(previews),
+                    "caps": caps,
+                    "output": output_location(out, ws),
+                }
+            show_previews(previews)
+            if plan is not None:
+                _display_expansion_report(plan)
+            if preview.get("error"):
+                raise command_error(
+                    preview["error"]["code"],
+                    f"Search failed: {preview['error']['message']}",
                 )
+            if not confirm("\nContinue with fetch?", yes=yes):
+                click.echo("Fetch cancelled.")
+                return None
+            click.echo("\nProceeding with fetch...")
+
+        open_workspace()
+        if has_expansion:
             try:
-                expansion = _handle_europepmc_expansion(
-                    config=SearchConfig(max_results_per_source=max_results or 0),
-                    seed_query=seed_query,
-                    seed_pmcids=seed_ids,
-                    output_dir=Path(out),
-                    plan_dir=ws.path if ws else Path(out),
-                    workspace=ws,
-                    email=resolved_email,
-                    api_key=resolved_api_key,
-                    expand_references=do_expand_refs,
-                    expand_citations=do_expand_cites,
-                    expansion_depth=expansion_depth,
-                    max_expansion=effective_max_expansion,
-                    dry_run=False,
-                    verbose=verbose,
-                    progress_callback=plan_progress,
-                    resume=resume,
-                    update=update,
-                    confirm_expansion=confirm,
-                )
+                expansion = expand_and_fetch(dry=False, expansion_plan=plan)
             except requests.RequestException as exc:
                 raise click.ClickException(str(exc)) from exc
             if expansion.get("plan_reused"):
@@ -373,7 +490,7 @@ def europepmc_fetch(
                 api_key=resolved_api_key,
             )
         if stats.get("search_error"):
-            raise click.ClickException(stats["search_error"])
+            raise command_error("network_error", stats["search_error"])
 
     click.echo("\nSEED PAPERS")
     click.echo(f"Query matched: {stats['articles_found']} articles")
@@ -438,11 +555,31 @@ def europepmc_fetch(
     else:
         click.echo(f"\nOutput: {out}/valid/")
 
+    result: dict[str, Any] = {
+        "dry_run": False,
+        "sources": {
+            "europepmc": source_result("europepmc", stats, caps["max_results"])
+        },
+        "expansion": None,
+        "caps": caps,
+        "output": output_location(out, ws),
+        "tarball": None,
+    }
+    if has_expansion:
+        result["expansion"] = {
+            "expanded": expanded,
+            "fetched": stats["expanded_fetched"],
+            "valid": stats["expanded_valid"],
+            "errors": stats["expanded_errors"],
+            "duplicates_skipped": stats["expanded_duplicates"],
+            "plan_reused": expansion.get("plan_reused"),
+        }
+
     # Create tarball if requested
     if not ws:
         auth = author or ""
         cmd = f"text-fetch europepmc fetch --author '{auth}' --out {out}"
-        handle_tarball_creation(
+        result["tarball"] = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -456,6 +593,30 @@ def europepmc_fetch(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
+    return result
+
+
+def _search_query(
+    query: str | None,
+    author: str | None,
+    keywords: list[str],
+    date_from: str | None,
+    date_to: str | None,
+    include_non_oa: bool,
+) -> str:
+    """The query ``fetch_europepmc`` searches, without an update's filter."""
+    from ..europepmc import EuropePMCClient
+
+    if query is not None:
+        return query
+    return EuropePMCClient.build_query(
+        author=author,
+        keywords=keywords or None,
+        date_from=date_from,
+        date_to=date_to,
+        open_access_only=not include_non_oa,
+        has_full_text=True,
+    )
 
 
 def _format_duration(seconds: float) -> str:

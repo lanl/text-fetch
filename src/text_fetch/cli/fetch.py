@@ -3,18 +3,43 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
-from ._common import NCBI_EMAIL_HINT, handle_tarball_creation
+from ._agent import (
+    RESULT_LIMIT,
+    agent_command,
+    confirm,
+    failure,
+    given,
+    is_json,
+    max_results_option,
+    offline_option,
+    require_cap,
+    require_online,
+)
+from ._common import (
+    NCBI_EMAIL_HINT,
+    UPDATE_NOTE,
+    dry_run_result,
+    expansion_preview,
+    handle_tarball_creation,
+    output_location,
+    preview_error,
+    show_previews,
+    source_result,
+)
 
 if TYPE_CHECKING:
     from click._termui_impl import ProgressBar
 
+    from ..query import SearchConfig
+
 
 @click.command(name="fetch")
+@agent_command
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -39,11 +64,7 @@ if TYPE_CHECKING:
     help="Comma-separated sources to use (overrides config)",
 )
 @click.option("--no-dedupe", is_flag=True, help="Disable DOI deduplication")
-@click.option(
-    "--max-results",
-    help="Override all configured source limits (nonnegative integer or 'all', "
-    "0 means unlimited). Without a configured limit, fetch all matches.",
-)
+@max_results_option(None, "results per source; overrides the config's limits")
 @click.option(
     "--resume",
     is_flag=True,
@@ -87,22 +108,24 @@ if TYPE_CHECKING:
 )
 @click.option(
     "--max-expansion",
+    type=RESULT_LIMIT,
     default=None,
-    help="Max expanded papers (number or 'all' for unlimited). Overrides "
+    help="Max expanded papers (number, or 'all' or 0 for unlimited). Overrides "
     "max_expansion in the config (default: unlimited).",
 )
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="Preview a Europe PMC expansion and save its plan, then prompt before "
-    "fetching. Needs expansion (a flag or the config) and europepmc as the only "
-    "source.",
+    help="Search each source and show how many papers match, with samples, "
+    "before anything is downloaded; then ask before fetching. A Europe PMC "
+    "expansion is previewed in full and its plan saved. With --json, only "
+    "preview.",
 )
 @click.option(
     "--yes",
     "-y",
     is_flag=True,
-    help="Auto-confirm dry-run prompt",
+    help="Don't ask before fetching (after --dry-run or with --from-plan)",
 )
 @click.option(
     "--from-plan",
@@ -116,6 +139,7 @@ if TYPE_CHECKING:
     help="Archive valid and incomplete articles, then remove verified raw XML files",
 )
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def unified_fetch_cmd(
@@ -129,7 +153,7 @@ def unified_fetch_cmd(
     grobid_url: str | None,
     sources: str | None,
     no_dedupe: bool,
-    max_results: str | None,
+    max_results: int | None,
     resume: bool,
     update: bool,
     expand_references: bool,
@@ -137,15 +161,16 @@ def unified_fetch_cmd(
     expand: bool,
     no_expand: bool,
     expansion_depth: int | None,
-    max_expansion: str | None,
+    max_expansion: int | None,
     dry_run: bool,
     yes: bool,
     from_plan: str | None,
     tarball: bool,
     tarball_only: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch articles from multiple sources using unified config.
 
     \b
@@ -174,9 +199,12 @@ def unified_fetch_cmd(
         # Update mode: fetch only new papers since last fetch
         text-fetch fetch --config-file search.json --workspace ./corpus --update
 
-        # Preview expansion (dry-run)
-        text-fetch fetch --config-file ebola.json --sources europepmc \\
-            --expand --dry-run --out ./output
+        # Preview how many papers each source would fetch (dry-run)
+        text-fetch fetch --config-file search.json --dry-run --out ./output
+
+        # Preview as JSON for a script or agent; nothing is downloaded
+        text-fetch fetch --config-file search.json --dry-run --json \\
+            --out ./output
 
         # Fetch with citation expansion (europepmc only)
         text-fetch fetch --config-file ebola.json --sources europepmc \\
@@ -187,15 +215,20 @@ def unified_fetch_cmd(
             --expand-references --expansion-depth 2 --out ./output
     """
     import contextlib
+    import copy
     import logging
     import sys
+    from xml.etree import ElementTree
 
     import requests
 
     from ..common import extract_search_config_from_tarball
     from ..fetch import unified_fetch
+    from ..ncbi import NCBIError
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
+
+    require_online(offline)
 
     # Handle --from-plan mode (different validation)
     if from_plan:
@@ -205,7 +238,7 @@ def unified_fetch_cmd(
                 "before fetching; leave out --yes to be asked before it starts."
             )
         # Load plan and run fetch directly
-        _handle_from_plan(
+        return _handle_from_plan(
             from_plan=from_plan,
             out=out,
             workspace=workspace,
@@ -220,7 +253,6 @@ def unified_fetch_cmd(
             yes=yes,
             ctx=ctx,
         )
-        return
 
     # Validate options for normal mode
     if not config_file and not from_tarball:
@@ -273,18 +305,9 @@ def unified_fetch_cmd(
     if sources:
         search_config.sources = [s.strip() for s in sources.split(",")]
 
-    # Override max_results if specified
+    # Override max_results if specified (0 means unlimited)
     if max_results is not None:
-        try:
-            limit = 0 if max_results.lower() == "all" else int(max_results)
-            if limit < 0:
-                raise ValueError
-        except ValueError:
-            raise click.BadParameter(
-                "use a nonnegative integer or 'all' for unlimited",
-                param_hint="--max-results",
-            ) from None
-        search_config.max_results_per_source = limit
+        search_config.max_results_per_source = max_results
         for options in search_config.source_options.values():
             options.max_results = None
 
@@ -311,20 +334,11 @@ def unified_fetch_cmd(
     if expansion_depth is not None:
         search_config.expansion_depth = expansion_depth
     if max_expansion is not None:
-        search_config.max_expansion = _parse_max_expansion(max_expansion)
+        search_config.max_expansion = max_expansion or None
     do_expand_refs = search_config.expand_references
     do_expand_cites = search_config.expand_citations
     has_expansion = do_expand_refs or do_expand_cites
-
-    # A dry run can only preview a Europe PMC expansion; refuse anything
-    # else rather than download without a preview
-    if dry_run and not (has_expansion and set(effective_sources) == {"europepmc"}):
-        raise click.UsageError(
-            "--dry-run previews citation expansion, which only Europe PMC "
-            "supports. Use it with --expand, --expand-references, "
-            "--expand-citations or expansion turned on in the config, and "
-            "with europepmc as the only source."
-        )
+    expands = has_expansion and "europepmc" in effective_sources
 
     # PMC and Europe PMC both download full text from NCBI
     if {"pmc", "europepmc"} & set(effective_sources) and not resolved_email:
@@ -332,6 +346,16 @@ def unified_fetch_cmd(
             "NCBI email required for the pmc and europepmc sources, which "
             f"download full text from NCBI. {NCBI_EMAIL_HINT}"
         )
+
+    # A script or agent must ask for an unlimited fetch by name
+    caps = _caps(search_config, effective_sources, expands)
+    if not dry_run:
+        uncapped = []
+        if not given(ctx, "max_results"):
+            uncapped += [s for s, cap in caps["max_results"].items() if cap is None]
+        if expands and caps["max_expansion"] is None and not given(ctx, "max_expansion"):
+            uncapped.append("expansion")
+        require_cap(ctx, uncapped, options=("--max-results", "--max-expansion"))
 
     # Load or create workspace if specified (after the checks above, so a
     # rejected command doesn't create one)
@@ -371,8 +395,8 @@ def unified_fetch_cmd(
         )
         max_exp_display = search_config.max_expansion or "all"
         click.echo(f"Max expansion: {max_exp_display}")
-        if dry_run:
-            click.echo("Mode: DRY-RUN (preview only)")
+    if dry_run:
+        click.echo("Mode: DRY-RUN (preview only)")
     click.echo()
 
     # Progress tracking
@@ -437,6 +461,85 @@ def unified_fetch_cmd(
                 progress_bar[0].length = total
             progress_bar[0].update(1)
 
+    def close_progress() -> None:
+        if progress_bar[0] is not None:
+            progress_bar[0].__exit__(None, None, None)
+            progress_bar[0] = None
+        current_phase[0] = ""
+
+    # Dry run: search each source, and expand a Europe PMC expansion in
+    # full, saving its plan. Nothing is downloaded.
+    expansion_plan = None
+    if dry_run:
+        previews: dict[str, dict[str, Any]] = {}
+        expansion_stats = None
+        for source in effective_sources:
+            try:
+                if source == "europepmc" and has_expansion:
+                    epmc_config = copy.copy(search_config)
+                    epmc_config.sources = ["europepmc"]
+                    try:
+                        expansion_stats = unified_fetch(
+                            config=epmc_config,
+                            output_dir=out,
+                            workspace=ws,
+                            email=resolved_email,
+                            api_key=resolved_api_key,
+                            grobid_url=resolved_grobid,
+                            verbose=verbose,
+                            progress_callback=progress_callback,
+                            resume=resume,
+                            update=update,
+                            dry_run=True,
+                        )
+                    finally:
+                        close_progress()
+                    previews[source] = expansion_preview(
+                        expansion_stats["expansion_result"],
+                        search_config.result_limit(source),
+                    )
+                else:
+                    previews[source] = _preview_source(
+                        source, search_config, resolved_email, resolved_api_key
+                    )
+                    if update:
+                        previews[source]["notes"].append(UPDATE_NOTE)
+            except (
+                requests.RequestException,
+                NCBIError,
+                ElementTree.ParseError,
+                ValueError,
+                OSError,
+            ) as exc:
+                previews[source] = preview_error(source, exc)
+
+        if is_json(ctx):
+            return {
+                **dry_run_result(previews),
+                "caps": caps,
+                "output": output_location(out, ws),
+            }
+
+        show_previews(previews)
+        if expansion_stats is not None:
+            _display_dry_run_report(
+                expansion_stats,
+                output_dir=out,
+                email_configured=bool(resolved_email),
+                api_key_configured=bool(resolved_api_key),
+            )
+        failed = {s: p["error"] for s, p in previews.items() if p.get("error")}
+        if failed:
+            message = "; ".join(f"{s}: {e['message']}" for s, e in failed.items())
+            raise click.ClickException(f"Search failed for {message}")
+        if not confirm("\nContinue with fetch?", yes=yes):
+            click.echo("Fetch cancelled.")
+            return None
+        # Fetch the plan just shown, without searching and expanding again
+        click.echo("\nProceeding with fetch...")
+        if expansion_stats is not None:
+            expansion_plan = expansion_stats["expansion_result"]["expansion_plan"]
+
     try:
         stats = unified_fetch(
             config=search_config,
@@ -449,45 +552,10 @@ def unified_fetch_cmd(
             progress_callback=progress_callback,
             resume=resume,
             update=update,
-            dry_run=dry_run,
+            expansion_plan=expansion_plan,
         )
-    except requests.RequestException as exc:
-        # Only a dry run raises here; a fetch records each failed source
-        raise click.ClickException(str(exc)) from exc
     finally:
-        if progress_bar[0] is not None:
-            progress_bar[0].__exit__(None, None, None)
-
-    # Handle dry-run output
-    if stats.get("dry_run"):
-        _display_dry_run_report(
-            stats,
-            output_dir=out,
-            email_configured=bool(resolved_email),
-            api_key_configured=bool(resolved_api_key),
-        )
-        if not yes and not click.confirm("\nContinue with fetch?"):
-            click.echo("Fetch cancelled.")
-            return
-        # Fetch the plan just shown, without searching and expanding again
-        click.echo("\nProceeding with fetch...")
-        try:
-            stats = unified_fetch(
-                config=search_config,
-                output_dir=out,
-                workspace=ws,
-                email=resolved_email,
-                api_key=resolved_api_key,
-                grobid_url=resolved_grobid,
-                verbose=verbose,
-                progress_callback=progress_callback,
-                resume=resume,
-                update=update,
-                expansion_plan=stats["expansion_result"]["expansion_plan"],
-            )
-        finally:
-            if progress_bar[0] is not None:
-                progress_bar[0].__exit__(None, None, None)
+        close_progress()
 
     # Record search in workspace
     if ws:
@@ -561,6 +629,32 @@ def unified_fetch_cmd(
     else:
         click.echo(f"\nOutput: {out}/")
 
+    result: dict[str, Any] = {
+        "dry_run": False,
+        "sources": {
+            source: source_result(
+                source, source_stats, search_config.result_limit(source)
+            )
+            for source, source_stats in source_results.items()
+        },
+        "totals": {
+            "fetched": stats["total_fetched"],
+            "valid": stats["total_valid"],
+            "incomplete": stats["total_incomplete"],
+            "errors": stats.get("total_errors", 0),
+            "duplicates_removed": stats.get("duplicates_removed", 0),
+            "duplicates_skipped": stats.get("duplicates_skipped", 0),
+        },
+        "expansion": stats.get("expansion"),
+        "caps": caps,
+        "output": output_location(out, ws),
+        "tarball": None,
+    }
+    failed_sources = [
+        s for s, st in source_results.items() if st.get("search_error") or st.get("error")
+    ]
+    failed_message = f"Sources failed: {', '.join(failed_sources)}"
+
     # Create tarball if requested (only if not using workspace)
     effective_tarball = tarball or tarball_only
     if not ws and effective_tarball:
@@ -568,6 +662,8 @@ def unified_fetch_cmd(
             s.get("search_error") or s.get("error") for s in source_results.values()
         ):
             click.echo("Skipping archive creation because all sources failed.")
+            if is_json(ctx):
+                return {**result, **failure("error", failed_message)}
             ctx.exit(1)
 
         # Older expansion runs stored articles in top-level valid/ and incomplete/.
@@ -577,7 +673,7 @@ def unified_fetch_cmd(
             else effective_sources
         )
         cmd = f"text-fetch fetch --config-file {config_source} --out {out}"
-        handle_tarball_creation(
+        result["tarball"] = handle_tarball_creation(
             output_dir=out,
             tarball=True,
             tarball_name=tarball_name,
@@ -594,7 +690,28 @@ def unified_fetch_cmd(
         )
 
     if source_failed:
+        if is_json(ctx):
+            return {**result, **failure("error", failed_message)}
         ctx.exit(1)
+    return result
+
+
+def _caps(
+    config: SearchConfig, sources: list[str], expands: bool
+) -> dict[str, Any]:
+    """The caps a fetch runs with, None meaning no cap."""
+    return {
+        "max_results": {s: config.result_limit(s) or None for s in sources},
+        "max_expansion": (config.max_expansion or None) if expands else None,
+    }
+
+
+def _preview_source(
+    source: str, config: SearchConfig, email: str | None, api_key: str | None
+) -> dict[str, Any]:
+    from ..preview import preview_source
+
+    return preview_source(source, config, email=email, api_key=api_key)
 
 
 def _display_dry_run_report(
@@ -760,27 +877,13 @@ def _display_dry_run_report(
     click.echo("\n" + "=" * 60)
 
 
-def _parse_max_expansion(value: str) -> int | None:
-    """Parse --max-expansion: a number, or 'all' for unlimited (None)."""
-    if value.lower() == "all":
-        return None
-    try:
-        limit = int(value)
-    except ValueError:
-        raise click.UsageError(
-            f"Invalid --max-expansion value: {value}. "
-            "Use a number or 'all' for unlimited."
-        ) from None
-    return limit if limit > 0 else None
-
-
 def _handle_from_plan(
     from_plan: str,
     out: str,
     workspace: str | None,
     email: str | None,
     api_key: str | None,
-    max_expansion: str | None,
+    max_expansion: int | None,
     resume: bool,
     tarball: bool,
     tarball_only: bool,
@@ -788,7 +891,7 @@ def _handle_from_plan(
     verbose: bool,
     yes: bool,
     ctx: click.Context,
-) -> None:
+) -> dict[str, Any] | None:
     """Handle fetch from saved expansion plan."""
     import contextlib
     import logging
@@ -858,9 +961,7 @@ def _handle_from_plan(
     orig_max = exp_cfg.get("max_expansion")
     click.echo(f"  Max expansion: {orig_max if orig_max else 'all'}")
 
-    effective_max = (
-        _parse_max_expansion(max_expansion) if max_expansion is not None else None
-    )
+    effective_max = max_expansion or None
 
     # Show override if specified
     if effective_max and effective_max < len(plan.expanded_pmcids):
@@ -875,9 +976,9 @@ def _handle_from_plan(
     click.echo(f"Output directory: {out}")
 
     # Confirm unless --yes
-    if not yes and not click.confirm("Proceed with fetch?"):
+    if not confirm("Proceed with fetch?", yes=yes):
         click.echo("Cancelled.")
-        return
+        return None
 
     resolved_api_key = get_ncbi_api_key(cli_value=api_key, config=app_config)
 
@@ -948,9 +1049,29 @@ def _handle_from_plan(
     else:
         click.echo(f"\nOutput: {out}/")
 
+    result: dict[str, Any] = {
+        "dry_run": False,
+        "plan": {
+            "path": str(plan_path),
+            "seed_papers": len(plan.seed_pmcids),
+            "expanded_papers": len(plan.expanded_pmcids),
+            "max_expansion": effective_max,
+        },
+        "sources": {"europepmc": source_result("europepmc", stats, None)},
+        "totals": {
+            "fetched": stats["total_fetched"],
+            "valid": stats["total_valid"],
+            "incomplete": stats.get("total_incomplete", 0),
+            "errors": stats.get("total_errors", 0),
+            "duplicates_skipped": stats.get("duplicates_skipped", 0),
+        },
+        "output": output_location(out, ws),
+        "tarball": None,
+    }
+
     # Create tarball if requested (only if not using workspace)
     if not ws and (tarball or tarball_only):
-        handle_tarball_creation(
+        result["tarball"] = handle_tarball_creation(
             output_dir=out,
             tarball=True,
             tarball_name=tarball_name,
@@ -965,3 +1086,4 @@ def _handle_from_plan(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
+    return result

@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
 from ..config import get_grobid_url
-from ._common import handle_tarball_creation
+from ._agent import (
+    agent_command,
+    command_error,
+    failure,
+    is_json,
+    max_results_option,
+    offline_option,
+    require_online,
+)
+from ._common import (
+    fetch_result,
+    handle_tarball_creation,
+    output_location,
+    preview_first,
+)
 
 
 @click.group()
@@ -18,6 +33,7 @@ def osti(ctx: click.Context) -> None:
 
 
 @osti.command(name="fetch")
+@agent_command
 @click.option(
     "--query",
     help="Search terms; AND, OR, quotes and parentheses work",
@@ -39,12 +55,7 @@ def osti(ctx: click.Context) -> None:
     multiple=True,
     help="OSTI ID or OSTI.GOV record URL (repeatable)",
 )
-@click.option(
-    "--max-results",
-    default=100,
-    type=click.IntRange(min=0),
-    help="Maximum results (0 means unlimited)",
-)
+@max_results_option(100, "records")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -63,8 +74,18 @@ def osti(ctx: click.Context) -> None:
     help="Fetch records OSTI added or changed since this search's last "
     "complete run, with a seven-day overlap (requires workspace)",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show how many records match, with samples, and ask before "
+    "downloading anything. With --json, only preview.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, help="Don't ask before fetching after --dry-run"
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def osti_fetch(
@@ -81,10 +102,13 @@ def osti_fetch(
     grobid_url: str | None,
     resume: bool,
     update: bool,
+    dry_run: bool,
+    yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch full-text records from OSTI.GOV.
 
     Searches only records with public full text and converts each PDF to
@@ -105,6 +129,11 @@ def osti_fetch(
         text-fetch osti fetch --osti-id 3019978 --out ./output
 
     \b
+        # Preview the count and samples as JSON; nothing is downloaded
+        text-fetch osti fetch --query "ebola AND vaccine" --dry-run --json \\
+            --out ./output
+
+    \b
         # Add to workspace, then fetch only new records later
         text-fetch osti fetch --query "plutonium aging" \\
             --workspace ./my-corpus --out ./output
@@ -116,6 +145,8 @@ def osti_fetch(
 
     from ..osti import OstiClient, fetch_osti
     from ..workspace import Workspace
+
+    require_online(offline)
 
     if update and not workspace:
         raise click.UsageError("--update requires --workspace")
@@ -138,6 +169,30 @@ def osti_fetch(
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
         click.echo(f"GROBID URL: {resolved_grobid}")
+
+    caps = {"max_results": None if osti_id else max_results or None}
+    if dry_run:
+        from ..preview import preview_osti
+
+        ended = preview_first(
+            ctx,
+            "osti",
+            lambda: preview_osti(
+                query=query,
+                author=author,
+                product_types=list(product_type) or None,
+                date_from=date_from,
+                date_to=date_to,
+                osti_ids=list(osti_id) or None,
+                max_results=max_results,
+            ),
+            yes=yes,
+            caps=caps,
+            output=output_location(out, workspace),
+            update=update,
+        )
+        if ended is not None:
+            return ended
 
     ws = None
     if workspace:
@@ -184,7 +239,7 @@ def osti_fetch(
             progress_bar.__exit__(None, None, None)
 
     if stats.get("search_error"):
-        raise click.ClickException(stats["search_error"])
+        raise command_error("network_error", stats["search_error"])
 
     search_config = {
         "source": "osti",
@@ -216,8 +271,9 @@ def osti_fetch(
     else:
         click.echo(f"\nOutput: {out}/")
 
+    tarball_info = None
     if not ws:
-        handle_tarball_creation(
+        tarball_info = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -232,5 +288,10 @@ def osti_fetch(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
 
+    result = fetch_result("osti", stats, caps, output_location(out, ws), tarball_info)
     if stats["errors"]:
-        raise click.ClickException(f"{stats['errors']} OSTI record(s) failed")
+        message = f"{stats['errors']} OSTI record(s) failed"
+        if is_json(ctx):
+            return {**result, **failure("error", message)}
+        raise click.ClickException(message)
+    return result

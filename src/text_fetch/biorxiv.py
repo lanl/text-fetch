@@ -459,6 +459,44 @@ class BiorxivClient:
                 break
             cursor = next_cursor
 
+    def europepmc_query(
+        self, query: str, start_date: str | None, end_date: str | None
+    ) -> str:
+        """The Europe PMC query that discovers this server's preprints."""
+        query = f'SRC:PPR AND PUBLISHER:"{self.server}" AND ({query})'
+        if start_date or end_date:
+            query += f" AND FIRST_PDATE:[{start_date or '*'} TO {end_date or '*'}]"
+        return query
+
+    def first_listing_page(
+        self, start_date: str, end_date: str, category: str | None = None
+    ) -> tuple[list[BiorxivArticle], int]:
+        """The first page of a date-range listing and the listing's total.
+
+        Raises:
+            requests.RequestException: If the listing fails or is invalid.
+        """
+        endpoint = f"/details/{self.server}/{start_date}/{end_date}/0"
+        if category:
+            endpoint += f"?category={category.replace(' ', '_')}"
+        data = self._request(endpoint)
+        try:
+            if data is None:
+                raise ValueError("no response")
+            msg = data["messages"][0]
+            status = msg.get("status", "ok")
+            if status == "no posts found":
+                return [], 0
+            total = int(msg.get("total", 0))
+            if status != "ok" or total < 0:
+                raise ValueError(f"invalid listing (status {status})")
+            articles, _ = self._parse_response(data, 0)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise requests.RequestException(
+                f"Invalid {self.server} listing: {exc}"
+            ) from exc
+        return articles, total
+
     def search_europepmc(
         self,
         query: str,
@@ -468,9 +506,7 @@ class BiorxivClient:
         max_results: int,
     ) -> list[BiorxivArticle]:
         """Discover matching preprints and resolve their DOIs on this server."""
-        query = f'SRC:PPR AND PUBLISHER:"{self.server}" AND ({query})'
-        if start_date or end_date:
-            query += f" AND FIRST_PDATE:[{start_date or '*'} TO {end_date or '*'}]"
+        query = self.europepmc_query(query, start_date, end_date)
 
         wanted_category = category.replace("_", " ").casefold() if category else None
         articles = []

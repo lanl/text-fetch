@@ -410,6 +410,55 @@ class NCBIClient:
             )
         return list(selected), total
 
+    def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, str | None]]:
+        """Title, date, DOI and PMCID of PubMed records, via ESummary.
+
+        Records are returned in the order given; a PMID ESummary doesn't
+        return is left out.
+
+        Raises:
+            NCBIRequestError: If the request fails or the response isn't an
+                ESummary result.
+        """
+        if not pmids:
+            return []
+        response = self._request(
+            "esummary.fcgi",
+            {"db": "pubmed", "id": ",".join(pmids), "retmode": "json"},
+        )
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict):
+            raise NCBIRequestError("Invalid ESummary response: no result object")
+
+        def text(value: Any) -> str | None:
+            return value.strip() or None if isinstance(value, str) else None
+
+        records: list[dict[str, str | None]] = []
+        for pmid in pmids:
+            doc = result.get(pmid)
+            if not isinstance(doc, dict):
+                continue
+            ids: dict[str, str] = {}
+            for entry in doc.get("articleids") or []:
+                if isinstance(entry, dict) and isinstance(entry.get("value"), str):
+                    ids.setdefault(str(entry.get("idtype")), entry["value"])
+            pmcid = text(ids.get("pmc"))
+            if pmcid:
+                try:
+                    pmcid = normalize_pmcid(pmcid)
+                except ValueError:
+                    pmcid = None
+            records.append(
+                {
+                    "pmid": pmid,
+                    "title": text(doc.get("title")),
+                    "date": text(doc.get("sortpubdate")) or text(doc.get("pubdate")),
+                    "doi": text(ids.get("doi")),
+                    "pmcid": pmcid,
+                }
+            )
+        return records
+
     def esearch_ids(
         self,
         query: str,

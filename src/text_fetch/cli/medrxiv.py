@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
 from ..config import get_grobid_url
-from ._common import handle_tarball_creation
+from ._agent import (
+    agent_command,
+    command_error,
+    max_results_option,
+    offline_option,
+    require_online,
+)
+from ._common import (
+    fetch_result,
+    handle_tarball_creation,
+    output_location,
+    preview_first,
+)
 
 
 @click.group()
@@ -18,12 +31,13 @@ def medrxiv(ctx: click.Context) -> None:
 
 
 @medrxiv.command(name="fetch")
+@agent_command
 @click.option("--start-date", help="Start date (YYYY-MM-DD)")
 @click.option("--end-date", help="End date (YYYY-MM-DD)")
 @click.option("--days", type=int, help="Recent N days (alternative to date range)")
 @click.option("--category", help="medRxiv category filter (use underscore for spaces)")
 @click.option("--doi", multiple=True, help="Specific DOIs to fetch")
-@click.option("--max-results", default=100, help="Maximum results")
+@max_results_option(100, "preprints")
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -42,8 +56,18 @@ def medrxiv(ctx: click.Context) -> None:
     help="Update this search by posting date, with a seven-day overlap "
     "(requires workspace)",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Show how many preprints match, with samples, and ask before "
+    "downloading anything. With --json, only preview.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, help="Don't ask before fetching after --dry-run"
+)
 @click.option("--tarball", is_flag=True, help="Create tarball of results")
 @click.option("--tarball-name", default=None, help="Custom tarball filename")
+@offline_option
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
 def medrxiv_fetch(
@@ -59,10 +83,13 @@ def medrxiv_fetch(
     grobid_url: str | None,
     resume: bool,
     update: bool,
+    dry_run: bool,
+    yes: bool,
     tarball: bool,
     tarball_name: str | None,
+    offline: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, Any] | None:
     """Fetch preprints from medRxiv.
 
     Downloads JATS XML directly when available, falls back to PDF→GROBID.
@@ -81,6 +108,9 @@ def medrxiv_fetch(
         text-fetch medrxiv fetch --days 30 --workspace ./my-corpus \\
             --out ./output
 
+        # Preview the count and samples as JSON; nothing is downloaded
+        text-fetch medrxiv fetch --days 30 --dry-run --json --out ./output
+
         # Resume interrupted fetch
         text-fetch medrxiv fetch --days 30 --out ./output --resume
 
@@ -93,6 +123,8 @@ def medrxiv_fetch(
     from ..biorxiv import fetch_medrxiv
     from ..workspace import Workspace
 
+    require_online(offline)
+
     # Validate update flag
     if update and not workspace:
         raise click.UsageError("--update requires --workspace")
@@ -103,6 +135,30 @@ def medrxiv_fetch(
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
         click.echo(f"GROBID URL (fallback): {resolved_grobid}")
+
+    caps = {"max_results": None if doi else max_results or None}
+    if dry_run:
+        from ..preview import preview_preprints
+
+        ended = preview_first(
+            ctx,
+            "medrxiv",
+            lambda: preview_preprints(
+                "medrxiv",
+                start_date=start_date,
+                end_date=end_date,
+                category=category,
+                days=days,
+                dois=list(doi) or None,
+                max_results=max_results,
+            ),
+            yes=yes,
+            caps=caps,
+            output=output_location(out, workspace),
+            update=update,
+        )
+        if ended is not None:
+            return ended
 
     # Load or create workspace if specified
     ws = None
@@ -148,7 +204,7 @@ def medrxiv_fetch(
             progress_bar.__exit__(None, None, None)
 
     if stats.get("search_error"):
-        raise click.ClickException(stats["search_error"])
+        raise command_error("network_error", stats["search_error"])
 
     # Record search in workspace
     if ws:
@@ -183,9 +239,10 @@ def medrxiv_fetch(
         click.echo(f"\nOutput: {out}/")
 
     # Create tarball if requested (only if not using workspace)
+    tarball_info = None
     if not ws:
         cmd = f"text-fetch medrxiv fetch --days {days or ''} --out {out}"
-        handle_tarball_creation(
+        tarball_info = handle_tarball_creation(
             output_dir=out,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -199,3 +256,6 @@ def medrxiv_fetch(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
         )
+    return fetch_result(
+        "medrxiv", stats, caps, output_location(out, ws), tarball_info
+    )
