@@ -548,6 +548,47 @@ class TestDryRunJson:
         assert doc(result)["totals"]["expanded"] == 2
         assert apis.downloads == []
 
+    @pytest.mark.parametrize(
+        ("command", "max_expansion", "truncated", "left_out"),
+        # The seed has four references
+        [
+            ("europepmc", "1", True, 3),
+            ("europepmc", "4", False, 0),
+            ("fetch", "1", True, 3),
+        ],
+        ids=["europepmc-cut", "europepmc-fits", "fetch-cut"],
+    )
+    def test_expansion_cap_is_reported(
+        self,
+        runner: CliRunner,
+        expansion_apis,
+        command: str,
+        max_expansion: str,
+        truncated: bool,
+        left_out: int,
+    ) -> None:
+        apis = expansion_apis(n_references=2)
+        if command == "europepmc":
+            args = ["europepmc", "fetch", "--query", "x"]
+        else:
+            args = ["fetch", "--config-file", _search_config(sources=["europepmc"])]
+
+        result = runner.invoke(
+            cli,
+            [*args, "--expand-references", "--max-expansion", max_expansion]
+            + ["--email", "a@b.org", "--out", "o", "--dry-run", "--json"],
+        )
+
+        assert result.exit_code == 0, result.output
+        document = doc(result)
+        expansion = document["sources"]["europepmc"]["expansion"]
+        assert expansion["max_expansion"] == int(max_expansion)
+        assert expansion["unique_expanded"] == int(max_expansion)
+        assert expansion["truncated"] is truncated
+        assert expansion["truncated_by_max"] == left_out
+        assert document["totals"]["truncated"] is truncated
+        assert apis.downloads == []
+
     def test_europepmc_preview(self, runner: CliRunner, requests_mock) -> None:
         search = requests_mock.get(_EPMC_SEARCH, json=_epmc_hits(3419))
 
@@ -884,6 +925,56 @@ class TestFetchResults:
         assert coded.exit_code == 7
         assert human.exit_code == 1
         assert "Error: bioRxiv is down" in human.output
+
+    @pytest.mark.parametrize(
+        ("status", "code", "exit_code"),
+        [
+            (429, "rate_limited", 5),
+            (403, "auth_required", 6),
+            (500, "network_error", 7),
+        ],
+    )
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
+    def test_failed_search_codes_follow_the_cause(
+        self,
+        runner: CliRunner,
+        requests_mock,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        code: str,
+        exit_code: int,
+        dry_run: bool,
+    ) -> None:
+        """A fetch reports the same code as its preview for the same failure."""
+        monkeypatch.setattr("time.sleep", lambda s: None)
+        requests_mock.get(
+            f"{_BIORXIV}/biorxiv/2024-01-01/2024-01-31/0", status_code=status
+        )
+        args = ["biorxiv", "fetch", "--start-date", "2024-01-01", "--end-date"]
+        args += ["2024-01-31", "--out", "o", "--json"]
+
+        result = runner.invoke(cli, [*args, "--dry-run"] if dry_run else args)
+
+        assert result.exit_code == exit_code, result.output
+        assert error(result)["error"]["code"] == code
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
+    def test_pubmed_rate_limit_code(
+        self,
+        runner: CliRunner,
+        requests_mock,
+        monkeypatch: pytest.MonkeyPatch,
+        dry_run: bool,
+    ) -> None:
+        monkeypatch.setattr("time.sleep", lambda s: None)
+        requests_mock.get(f"{NCBIClient.BASE_URL}/esearch.fcgi", status_code=429)
+        args = ["pmc", "fetch", "--query", "x", "--max-results", "5"]
+        args += ["--email", "a@b.org", "--out", "o", "--json"]
+
+        result = runner.invoke(cli, [*args, "--dry-run"] if dry_run else args)
+
+        assert result.exit_code == 5, result.output
+        assert error(result)["error"]["code"] == "rate_limited"
 
     @patch("text_fetch.fetch.unified_fetch")
     def test_unified_partial_failure_keeps_the_result(

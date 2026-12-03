@@ -35,7 +35,7 @@ from .checkpoint import (
     get_checkpoint_path,
     load_checkpoint_if_exists,
 )
-from .common import normalize_pmcid
+from .common import error_code, normalize_pmcid
 from .preprint_files import article_filename, preprint_filename
 
 if TYPE_CHECKING:
@@ -609,6 +609,7 @@ def fetch_pmc(
         except NCBIError as exc:
             stats["errors"] = 1
             stats["search_error"] = f"PubMed search failed: {exc}"
+            stats["search_error_code"] = error_code(exc)
             logger.error(stats["search_error"])
             return stats
         stats["pmids_found"] = len(pmids)

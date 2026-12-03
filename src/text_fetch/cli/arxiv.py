@@ -151,7 +151,6 @@ def arxiv_fetch(
         logging.basicConfig(level=logging.DEBUG)
         click.echo(f"GROBID URL: {resolved_grobid}")
 
-
     # Build search config
     search_config = None
     if config_file:
@@ -239,7 +238,9 @@ def arxiv_fetch(
         ws.record_search(config=ws_search_config, command=cmd, stats=stats)
 
     if "search_error" in stats:
-        raise command_error("network_error", stats["search_error"])
+        raise command_error(
+            stats.get("search_error_code") or "network_error", stats["search_error"]
+        )
 
     # Summary
     click.echo("\n" + "=" * 50)

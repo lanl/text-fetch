@@ -239,7 +239,9 @@ def osti_fetch(
             progress_bar.__exit__(None, None, None)
 
     if stats.get("search_error"):
-        raise command_error("network_error", stats["search_error"])
+        raise command_error(
+            stats.get("search_error_code") or "network_error", stats["search_error"]
+        )
 
     search_config = {
         "source": "osti",

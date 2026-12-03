@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import requests
 
-from .common import RateLimiter, normalize_pmcid
+from .common import RateLimiter, error_code, normalize_pmcid
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -1088,6 +1088,20 @@ def expand_papers(
     total_refs_found = 0
     total_cites_found = 0
     duplicates_skipped = 0
+    # Whether max_expansion stopped the expansion, and the papers it is known
+    # to have left out (more may exist in lists it didn't fetch)
+    max_reached = False
+    left_out = 0
+    left_out_keys: set[str] = set()
+
+    def count_left_out(papers: list[dict]) -> int:
+        count = 0
+        for related_paper in papers:
+            keys = _get_identity_keys(related_paper)
+            if keys and not keys & seen_keys and not keys & left_out_keys:
+                left_out_keys.update(keys)
+                count += 1
+        return count
 
     # Queue: (paper_dict, current_depth)
     queue: deque[tuple[dict, int]] = deque()
@@ -1111,6 +1125,7 @@ def expand_papers(
         # Check max_expansion limit
         total_expanded = sum(len(p) for p in expanded_papers.values())
         if max_expansion and total_expanded >= max_expansion:
+            max_reached = True
             break
 
         # Get best ID for API lookup
@@ -1138,6 +1153,7 @@ def expand_papers(
             total_so_far = sum(len(p) for p in expanded_papers.values())
             coverage_only = bool(max_expansion and total_so_far >= max_expansion)
             if coverage_only and current_depth:
+                max_reached = True
                 break
             try:
                 try:
@@ -1164,6 +1180,9 @@ def expand_papers(
                 if related:
                     covered.add(direction)
                 if coverage_only:
+                    if related:
+                        max_reached = True
+                        left_out += count_left_out(related)
                     break
 
                 if direction == "citations":
@@ -1171,7 +1190,7 @@ def expand_papers(
                 else:
                     total_refs_found += len(related)
 
-                for related_paper in related:
+                for index, related_paper in enumerate(related):
                     identity_keys = _get_identity_keys(related_paper)
                     if not identity_keys:
                         continue
@@ -1187,6 +1206,8 @@ def expand_papers(
                     # Check max_expansion
                     total_so_far = sum(len(p) for p in expanded_papers.values())
                     if max_expansion and total_so_far >= max_expansion:
+                        max_reached = True
+                        left_out += count_left_out(related[index:])
                         break
 
                     seen_keys |= identity_keys
@@ -1256,6 +1277,8 @@ def expand_papers(
             "total_unique": sum(len(p) for p in expanded_papers.values()),
             "duplicates_skipped": duplicates_skipped,
             "lookup_failed": len(id_issues["lookup_failed"]),
+            "max_reached": max_reached,
+            "truncated_by_max": left_out,
         },
         id_issues=id_issues,
         layers=layers,
@@ -1628,6 +1651,7 @@ def fetch_europepmc(
         except requests.RequestException as exc:
             stats["errors"] = 1
             stats["search_error"] = f"Europe PMC search failed: {exc}"
+            stats["search_error_code"] = error_code(exc)
             logger.error(stats["search_error"])
             return stats
         limited = trim_search_results(articles, max_results)

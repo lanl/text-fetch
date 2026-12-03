@@ -114,7 +114,7 @@ The commands that search, fetch or build a corpus (`fetch`, `corpus import`, `wo
 - An error is printed as one JSON object on the last line of stderr, with a stable `code` and exit status (see the table below). A fetch that saved some papers before a source failed prints its result on stdout as well, with `"ok": false`.
 - `--dry-run` searches each source and shows how many papers match (`matched`), how many the caps let through (`selected`), whether the caps cut the list (`truncated`), and a few sample titles with their DOIs, PMC IDs and PubMed IDs, before anything is downloaded. Without `--json`, it then asks whether to fetch, and `--yes` fetches without asking. With `--json`, it only previews, even with `--yes`. A Europe PMC citation expansion is previewed in full, and its plan saved, as described under [Unified Multi-Source Fetch](#unified-multi-source-fetch).
 - `--yes` (`-y`) answers yes to every confirmation. Without it, a command run with `--json` that would ask stops with `confirmation_required`.
-- `--max-results N` (or `--max-papers N`) caps how many search results are fetched from each source, and `--max-expansion N` caps a citation expansion; `all` (or `0`) means no cap. `pmc sync --download` takes `--max-files`. With `--json`, a fetch whose search has no cap, from the options, their defaults or the search config, stops with `cap_required` unless the cap is given on the command line, so an agent asks for an unlimited fetch by name with `--max-results all`. A fetch of a list of IDs needs no cap. Results report the caps used in `caps`, and each source's `max_results` and `truncated`.
+- `--max-results N` (or `--max-papers N`) caps how many search results are fetched from each source, and `--max-expansion N` caps a citation expansion; `all` (or `0`) means no cap. An expansion preview reports `truncated` when `--max-expansion` stopped the expansion, and in `truncated_by_max` how many papers it is known to have left out. `pmc sync --download` takes `--max-files`. With `--json`, a fetch whose search has no cap, from the options, their defaults or the search config, stops with `cap_required` unless the cap is given on the command line, so an agent asks for an unlimited fetch by name with `--max-results all`. A fetch of a list of IDs needs no cap. Results report the caps used in `caps`, and each source's `max_results` and `truncated`.
 - `--offline`, or `TEXT_FETCH_OFFLINE`, `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE` set to `1`, makes a command that needs the network stop at once with `offline_mode`, before it sends any request. `corpus import`, `tarball`, `workspace status`, `workspace build`, `workspace update --dry-run` and `pmc status` work offline.
 
 ```bash
@@ -159,7 +159,7 @@ and an error looks like this, on stderr:
 | `error` | 1 | Any other failure, such as a source that failed during a fetch |
 | `usage_error` | 2 | A missing or invalid option |
 | `cap_required` | 2 | `--json` fetch without a cap (see above) |
-| `not_found` | 3 | A server answered 404, or a file or folder doesn't exist |
+| `not_found` | 3 | A server answered 404, or a file the command needed was missing. A path given on the command line that doesn't exist is a `usage_error` |
 | `offline_mode` | 4 | The command needs the network, and offline mode is on |
 | `rate_limited` | 5 | A server answered 429 |
 | `auth_required` | 6 | A server answered 401, 403 or 407 |

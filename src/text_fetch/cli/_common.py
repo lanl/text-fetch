@@ -197,7 +197,9 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
     """The numbers of a citation expansion dry run, for a JSON result.
 
     ``papers_to_download`` counts the seeds and expanded papers that have a
-    PMC ID; ``truncated`` says whether ``max_expansion`` left papers out.
+    PMC ID. ``truncated`` says whether ``max_expansion`` stopped the
+    expansion, and ``truncated_by_max`` how many papers it is known to have
+    left out; there may be more, in lists it didn't fetch.
     """
     seeds = expansion.get("seed_stats") or {}
     config = expansion.get("expansion_config") or {}
@@ -206,13 +208,14 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
     seeds_downloadable = seeds.get("downloadable", 0)
     downloadable = lookup.get("downloadable", 0)
     truncated_by_max = stats.get("truncated_by_max", 0)
+    truncated = bool(stats.get("max_reached")) or truncated_by_max > 0
     return {
         "expand_references": bool(config.get("expand_references")),
         "expand_citations": bool(config.get("expand_citations")),
         "depth": config.get("depth", 1),
         "max_expansion": config.get("max_expansion") or None,
         "seeds": {
-            "matched": seeds.get("articles_found", 0),
+            "selected": seeds.get("articles_found", 0),
             "with_pmcid": seeds.get("with_pmcid", 0),
             "downloadable": seeds_downloadable,
         },
@@ -220,7 +223,7 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
         "citations_found": stats.get("citations_found", 0),
         "unique_expanded": stats.get("total_unique", 0),
         "truncated_by_max": truncated_by_max,
-        "truncated": truncated_by_max > 0,
+        "truncated": truncated,
         "downloadable": downloadable,
         "without_pmcid": lookup.get("without_pmcid", 0),
         "lookup_failed": stats.get("lookup_failed", 0),

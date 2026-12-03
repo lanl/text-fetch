@@ -168,30 +168,9 @@ def to_agent_error(exc: BaseException) -> AgentError:
 
 def _classify(exc: BaseException | None) -> str | None:
     """The error code for a network or file error, or None."""
-    import requests
+    from ..common import error_code
 
-    from ..ncbi import NCBIRateLimitError
-    from ..workspace import WorkspaceError
-
-    if exc is None:
-        return None
-    if isinstance(exc, NCBIRateLimitError):
-        return "rate_limited"
-    response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
-    if status == 429:
-        return "rate_limited"
-    if status in (401, 403, 407):
-        return "auth_required"
-    if status == 404:
-        return "not_found"
-    if isinstance(exc, requests.RequestException):
-        return "network_error"
-    if isinstance(exc, FileNotFoundError):
-        return "not_found"
-    if isinstance(exc, WorkspaceError):
-        return None
-    return _classify(exc.__cause__) if exc.__cause__ else None
+    return error_code(exc)
 
 
 class _WarningCollector(logging.Handler):

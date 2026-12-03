@@ -490,7 +490,9 @@ def europepmc_fetch(
                 api_key=resolved_api_key,
             )
         if stats.get("search_error"):
-            raise command_error("network_error", stats["search_error"])
+            raise command_error(
+                stats.get("search_error_code") or "network_error", stats["search_error"]
+            )
 
     click.echo("\nSEED PAPERS")
     click.echo(f"Query matched: {stats['articles_found']} articles")
@@ -710,6 +712,12 @@ def _display_expansion_report(plan: ExpansionPlan) -> None:
     click.echo(f"  Citations found:          {es.get('citations_found', 0):>6}")
     click.echo(f"  Total unique expanded:    {es.get('total_unique', 0):>6}")
     click.echo(f"  Duplicates skipped:       {es.get('duplicates_skipped', 0):>6}")
+    if es.get("truncated_by_max"):
+        click.echo(f"  Left out by max:          {es['truncated_by_max']:>6}")
+    if es.get("max_reached"):
+        click.echo(
+            "  ⚠ --max-expansion was reached; papers in lists not yet read are left out"
+        )
 
     # ID issues
     no_id_count = plan.stats.get("no_id_count", 0)

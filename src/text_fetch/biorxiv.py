@@ -29,7 +29,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
     trim_search_results,
 )
-from .common import RateLimiter
+from .common import RateLimiter, error_code
 from .europepmc import EuropePMCClient
 from .preprint_files import doi_suffix
 
@@ -188,6 +188,8 @@ class BiorxivClient:
         """
         self.server = server
         self.limiter = RateLimiter(self.RATE_LIMIT)
+        # Why the last request returned None, for the error a caller raises
+        self.last_error: Exception | None = None
         self.session = requests.Session()
         from . import __version__
 
@@ -209,6 +211,7 @@ class BiorxivClient:
         self.limiter.wait()
         url = f"{self.BASE_URL}{endpoint}"
 
+        self.last_error = None
         try:
             resp = self.session.get(url, timeout=30)
             resp.raise_for_status()
@@ -216,9 +219,11 @@ class BiorxivClient:
             return result
         except requests.RequestException as e:
             logger.error("API request failed: %s - %s", url, e)
+            self.last_error = e
             return None
         except ValueError as e:
             logger.error("Invalid JSON response: %s", e)
+            self.last_error = e
             return None
 
     def get_recent(
@@ -270,7 +275,7 @@ class BiorxivClient:
             return self._parse_response(data, cursor)
         try:
             if data is None:
-                raise ValueError("no response")
+                raise ValueError("no response") from self.last_error
             rows = data["collection"]
             msg = data["messages"][0]
             status = msg.get("status", "ok")
@@ -482,7 +487,7 @@ class BiorxivClient:
         data = self._request(endpoint)
         try:
             if data is None:
-                raise ValueError("no response")
+                raise ValueError("no response") from self.last_error
             msg = data["messages"][0]
             status = msg.get("status", "ok")
             if status == "no posts found":
@@ -771,6 +776,7 @@ def _fetch_preprints(
     except requests.RequestException as exc:
         stats["errors"] = 1
         stats["search_error"] = f"{server} search failed: {exc}"
+        stats["search_error_code"] = error_code(exc)
         logger.error(stats["search_error"])
         return stats
 

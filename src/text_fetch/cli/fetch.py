@@ -787,6 +787,10 @@ def _display_dry_run_report(
         click.echo(f"  - No usable ID: {no_usable_id:,}")
     if truncated > 0:
         click.echo(f"  - Truncated by max_expansion: {truncated:,}")
+    if exp_stats.get("max_reached"):
+        click.echo(
+            "  max_expansion was reached; papers in lists not yet read are left out"
+        )
     click.echo(f"  = Unique expanded: {total_unique:,}")
     lookup_failed = exp_stats.get("lookup_failed", 0)
     if lookup_failed > 0:
