@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
 ### Added
 - Options for scripts and AI agents on `fetch`, `corpus import`, `workspace`, `pmc`, `europepmc`, `biorxiv`, `medrxiv`, `arxiv`, `chemrxiv` and `osti` ([#70](https://github.com/lanl/text-fetch/issues/70)). See "Scripts and AI agents" in the README.
   - `--json` prints the result as one JSON object on stdout, with `schema_version`, `command`, `ok` and the warnings logged, and leaves out progress and other text for people. An error is a JSON object on the last line of stderr with a stable `code` and exit status: `usage_error` and `cap_required` 2, `not_found` 3, `offline_mode` 4, `rate_limited` 5, `auth_required` 6, `network_error` 7, `confirmation_required` 8, `interrupted` 130, and `error` 1 for the rest. A command run with `--json` never prompts.
