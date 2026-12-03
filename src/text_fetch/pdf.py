@@ -22,6 +22,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from filelock import FileLock
@@ -38,7 +39,7 @@ from text_fetch.preprint_files import (
 )
 
 if TYPE_CHECKING:
-    from text_fetch.workspace import Workspace
+    from text_fetch.workspace import DOIPlan, Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -389,12 +390,19 @@ def process_pdf_batch(
             ``<article-id pub-id-type="publisher-id" specific-use="corpus-source">``
             in the generated JATS XML.
 
+    With a workspace, every PDF is extracted before any article is saved,
+    and the extractions are kept in a temporary folder in the workspace's
+    metadata folder until then. A DOI that a PDF's earlier article holds then
+    goes to the first PDF that claims it, as in a fresh run (see
+    `Workspace.plan_pdf_batch`).
+
     Returns:
         Dictionary with processing statistics and results.
 
     Raises:
         OCRUnavailableError: If `ocr` is set and OCRmyPDF is missing or stops
             working, which would fail every remaining file the same way.
+            With a workspace, nothing has been saved.
     """
     pdfs = find_pdfs(pdf_dir)
     total = len(pdfs)
@@ -465,9 +473,10 @@ def process_pdf_batch(
     incomplete_count = 0
     duplicates_skipped = 0
     error_count = 0
-    # Duplicates whose DOI another PDF's article owns, decided after the loop:
-    # (position in results, result, DOI, article name).
-    undecided: list[tuple[int, PDFProcessingResult, str, str]] = []
+    # With a workspace, the extractions to save once every PDF is extracted:
+    # (position in results, result, DOI, article name, JATS file, valid).
+    extracted: list[tuple[int, PDFProcessingResult, str | None, str, Path, bool]] = []
+    plan: DOIPlan | None = None
     # Articles that hold their PDF's extraction from this run, by file identity.
     confirmed: set[tuple[int, int]] = set()
 
@@ -477,28 +486,36 @@ def process_pdf_batch(
 
     validator = JATSValidator()
 
-    def save(
-        result: PDFProcessingResult,
-        doi: str | None,
-        jats_filename: str,
-        corpus_source: str | None = None,
-    ) -> None:
-        nonlocal valid_count, incomplete_count, duplicates_skipped, error_count
-        if not result.tei_xml:
+    def convert(
+        result: PDFProcessingResult, corpus_source: str | None
+    ) -> tuple[str, bool] | None:
+        """The JATS article and whether it's valid; None (an error) if none."""
+        nonlocal error_count
+        tei_xml, result.tei_xml = result.tei_xml, None
+        if not tei_xml:
             error_count += 1
-            return
+            return None
         jats_xml = (
-            grobid.tei_to_jats(result.tei_xml, xslt, corpus_source=corpus_source)
+            grobid.tei_to_jats(tei_xml, xslt, corpus_source=corpus_source)
             if corpus_source
-            else grobid.tei_to_jats(result.tei_xml, xslt)
+            else grobid.tei_to_jats(tei_xml, xslt)
         )
         if not jats_xml:
             result.notes.append("jats_conversion_failed")
             error_count += 1
-            return
+            return None
         validation = validator.validate(jats_xml)
         result.validation = validation.status
-        is_valid = validation.status == ValidationStatus.VALID
+        return jats_xml, validation.status == ValidationStatus.VALID
+
+    def save(
+        result: PDFProcessingResult,
+        doi: str | None,
+        jats_filename: str,
+        jats_xml: str,
+        is_valid: bool,
+    ) -> None:
+        nonlocal valid_count, incomplete_count, duplicates_skipped
 
         if workspace:
             file_path = workspace.add_file(
@@ -509,6 +526,7 @@ def process_pdf_batch(
                 is_valid=is_valid,
                 filename=jats_filename,
                 pdf_sha1=result.sha1,
+                plan=plan,
             )
             if file_path is not None:
                 confirm(file_path)
@@ -552,7 +570,7 @@ def process_pdf_batch(
         candidates = workspace.earlier_pdf_articles(doi, jats_filename, confirmed)
         try:
             removed = workspace.remove_earlier_pdf_articles(
-                doi, jats_filename, owner, confirmed
+                doi, jats_filename, owner, confirmed, plan
             )
         except Exception:
             # Report what was removed before the failure.
@@ -641,7 +659,30 @@ def process_pdf_batch(
             pdf_path=str(pdf_path), sha1="", notes=[f"processing_error:{e}", *removed]
         ).to_dict()
 
-    with workspace.batch_articles() if workspace else nullcontext():
+    def settle(
+        position: int,
+        result: PDFProcessingResult,
+        doi: str | None,
+        jats_filename: str,
+        jats_xml: str | None,
+        is_valid: bool = False,
+    ) -> None:
+        """Save an extraction, or skip it as a duplicate if `jats_xml` is None."""
+        try:
+            if jats_xml is None:
+                skip_duplicate(result, doi or "", jats_filename)
+            else:
+                save(result, doi, jats_filename, jats_xml, is_valid)
+            results[position] = result.to_dict()
+        except Exception as e:
+            results[position] = failed(result.pdf_path, e, result)
+
+    with (
+        workspace.batch_articles() if workspace else nullcontext(),
+        TemporaryDirectory(dir=workspace.meta_dir, prefix="pdf-batch-")
+        if workspace
+        else nullcontext(None) as stage_dir,
+    ):
         for i, pdf_path in enumerate(pdfs, 1):
             if progress_callback:
                 progress_callback(pdf_path.name, i, total)
@@ -679,7 +720,6 @@ def process_pdf_batch(
                     except Exception as e:
                         result.notes.append(f"ncbi_error:{e}")
 
-                # Check for duplicate DOI in workspace
                 doi = result.metadata.get("DOI")
                 jats_filename = pdf_filename(
                     output_path,
@@ -690,38 +730,52 @@ def process_pdf_batch(
                     doi=doi,
                     history=legacy_history,
                 )
-                if not (
-                    workspace
-                    and doi
-                    and workspace.has_other_pdf_source(doi, jats_filename, result.sha1)
-                ):
-                    corpus_source = (
-                        pdf_path.relative_to(pdf_dir).as_posix()
-                        if include_corpus_source
-                        else None
-                    )
-                    save(result, doi, jats_filename, corpus_source=corpus_source)
-                elif settled_owner(doi) is None and (
-                    (workspace.doi_index.get(doi) or {}).get("source") == "pdf"
-                ):
-                    # This run may save the owner's PDF later: decide at the end.
-                    # The PDF itself is a duplicate either way.
-                    result.tei_xml = None
-                    undecided.append((len(results), result, doi, jats_filename))
-                else:
-                    skip_duplicate(result, doi, jats_filename)
+                corpus_source = (
+                    pdf_path.relative_to(pdf_dir).as_posix()
+                    if include_corpus_source
+                    else None
+                )
+                converted = convert(result, corpus_source)
+                if converted is not None:
+                    jats_xml, is_valid = converted
+                    if stage_dir is None:
+                        save(result, doi, jats_filename, jats_xml, is_valid)
+                    else:
+                        staged = Path(stage_dir) / f"{len(results)}.xml"
+                        staged.write_bytes(jats_xml.encode("utf-8"))
+                        extracted.append(
+                            (len(results), result, doi, jats_filename, staged, is_valid)
+                        )
                 results.append(result.to_dict())
 
             except OCRUnavailableError:
                 raise
             except Exception as e:
                 results.append(failed(pdf_path, e, current))
-        for position, result, doi, jats_filename in undecided:
-            try:
-                skip_duplicate(result, doi, jats_filename)
-                results[position] = result.to_dict()
-            except Exception as e:
-                results[position] = failed(result.pdf_path, e, result)
+
+        if workspace is not None:
+            plan, saves = workspace.plan_pdf_batch(
+                [(name, result.sha1, doi) for _, result, doi, name, _, _ in extracted],
+                search_id or "search_001",
+            )
+            # Save in input order, then settle the duplicates, whose DOIs'
+            # articles are then the ones this run saved.
+            duplicates = []
+            for (position, result, doi, name, staged, is_valid), saving in zip(
+                extracted, saves, strict=True
+            ):
+                if (not saving and doi) or (
+                    doi
+                    and workspace.has_other_pdf_source(doi, name, result.sha1)
+                    and not workspace.may_take(doi, name, plan)
+                ):
+                    duplicates.append((position, result, doi, name))
+                    continue
+                jats_xml = staged.read_bytes().decode("utf-8")
+                settle(position, result, doi, name, jats_xml, is_valid)
+            for position, result, doi, name in duplicates:
+                settle(position, result, doi, name, None)
+
         # A copy of a PDF may save again an article another copy removed.
         root = workspace.path if workspace else output_path
         for record in results:
