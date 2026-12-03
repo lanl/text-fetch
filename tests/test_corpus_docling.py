@@ -126,6 +126,7 @@ def _install_mock_transformers(
     cuda_available: bool = False,
     bf16_supported: bool = False,
     mps_available: bool = False,
+    torch_version: str = "2.6.0",
     decoded_output: str = "<doctag><text>Mocked page text.</text></doctag>",
 ) -> dict[str, object]:
     calls: dict[str, object] = {}
@@ -184,6 +185,7 @@ def _install_mock_transformers(
     from contextlib import nullcontext
 
     fake_torch = SimpleNamespace(
+        __version__=torch_version,
         bfloat16="bf16",
         float16="fp16",
         float32="fp32",
@@ -204,6 +206,19 @@ def _install_mock_transformers(
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     return calls
+
+
+def test_torch_26_mac_falls_back_before_starting_native_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _make_fake_hf_snapshot(tmp_path, DEFAULT_DOCLING_MODEL)
+    _install_mock_transformers(monkeypatch, mps_available=True)
+    assert TransformersDoclingBackend(model_id=str(snapshot)).device == "cpu"
+    with pytest.raises(DoclingUnavailableError, match="PyTorch 2.6"):
+        TransformersDoclingBackend(model_id=str(snapshot), device="mps")
+
+    _install_mock_transformers(monkeypatch, mps_available=True, torch_version="2.8.0")
+    assert TransformersDoclingBackend(model_id=str(snapshot)).device == "mps"
 
 
 def test_transformers_docling_offline_safetensors_and_inference(
@@ -245,6 +260,7 @@ def test_transformers_docling_offline_safetensors_and_inference(
     assert out == "<doctag><formula>E = mc^2</formula></doctag>"
     assert calls["skip_special_tokens"] is False
     assert calls["generate_kwargs"]["do_sample"] is False  # type: ignore[index]
+    assert calls["generate_kwargs"]["use_cache"] is True  # type: ignore[index]
 
     # Missing offline snapshot reports exact expected HF_HOME cache path
     empty_hf = tmp_path / "empty_hf"

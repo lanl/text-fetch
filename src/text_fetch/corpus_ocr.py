@@ -443,7 +443,7 @@ class VisionOCREngine:
                 png_bytes, len(png_bytes)
             )
             handler = self._vision.VNImageRequestHandler.alloc().initWithData_options_(
-                ns_data, {}
+                ns_data, self._foundation.NSDictionary.dictionary()
             )
             if handler is None:
                 raise CorpusOCRPageError(
