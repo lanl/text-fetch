@@ -34,7 +34,7 @@ from .checkpoint import (
     load_checkpoint_if_exists,
     trim_search_results,
 )
-from .common import RateLimiter, error_code
+from .common import RateLimiter, error_code, staged_file
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -382,6 +382,7 @@ def fetch_osti(
     progress_callback: Callable[[str, int, int], None] | None = None,
     resume: bool = False,
     update: bool = False,
+    keep_pdfs: bool = False,
 ) -> dict[str, Any]:
     """Fetch OSTI.GOV records with full text and convert their PDFs to JATS.
 
@@ -410,6 +411,7 @@ def fetch_osti(
         verbose: Enable verbose logging.
         progress_callback: Optional callback(osti_id, current, total).
         resume: Resume from checkpoint if available.
+        keep_pdfs: Save downloaded originals under pdfs/osti/ in the output or workspace.
         update: Fetch the records OSTI added or changed since this search's
             last complete run, with a seven-day overlap (requires workspace).
             A list of ``osti_ids`` isn't a search, so it is fetched in full
@@ -450,6 +452,7 @@ def fetch_osti(
             "product_types": sorted(product_types or []),
             "date_from": date_from,
             "date_to": date_to,
+            **({"keep_pdfs": True} if keep_pdfs else {}),
         }
     )
     # The publication dates stay as requested. An update narrows the search
@@ -471,6 +474,7 @@ def fetch_osti(
         "source": "osti",
         "articles_found": 0,
         "pdfs_downloaded": 0,
+        "pdfs_kept": 0,
         "converted": 0,
         "fetched": 0,
         "valid": 0,
@@ -546,6 +550,7 @@ def fetch_osti(
         "entry_from": entry_from,
         "osti_ids": osti_ids,
         "max_results": max_results,
+        **({"keep_pdfs": True} if keep_pdfs else {}),
     }
 
     checkpoint: FetchCheckpoint | None = None
@@ -580,7 +585,8 @@ def fetch_osti(
         xslt_path = get_default_xslt_path()
 
     grobid_client = GROBIDClient(url=grobid_url)
-    if not grobid_client.is_available():
+    grobid_ready = None if keep_pdfs else grobid_client.is_available()
+    if grobid_ready is False:
         raise RuntimeError(f"GROBID not available at {grobid_client.url}")
 
     validator = JATSValidator()
@@ -591,35 +597,48 @@ def fetch_osti(
             if progress_callback:
                 progress_callback(record.osti_id, i, total)
 
-            # Skip records completed earlier; failed ones are retried
-            if checkpoint.should_skip(record.osti_id):
-                stats["skipped"] += 1
-                continue
-
-            # Skip a record the workspace already has: by DOI, or for a
-            # record without one (such as a patent), by its OSTI ID
-            if workspace and (
+            target = output_path / "pdfs" / "osti" / f"{record.osti_id}.pdf"
+            completed = checkpoint.should_skip(record.osti_id)
+            duplicate = workspace is not None and (
                 workspace.has_doi(record.doi)
                 if record.doi
                 else _already_saved(workspace, output_path, record.osti_id)
-            ):
-                logger.debug(
-                    "Skipping OSTI record already in workspace: %s", record.osti_id
-                )
-                workspace.record_duplicate_skip(record.doi or f"osti:{record.osti_id}")
-                stats["duplicates_skipped"] += 1
-                checkpoint.mark_complete(record.osti_id)
-                continue
+            )
 
             try:
-                pdf_bytes = client.download_pdf(record)
-                if pdf_bytes is None:
-                    stats["errors"] += 1
-                    checkpoint.mark_failed(record.osti_id, "Failed to download PDF")
-                    checkpoint.save_if_needed(checkpoint_path)
-                    continue
-                stats["pdfs_downloaded"] += 1
+                pdf_bytes = None
+                if not (completed or duplicate) or (keep_pdfs and not target.is_file()):
+                    pdf_bytes = client.download_pdf(record)
+                    if pdf_bytes is None:
+                        stats["errors"] += 1
+                        checkpoint.mark_failed(record.osti_id, "Failed to download PDF")
+                        checkpoint.save_if_needed(checkpoint_path)
+                        continue
+                    stats["pdfs_downloaded"] += 1
+                    if keep_pdfs:
+                        # Publish the complete original before conversion, including on retries.
+                        with staged_file(target) as staged:
+                            staged.write_bytes(pdf_bytes)
+                        stats["pdfs_kept"] += 1
 
+                if completed:
+                    checkpoint.mark_complete(record.osti_id)
+                    stats["skipped"] += 1
+                    continue
+                if duplicate and workspace is not None:
+                    workspace.record_duplicate_skip(
+                        record.doi or f"osti:{record.osti_id}"
+                    )
+                    stats["duplicates_skipped"] += 1
+                    checkpoint.mark_complete(record.osti_id)
+                    continue
+
+                assert pdf_bytes is not None
+                if grobid_ready is None:
+                    grobid_ready = grobid_client.is_available()
+                if not grobid_ready:
+                    stats["error"] = f"GROBID not available at {grobid_client.url}"
+                    raise RuntimeError(stats["error"])
                 jats = grobid_client.pdf_to_jats(pdf_bytes, xslt_path)
                 if jats is None:
                     stats["errors"] += 1

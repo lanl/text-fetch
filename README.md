@@ -491,6 +491,7 @@ uv run text-fetch osti fetch --query "plutonium aging" --workspace ./my-corpus -
   papers, and `"hlavacek ws"` finds none, so text-fetch refuses names in that
   form. In a search config, `source_options.osti.author` gives OSTI.GOV its
   own author name.
+- Use `--keep-pdfs` to retain the original bytes in `pdfs/osti/<OSTI-ID>.pdf` under the output directory or workspace, including when JATS conversion fails. When a workspace already has the article, the option fills in its missing original. Workspace updates remember the option. In a unified fetch config set `source_options.osti.keep_pdfs` to `true`. A standalone unified run writes these files under `<out>/osti/pdfs/osti/`.
 - **Product types:** `--product-type` accepts OSTI's types, such as
   `"Technical Report"`, `"Journal Article"`, `"Conference"`,
   `"Thesis/Dissertation"` and `"Patent"`. Repeat it to match any of several.

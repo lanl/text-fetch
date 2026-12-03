@@ -293,6 +293,12 @@ class FetchCheckpoint(_CheckpointFields):
             paper_id: Paper identifier.
             error: Error message describing the failure.
         """
+        # A completed artifact can disappear between runs. A failed repair
+        # must keep the checkpoint pending until the record succeeds again.
+        if isinstance(self._completed, dict):
+            self._completed.pop(paper_id, None)
+        elif paper_id in self._completed:
+            self._completed.remove(paper_id)
         row = {"id": paper_id, "error": error}
         if isinstance(self._failed, dict):
             existing = self._failed.get(paper_id)

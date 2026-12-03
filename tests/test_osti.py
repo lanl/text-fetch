@@ -317,6 +317,54 @@ class TestFetchOsti:
         assert stats["fetched"] == stats["valid"] == 2
         assert api.downloads == ["1", "2"]
         assert "osti 2" in (tmp_path / "out/valid/osti_2.xml").read_text()
+        assert not (tmp_path / "out/pdfs").exists()
+
+    def test_original_survives_failed_conversion(
+        self, tmp_path, requests_mock, grobid, monkeypatch
+    ):
+        _Osti(requests_mock)
+        monkeypatch.setattr(GROBIDClient, "pdf_to_jats", lambda *_: None)
+        stats = fetch_osti(osti_ids=["3019978"], output_dir=tmp_path, keep_pdfs=True)
+        assert stats["errors"] == 1 and stats["pdfs_kept"] == 1
+        assert (
+            tmp_path / "pdfs/osti/3019978.pdf"
+        ).read_bytes() == b"%PDF-1.7 osti 3019978"
+
+    def test_checkpoint_retries_a_missing_original(
+        self, tmp_path, requests_mock, grobid
+    ):
+        api = _Osti(requests_mock, [raw("1"), raw("2")])
+        ws = Workspace.init(tmp_path / "ws")
+        opts = dict(query="metrology", workspace=ws, keep_pdfs=True, resume=True)
+        api.fail = {"2"}
+        assert fetch_osti(**opts)["errors"] == 1
+        (ws.path / "pdfs/osti/1.pdf").unlink()
+        api.fail = {"1"}
+        assert fetch_osti(**opts)["errors"] == 1
+        api.fail.clear()
+        stats = fetch_osti(**opts)
+        assert stats["resumed_from"] == 1 and stats["pdfs_kept"] == 1
+        assert api.downloads == ["1", "2", "1"]
+        other = ws.path / "pdfs/osti/notes.pdf"
+        other.write_bytes(b"personal")
+        ws.clear(keep_history=True)
+        assert sorted(p.name for p in other.parent.iterdir()) == ["notes.pdf"]
+
+    def test_backfills_workspace_original_once(
+        self, tmp_path, requests_mock, grobid, monkeypatch
+    ):
+        api = _Osti(requests_mock)
+        ws = Workspace.init(tmp_path / "ws")
+        fetch_osti(query="x", workspace=ws)
+        monkeypatch.setattr(GROBIDClient, "is_available", lambda _: False)
+        for expected in (1, 0):
+            stats = fetch_osti(query="x", workspace=ws, keep_pdfs=True)
+            assert stats["pdfs_kept"] == expected
+            assert stats["duplicates_skipped"] == 1 and stats["converted"] == 0
+        assert api.downloads == ["3019978", "3019978"]
+        assert (
+            ws.path / "pdfs/osti/3019978.pdf"
+        ).read_bytes() == b"%PDF-1.7 osti 3019978"
 
     @pytest.mark.parametrize(
         "options",
@@ -511,6 +559,29 @@ class TestUnified:
         assert api.searches[0]["q"] == '"ebola"'
         assert (tmp_path / "osti/valid/osti_1.xml").is_file()
 
+    def test_unified_retention_survives_config_roundtrip(
+        self, tmp_path, requests_mock, grobid
+    ):
+        from text_fetch.fetch import unified_fetch
+
+        _Osti(requests_mock)
+        config = SearchConfig.from_dict(
+            {
+                "keywords": ["metrology"],
+                "sources": ["osti"],
+                "source_options": {"osti": {"keep_pdfs": True}},
+            }
+        )
+        stats = unified_fetch(
+            config=SearchConfig.from_dict(config.to_dict()),
+            output_dir=tmp_path,
+            grobid_url="http://grobid.test",
+        )
+        assert stats["per_source"]["osti"]["pdfs_kept"] == 1
+        assert (
+            tmp_path / "osti/pdfs/osti/3019978.pdf"
+        ).read_bytes() == b"%PDF-1.7 osti 3019978"
+
     def test_unified_fetch_needs_grobid(self, tmp_path, requests_mock):
         from text_fetch.fetch import unified_fetch
 
@@ -524,6 +595,63 @@ class TestCli:
     @staticmethod
     def invoke(*args: str):
         return CliRunner().invoke(cli, list(args))
+
+    def test_unified_grobid_failure_keeps_pdf_and_exits_nonzero(
+        self, tmp_path, requests_mock, grobid, monkeypatch
+    ):
+        import json
+
+        _Osti(requests_mock)
+        monkeypatch.setattr(GROBIDClient, "is_available", lambda _: False)
+        cfg = tmp_path / "search.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "keywords": ["metrology"],
+                    "sources": ["osti"],
+                    "source_options": {"osti": {"keep_pdfs": True}},
+                }
+            )
+        )
+        out = tmp_path / "out"
+        run = self.invoke(
+            "fetch",
+            "--config-file",
+            str(cfg),
+            "--out",
+            str(out),
+            "--grobid-url",
+            "http://grobid.test",
+            "--max-papers",
+            "5",
+            "--yes",
+            "--json",
+        )
+        assert run.exit_code == 1, run.output
+        report = json.loads(run.stdout)
+        assert report["ok"] is False and report["sources"]["osti"]["ok"] is False
+        assert (
+            out / "osti/pdfs/osti/3019978.pdf"
+        ).read_bytes() == b"%PDF-1.7 osti 3019978"
+
+    def test_keep_pdfs(self, tmp_path, requests_mock, grobid):
+        _Osti(requests_mock)
+        result = self.invoke(
+            "osti",
+            "fetch",
+            "--osti-id",
+            "3019978",
+            "--out",
+            str(tmp_path),
+            "--keep-pdfs",
+            "--yes",
+            "--json",
+        )
+        assert result.exit_code == 0, result.output
+        assert (
+            tmp_path / "pdfs/osti/3019978.pdf"
+        ).read_bytes() == b"%PDF-1.7 osti 3019978"
+        assert (tmp_path / "valid/osti_3019978.xml").is_file()
 
     def test_fetch(self, tmp_path, requests_mock, grobid):
         api = _Osti(requests_mock)
