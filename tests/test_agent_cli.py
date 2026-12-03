@@ -959,6 +959,19 @@ class TestFetchResults:
         assert error(result)["error"]["code"] == code
 
     @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
+    def test_europepmc_rate_limit_code(
+        self, runner: CliRunner, requests_mock, dry_run: bool
+    ) -> None:
+        requests_mock.get(_EPMC_SEARCH, status_code=429)
+        args = ["europepmc", "fetch", "--query", "x", "--max-results", "5"]
+        args += ["--email", "a@b.org", "--out", "o", "--json"]
+
+        result = runner.invoke(cli, [*args, "--dry-run"] if dry_run else args)
+
+        assert result.exit_code == 5, result.output
+        assert error(result)["error"]["code"] == "rate_limited"
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
     def test_pubmed_rate_limit_code(
         self,
         runner: CliRunner,

@@ -162,6 +162,8 @@ class EuropePMCClient:
         """Initialize client."""
         self.limiter = RateLimiter(self.RATE_LIMIT)
         self.session = requests.Session()
+        # Why the last request returned None, for the error a caller raises
+        self.last_error: Exception | None = None
         from . import __version__
 
         self.session.headers.update(
@@ -194,6 +196,7 @@ class EuropePMCClient:
         import time
 
         url = f"{self.BASE_URL}{endpoint}"
+        self.last_error = None
 
         for attempt in range(max_retries + 1):
             self.limiter.wait()
@@ -219,9 +222,10 @@ class EuropePMCClient:
                     time.sleep(retry_delay)
                     continue
                 logger.error("API request failed: %s - %s", url, e)
+                self.last_error = e
                 return None
 
-            except (requests.exceptions.Timeout, requests.exceptions.ReadTimeout):
+            except (requests.exceptions.Timeout, requests.exceptions.ReadTimeout) as e:
                 if attempt < max_retries:
                     logger.warning(
                         "Request timed out, retrying in %.0fs (%d/%d): %s",
@@ -235,14 +239,17 @@ class EuropePMCClient:
                 logger.error(
                     "API request timed out after %d retries: %s", max_retries, url
                 )
+                self.last_error = e
                 return None
 
             except requests.RequestException as e:
                 logger.error("API request failed: %s - %s", url, e)
+                self.last_error = e
                 return None
 
             except ValueError as e:
                 logger.error("Invalid JSON response: %s", e)
+                self.last_error = e
                 return None
 
         return None
@@ -296,7 +303,7 @@ class EuropePMCClient:
 
         try:
             if data is None:
-                raise ValueError("no response")
+                raise ValueError("no response") from self.last_error
             total = data["hitCount"]
             records = data["resultList"]["result"]
             if not isinstance(total, int) or total < 0 or not isinstance(records, list):
