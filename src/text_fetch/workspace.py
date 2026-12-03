@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "DOIIndex",
+    "DOIPlan",
     "SearchRecord",
     "SourceFetchRecord",
     "Workspace",
@@ -15,7 +16,7 @@ import errno
 import json
 import logging
 import os
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -41,6 +42,11 @@ _STAGE_NAME = ".text-fetch-article.stage"
 _SET_ASIDE_NAME = ".text-fetch-article.old"
 
 
+def _same_name(a: str, b: str) -> bool:
+    """Whether two article names name one file on a case-insensitive volume."""
+    return normalize("NFC", a).casefold() == normalize("NFC", b).casefold()
+
+
 def _stored_article_name(name: str) -> str:
     """Read relative coordinates written by older Windows workspaces."""
     if name.startswith(("valid\\", "incomplete\\")):
@@ -56,6 +62,30 @@ def _write_json_atomically(path: Path, data: dict[str, Any]) -> None:
     """Publish a complete JSON file on the destination filesystem."""
     with staged_file(path) as staged, staged.open("w", encoding="utf-8") as stream:
         json.dump(data, stream, indent=2)
+
+
+@dataclass
+class DOIPlan:
+    """Where a `pdf batch` run puts each DOI that its PDFs' articles hold.
+
+    `Workspace.plan_pdf_batch` makes it once every PDF is extracted, so a PDF
+    can take a DOI that another PDF's earlier article holds, and the DOIs an
+    article gives up go to the article of the PDF that will claim them.
+
+    Attributes:
+        owners: Normalized DOI -> article name of the PDF that claims it in
+            this run. A DOI held by one of the batch's articles and not in
+            `owners` is claimed by no PDF of the batch.
+        sha1s: Article name -> PDF digest, for every PDF extracted.
+        articles: Names of the articles that may give up their DOIs: those of
+            PDFs extracted whose earlier articles aren't kept.
+        search_id: Search that the DOI entries are recorded under.
+    """
+
+    owners: dict[str, str]
+    sha1s: dict[str, str]
+    articles: set[str]
+    search_id: str
 
 
 @dataclass
@@ -982,8 +1012,118 @@ class Workspace:
             or entry.get("pdf_sha1", pdf_sha1) != pdf_sha1
         )
 
-    def _forget_articles(self, paths: set[Path]) -> None:
-        """Drop the DOI entries of articles, given by their on-disk spelling."""
+    def _batch_holder(self, entry: dict[str, Any], plan: DOIPlan) -> str | None:
+        """The article name, if a DOI entry is an article `plan` may take from.
+
+        The run replaces or removes every article named in `plan.articles`,
+        whichever PDF the entry says saved it.
+        """
+        if entry.get("source") != "pdf":
+            return None
+        name = Path(_stored_article_name(entry.get("file", ""))).name
+        # The plan's spelling: the file may be spelled otherwise on disk.
+        return next((a for a in plan.articles if _same_name(a, name)), None)
+
+    def may_take(self, doi: str, filename: str, plan: DOIPlan) -> bool:
+        """Whether a batch PDF's article `filename` may take `doi` from its holder.
+
+        The holder must be an article of the batch that `plan` lets give up
+        its DOIs, and the plan must give the DOI to `filename`.
+        """
+        entry = self.doi_index.get(doi)
+        key = self.doi_index._normalize_doi(doi)
+        return (
+            entry is not None
+            and self._batch_holder(entry, plan) is not None
+            and plan.owners.get(key) == filename
+        )
+
+    def plan_pdf_batch(
+        self,
+        claims: Sequence[tuple[str, str, str | None]],
+        search_id: str,
+    ) -> tuple[DOIPlan, list[bool]]:
+        """Decide which of a `pdf batch` run's extractions are saved (#71).
+
+        Each DOI goes to the first PDF in input order that claims it, as in
+        a fresh run, except that an article keeps a DOI its PDF still claims,
+        and a DOI held by an article this run can't change stays there:
+        another source's article, the article of a PDF that isn't in the run
+        or wasn't extracted, or an article kept for one of these reasons. A
+        PDF whose DOI is held that way isn't saved, and its earlier article
+        is kept, so the DOIs that article holds stay too; the plan is made
+        again until nothing more is kept.
+
+        Args:
+            claims: For each PDF extracted, in input order: article name, PDF
+                digest, and the DOI of the new extraction or None.
+            search_id: As for `DOIPlan`.
+
+        Returns:
+            The plan, and for each claim whether its extraction is saved. One
+            that isn't is a duplicate of its DOI's article.
+        """
+        index = self.doi_index
+        sha1s: dict[str, str] = {}
+        for name, sha1, _ in claims:
+            sha1s.setdefault(name, sha1)
+        keys = [index._normalize_doi(doi) if doi else None for _, _, doi in claims]
+        claiming = {
+            (name, key)
+            for (name, _, _), key in zip(claims, keys, strict=True)
+            if key is not None
+        }
+        kept: set[str] = set()
+        while True:
+            plan = DOIPlan({}, sha1s, set(sha1s) - kept, search_id)
+            saves = []
+            newly_kept = set()
+            for (name, _, _), key in zip(claims, keys, strict=True):
+                if name in kept:
+                    saves.append(False)
+                    continue
+                if key is None:
+                    saves.append(True)
+                    continue
+                if key in plan.owners:
+                    # A later claimant, or an identical copy of the PDF.
+                    saves.append(False)
+                    continue
+                entry = index.get(key)
+                holder = self._batch_holder(entry, plan) if entry else None
+                if (
+                    entry is None
+                    or holder == name
+                    or (holder is not None and (holder, key) not in claiming)
+                ):
+                    plan.owners[key] = name
+                    saves.append(True)
+                    continue
+                saves.append(False)
+                if holder is None and (
+                    entry.get("source") == "pdf" or self.doi_owner_file(key) is None
+                ):
+                    # The DOI's article may be this paper's: keep this one.
+                    newly_kept.add(name)
+            if not newly_kept:
+                return plan, saves
+            kept |= newly_kept
+
+    def _planned_file(self, name: str) -> Path | None:
+        """The existing article named `name`."""
+        for class_dir in (self.valid_dir, self.incomplete_dir):
+            path = class_dir / name
+            if _is_regular_file(path):
+                return self._existing_spelling(path)
+        return None
+
+    def _forget_articles(self, paths: set[Path], plan: DOIPlan | None = None) -> None:
+        """Drop the DOI entries of articles, given by their on-disk spelling.
+
+        With a `plan`, a DOI that a batch PDF claims moves to that PDF's
+        existing article instead, which holds the same paper: the DOI stays
+        indexed until the PDF's new extraction is saved.
+        """
         aliases = {
             normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
             for path in paths
@@ -998,8 +1138,20 @@ class Workspace:
             ):
                 removed.append(key)
         for key in removed:
-            del index[key]
-            self._pending_dois[key] = None
+            owner = plan.owners.get(key) if plan is not None else None
+            # An article being replaced isn't planned to hold any DOI but the
+            # one its replacement then takes.
+            path = self._planned_file(owner) if owner is not None else None
+            if path is None:
+                del index[key]
+                self._pending_dois[key] = None
+                continue
+            assert plan is not None and owner is not None
+            entry = self.doi_index._entry(
+                path.relative_to(self.path).as_posix(), "pdf", plan.search_id
+            )
+            entry["pdf_sha1"] = plan.sha1s[owner]
+            self._pending_dois[key] = index[key] = entry
 
     def doi_owner_file(self, doi: str) -> Path | None:
         """The saved file of the article that owns `doi`, if it exists.
@@ -1061,6 +1213,7 @@ class Workspace:
         filename: str,
         owner: Path,
         current: Collection[tuple[int, int]] = (),
+        plan: DOIPlan | None = None,
     ) -> list[Path]:
         """Remove what an earlier extraction of a local PDF saved.
 
@@ -1076,6 +1229,8 @@ class Workspace:
             filename: The PDF's article name.
             owner: The article the caller found owning `doi`.
             current: As for `earlier_pdf_articles`.
+            plan: The run's plan: DOIs the removed articles hold that another
+                PDF claims move to its article (see `_forget_articles`).
 
         Returns:
             The removed articles.
@@ -1093,7 +1248,7 @@ class Workspace:
             self._article_path(path.relative_to(self.path).as_posix())
         stats = self.manifest.statistics
         for path in removed:
-            self._forget_articles({path})
+            self._forget_articles({path}, plan)
             count = (
                 "total_valid" if path.parent == self.valid_dir else "total_incomplete"
             )
@@ -1134,6 +1289,7 @@ class Workspace:
         filename: str | None = None,
         *,
         pdf_sha1: str | None = None,
+        plan: DOIPlan | None = None,
     ) -> Path | None:
         """Add a JATS file to the workspace.
 
@@ -1145,6 +1301,9 @@ class Workspace:
             is_valid: True if file passes validation.
             filename: Optional filename (auto-generated if not provided).
             pdf_sha1: Full input digest when updating the extraction of a local PDF.
+            plan: For a `pdf batch` run, its plan: the article may take its DOI
+                from another of the batch's articles, and DOIs the replaced
+                article holds move as `_forget_articles` describes.
 
         Returns:
             Path to written file, or None if skipped (duplicate DOI).
@@ -1156,7 +1315,10 @@ class Workspace:
             and (
                 pdf_sha1 is None
                 or filename is None
-                or self.has_other_pdf_source(doi, filename, pdf_sha1)
+                or (
+                    self.has_other_pdf_source(doi, filename, pdf_sha1)
+                    and not (plan is not None and self.may_take(doi, filename, plan))
+                )
             )
         ):
             logger.debug("Skipping duplicate DOI: %s", doi)
@@ -1193,6 +1355,8 @@ class Workspace:
             and self.has_doi(doi)
             and target_exists
             and not reclassified
+            # The DOI may still be another of the batch's articles' (see `plan`).
+            and not self.has_other_pdf_source(doi, filename, pdf_sha1)
             and target_path.read_bytes()
             == jats_content.replace("\n", os.linesep).encode("utf-8")
         ):
@@ -1222,7 +1386,7 @@ class Workspace:
             replaced = {target_path}
             if old_path is not None:
                 replaced.add(old_path)
-            self._forget_articles(replaced)
+            self._forget_articles(replaced, plan)
         if doi:
             key = self.doi_index._normalize_doi(doi)
             entry = self.doi_index._entry(rel_path, source, search_id)

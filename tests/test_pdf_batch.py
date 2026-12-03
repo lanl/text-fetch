@@ -1184,60 +1184,339 @@ class TestEarlierExtractions:
 
         return patch.object(JATSValidator, "validate", validate)
 
-    # PDFs whose DOI another PDF's earlier article owns: left as on main
-    # (see "Left alone" in the pull request), but no paper goes unreported.
-    # pdf DOIs of the first run, of the rerun; whether a later run settles it.
-    WAITING = {
-        # x's earlier article holds a's DOI until x is saved, after a.
+    # PDFs whose DOI another PDF's earlier article holds (#71): pdf DOIs of the
+    # first run and of the rerun. On main the paper was missing until a later
+    # run, or the DOIs stayed swapped for good.
+    HELD_BY_ANOTHER_PDF = {
+        "new-pdf-freed-later": ({"x": "10.1/a"}, {"a": "10.1/a", "x": "10.1/x"}),
         "owner-freed-later": (
             {"a": None, "x": "10.1/a"},
             {"a": "10.1/a", "x": "10.1/x"},
-            True,
         ),
-        # a waits on x's earlier article, which goes once b is saved.
         "chain": (
             {"a": None, "b": "10.1/b", "x": "10.1/a"},
             {"a": "10.1/a", "b": "10.1/b", "x": "10.1/b"},
-            True,
         ),
-        "swap": ({"a": "10.1/x", "x": "10.1/a"}, {"a": "10.1/a", "x": "10.1/x"}, False),
+        "swap": ({"a": "10.1/x", "x": "10.1/a"}, {"a": "10.1/a", "x": "10.1/x"}),
+        "swap-and-class-change": (
+            {"a": ("10.1/x", False), "x": "10.1/a"},
+            {"a": "10.1/a", "x": "10.1/x"},
+        ),
         "three-way": (
             {"a": "10.1/b", "b": "10.1/c", "c": "10.1/a"},
             {"a": "10.1/a", "b": "10.1/b", "c": "10.1/c"},
-            False,
+        ),
+        # Every rerun on main skipped all five, and 10.1/q stayed indexed to
+        # e's article, another paper.
+        "swap-and-chain": (
+            {"a": "10.1/p", "c": "10.1/r", "e": "10.1/q"},
+            {"a": "10.1/r", "b": "10.1/q", "c": "10.1/p", "d": "10.1/q", "e": "10.1/p"},
         ),
     }
 
     @pytest.mark.usefixtures("no_rate_limit")
-    @pytest.mark.parametrize("case", WAITING)
-    def test_pdf_waiting_on_another_pdfs_earlier_article_keeps_and_reports_it(
-        self, tmp_path, grobid, case
+    @pytest.mark.parametrize("case", HELD_BY_ANOTHER_PDF)
+    def test_rerun_settles_dois_held_by_other_pdfs_like_a_fresh_run(
+        self, tmp_path, grobid, requests_mock, case
     ) -> None:
-        """No paper goes unreported, and chains settle on a later run (#71).
-
-        Control except for "chain": main also keeps and reports these.
-        """
-        before, after, settles = self.WAITING[case]
+        """One rerun gives each DOI to the first PDF claiming it, as a fresh
+        run does, sends each PDF to GROBID once, and a second rerun changes
+        nothing (#71)."""
+        before, after = self.HELD_BY_ANOTHER_PDF[case]
         ws = self._workspace(tmp_path / "ws", None)
-        self._run(grobid, tmp_path / "pdfs", ws, before)
+        with self._incomplete(before):
+            assert (
+                self._run(grobid, tmp_path / "pdfs", ws, self._dois(before))["errors"]
+                == 0
+            )
+        calls = requests_mock.call_count
+        result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        assert requests_mock.call_count - calls == len(after)
+        assert result["errors"] == 0
+        self._check_notes(ws, result)
+        assert not any(
+            n.startswith("kept_earlier_article:")
+            for r in result["results"]
+            for n in r["notes"]
+        )
+        assert [Path(r["pdf_path"]).stem for r in result["results"]] == sorted(after)
+
         fresh = self._workspace(tmp_path / "fresh", None)
         self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+        settled = self._corpus(ws.path)
+        assert settled == self._corpus(fresh.path)
+        again = self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), after)
+        assert self._corpus(ws.path) == settled
+        assert again["valid"] == again["incomplete"] == again["errors"] == 0
 
-        for _ in range(2):
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_failing_pdf_keeps_the_doi_its_article_holds(
+        self, tmp_path, grobid
+    ) -> None:
+        """x fails at GROBID, so its earlier article keeps 10.1/a, and a, which
+        now claims 10.1/a, keeps its earlier article and reports it; c and d,
+        whose DOIs are swapped, are settled in the same run. Once x is
+        extracted again, a is settled too (#71)."""
+        before = {"a": "10.1/x", "c": "10.1/d", "d": "10.1/c", "x": "10.1/a"}
+        after = {"a": "10.1/a", "c": "10.1/c", "d": "10.1/d", "x": "10.1/x"}
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        a_article = ws.doi_owner_file("10.1/x")
+        x_article = ws.doi_owner_file("10.1/a")
+
+        result = self._run(grobid, tmp_path / "pdfs", ws, after | {"x": "fail"})
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        assert result["errors"] == 1
+        assert "grobid_processing_failed" in records["x"]["notes"]
+        name = a_article.relative_to(ws.path).as_posix()
+        assert records["a"]["notes"] == [
+            f"kept_earlier_article:{name}",
+            "duplicate_doi_skipped",
+        ]
+        ws = Workspace.load(ws.path)
+        assert ws.doi_owner_file("10.1/a") == x_article
+        assert ws.doi_owner_file("10.1/x") == a_article
+        assert "c 10.1/c" in ws.doi_owner_file("10.1/c").read_text()
+        assert "d 10.1/d" in ws.doi_owner_file("10.1/d").read_text()
+        self._check_notes(ws, result)
+        self._corpus(ws.path)
+
+        self._run(grobid, tmp_path / "pdfs", ws, after)
+        fresh = self._workspace(tmp_path / "fresh", None)
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize("case", ["swap", "swap-and-chain"])
+    def test_rerun_stopped_after_any_change_converges(
+        self, tmp_path, grobid, case
+    ) -> None:
+        """A rerun stopped after each of its article changes in turn leaves a
+        workspace that opens, matches its files, and indexes every DOI a
+        saved article claims; the next rerun matches a fresh run (#71)."""
+        before, after = self.HELD_BY_ANOTHER_PDF[case]
+        fresh = self._workspace(tmp_path / "fresh", None)
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+        expected = self._corpus(fresh.path)
+        real = Workspace._finish_publication
+        stops = 0
+        while True:
+            ws = self._workspace(tmp_path / f"ws{stops}", None)
+            self._run(grobid, tmp_path / "pdfs", ws, before)
+            changes = 0
+
+            def stop_after(self, *args, limit=stops + 1):
+                nonlocal changes
+                real(self, *args)
+                changes += 1
+                if changes == limit:
+                    raise KeyboardInterrupt
+
+            try:
+                with patch.object(Workspace, "_finish_publication", stop_after):
+                    self._run(grobid, tmp_path / "pdfs", ws, after)
+            except KeyboardInterrupt:
+                stopped = True
+            else:
+                stopped = False
+            files, _ = self._corpus(ws.path)
+            # Each DOI a fresh run gives a PDF is indexed while any article
+            # holds that PDF's paper, so a fetch from another source can't
+            # save the paper twice.
+            stopped_ws = Workspace.load(ws.path)
+            papers = {title.split()[0] for title, _ in files.values()}
+            for title, doi in expected[0].values():
+                if doi and title.split()[0] in papers:
+                    assert stopped_ws.has_doi(doi), (stops, doi, files)
+            self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), after)
+            assert self._corpus(ws.path) == expected, stops
+            if not stopped:
+                break
+            stops += 1
+        assert stops >= 2
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_rerun_gives_back_a_doi_indexed_to_another_pdfs_article(
+        self, tmp_path, grobid
+    ) -> None:
+        """The index gives a's DOI to b's article while a's article, unchanged,
+        holds the paper. The rerun indexes the DOI to a's article again, as a
+        fresh run would; main removed a's article as a duplicate (#71)."""
+        dois = {"a": "10.1/a", "b": "10.1/b"}
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, dois)
+        b_article = ws.doi_owner_file("10.1/b").relative_to(ws.path).as_posix()
+        ws.doi_index.add("10.1/a", b_article, "pdf", "s")
+
+        result = self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), dois)
+        assert result["errors"] == 0
+        self._check_notes(ws, result)
+        fresh = self._workspace(tmp_path / "fresh", None)
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, dois)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    @pytest.mark.parametrize(
+        "after",
+        [
+            pytest.param({"a": "10.1/r", "b": "10.1/q"}, id="doi-moves-to-b"),
+            pytest.param(
+                {"a": "10.1/q", "b": ("10.1/r", False)},
+                id="b-incomplete",
+            ),
+        ],
+    )
+    def test_rerun_settles_a_respelled_article_like_a_fresh_run(
+        self, tmp_path, grobid, after
+    ) -> None:
+        """b's article is spelled otherwise on disk (a case-insensitive
+        volume). The rerun settles b as a fresh run does (#71).
+        doi-moves-to-b: re-pointing a's DOI to b's article under its on-disk
+        spelling made b's own DOI look like another article's, and b was
+        skipped on every rerun; control on main. b-incomplete: b's new
+        extraction is incomplete, after a run that saved b into its respelled
+        file; main kept the article in valid/ for good, since the index then
+        named it by its on-disk spelling and b's DOI looked like another
+        article's."""
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, {"a": "10.1/q", "b": "10.1/s"})
+        b_article = ws.doi_owner_file("10.1/s")
+        upper = b_article.with_name(
+            b_article.name.removesuffix(".jats.xml").upper() + ".jats.xml"
+        )
+        b_article.rename(upper)
+        if not b_article.exists():
+            pytest.skip("case-sensitive volume")
+
+        def corpus(path: Path) -> dict[str, tuple[str | None, str | None]]:
+            loaded = Workspace.load(path)
+            owners = {
+                loaded.doi_index.get(d)["file"].casefold(): d for d in loaded.doi_index
+            }
+            return {
+                a.relative_to(path).as_posix().casefold(): (
+                    ElementTree.parse(a).findtext(".//{*}article-title"),
+                    owners.get(a.relative_to(path).as_posix().casefold()),
+                )
+                for a in path.glob("*/*.xml")
+            }
+
+        if after["a"] == "10.1/q":
+            # Save b into its respelled file, which the index then names.
+            between = {"a": "10.1/q", "b": "10.1/r"}
+            self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), between)
+        fresh = self._workspace(tmp_path / "fresh", None)
+        with self._incomplete(after):
+            self._run(grobid, tmp_path / "fresh-pdfs", fresh, self._dois(after))
+            for _ in range(2):
+                result = self._run(
+                    grobid,
+                    tmp_path / "pdfs",
+                    Workspace.load(ws.path),
+                    self._dois(after),
+                )
+                assert result["errors"] == 0
+                assert corpus(ws.path) == corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_doi_another_process_saves_during_the_run_makes_a_duplicate(
+        self, tmp_path, grobid
+    ) -> None:
+        """a's new DOI is held by x's earlier article, so the run plans to give
+        it to a; before a is saved, another process gives the DOI to a PMC
+        article. a is then a duplicate of it, and its earlier article goes, as
+        in a fresh run (#71)."""
+        before = {"a": None, "x": "10.1/d"}
+        after = {"a": "10.1/d", "x": "10.1/x"}
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        x_article = ws.doi_owner_file("10.1/d")
+        (a_article,) = [p for p in ws.valid_dir.glob("*.xml") if p != x_article]
+        real = Workspace.plan_pdf_batch
+
+        def plan_then_change(self, *args):
+            plan = real(self, *args)
+            other = Workspace.load(self.path)
+            assert other.doi_index.remove("10.1/d")
+            other.add_file("<article/>", "10.1/d", "pmc", "s", True, "PMC1.xml")
+            return plan
+
+        with patch.object(Workspace, "plan_pdf_batch", plan_then_change):
             result = self._run(grobid, tmp_path / "pdfs", ws, after)
-            self._corpus(ws.path)
-            self._check_notes(ws, result)
-            for r in result["results"]:
-                if r["jats_path"]:
-                    continue
-                # Not saved: its DOI has an article, or its earlier one is kept.
-                doi = after[Path(r["pdf_path"]).stem]
-                kept = [n for n in r["notes"] if n.startswith("kept_earlier_article:")]
-                assert ws.has_doi(doi) or kept, r
-        if settles:
-            assert self._corpus(ws.path) == self._corpus(fresh.path)
-        else:
-            assert any(n.startswith("kept_earlier_article:") for n in r["notes"])
+        records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
+        name = a_article.relative_to(ws.path).as_posix()
+        assert records["a"]["notes"] == [
+            f"removed_earlier_article:{name}",
+            "duplicate_doi_skipped",
+        ]
+        self._check_notes(ws, result)
+        fresh = self._workspace(tmp_path / "fresh", "10.1/d")
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_refused_save_keeps_its_papers_doi_indexed(self, tmp_path, grobid) -> None:
+        """k's new DOI is held by i's earlier article, which goes because i's
+        new DOI is PMC's. Saving k is refused, so the DOI moves to k's earlier
+        article, which holds the same paper, instead of being dropped (#71)."""
+        before = {"i": "10.1/k", "k": None}
+        after = {"i": "10.1/pmc", "k": "10.1/k"}
+        ws = self._workspace(tmp_path / "ws", "10.1/pmc")
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        i_article = ws.doi_owner_file("10.1/k")
+        (k_article,) = [p for p in ws.valid_dir.glob("*.jats.xml") if p != i_article]
+        real = Workspace.add_file
+
+        def refuse_k(self, *args, **kwargs):
+            if ">k 10.1/k</" in kwargs["jats_content"]:
+                raise PermissionError("locked")
+            return real(self, *args, **kwargs)
+
+        with patch.object(Workspace, "add_file", refuse_k):
+            result = self._run(grobid, tmp_path / "pdfs", ws, after)
+        assert result["errors"] == 1
+        assert not i_article.exists()
+        ws = Workspace.load(ws.path)
+        assert ws.doi_owner_file("10.1/k") == k_article
+        self._check_notes(ws, result)
+        self._corpus(ws.path)
+
+        self._run(grobid, tmp_path / "pdfs", ws, after)
+        fresh = self._workspace(tmp_path / "fresh", "10.1/pmc")
+        self._run(grobid, tmp_path / "fresh-pdfs", fresh, after)
+        assert self._corpus(ws.path) == self._corpus(fresh.path)
+
+    @pytest.mark.usefixtures("no_rate_limit")
+    def test_stop_during_extraction_changes_nothing(self, tmp_path, grobid) -> None:
+        """Nothing is saved until every PDF is extracted, so a stop while
+        extracting leaves the workspace as it was (#71). Main had already
+        saved a's new extraction."""
+        before = {"a": "10.1/a", "x": "10.1/x"}
+        ws = self._workspace(tmp_path / "ws", None)
+        self._run(grobid, tmp_path / "pdfs", ws, before)
+        snapshot = self._corpus(ws.path)
+        metadata = {
+            p.name: p.read_bytes() for p in ws.meta_dir.iterdir() if p.is_file()
+        }
+        real = GROBIDClient.process_pdf
+        seen = []
+
+        def stop_at_second(self, *args, **kwargs):
+            seen.append(args)
+            if len(seen) == 2:
+                raise KeyboardInterrupt
+            return real(self, *args, **kwargs)
+
+        with (
+            patch.object(GROBIDClient, "process_pdf", stop_at_second),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            self._run(grobid, tmp_path / "pdfs", ws, {"a": "10.1/new", "x": "10.1/x"})
+        assert self._corpus(ws.path) == snapshot
+        assert {
+            p.name: p.read_bytes() for p in ws.meta_dir.iterdir() if p.is_file()
+        } == metadata
+        assert not list(ws.meta_dir.glob("pdf-batch-*"))
 
     @pytest.mark.usefixtures("no_rate_limit")
     def test_earlier_article_is_kept_while_its_dois_owner_is_missing(
