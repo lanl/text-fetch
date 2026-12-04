@@ -2222,5 +2222,6 @@ def test_lost_move_does_not_index_a_displaced_old_link(tmp_path, link_name):
     assert restored.manifest.statistics["total_valid"] == 1
     assert not (ws.valid_dir / "scan.jats.xml").exists()
     (link,) = restored.meta_dir.glob("displaced-article-*/scan.jats.xml")
-    assert link.is_symlink() and link.readlink() == outside
+    assert link.is_symlink()
+    assert link.samefile(outside)
     assert outside.read_text() == "independent content"
