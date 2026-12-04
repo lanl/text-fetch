@@ -22,7 +22,6 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from filelock import FileLock
@@ -679,9 +678,7 @@ def process_pdf_batch(
 
     with (
         workspace.batch_articles() if workspace else nullcontext(),
-        TemporaryDirectory(dir=workspace.meta_dir, prefix="pdf-batch-")
-        if workspace
-        else nullcontext(None) as stage_dir,
+        workspace.pdf_batch_stage() if workspace else nullcontext(None) as stage_dir,
     ):
         for i, pdf_path in enumerate(pdfs, 1):
             if progress_callback:
@@ -741,7 +738,7 @@ def process_pdf_batch(
                     if stage_dir is None:
                         save(result, doi, jats_filename, jats_xml, is_valid)
                     else:
-                        staged = Path(stage_dir) / f"{len(results)}.xml"
+                        staged = stage_dir / f"{len(results)}.xml"
                         staged.write_bytes(jats_xml.encode("utf-8"))
                         extracted.append(
                             (len(results), result, doi, jats_filename, staged, is_valid)

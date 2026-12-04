@@ -23,13 +23,14 @@ from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from itertools import chain
 from pathlib import Path
-from shutil import copymode
+from shutil import copymode, rmtree
 from stat import S_ISDIR, S_ISREG
+from tempfile import mkdtemp
 from threading import RLock
 from typing import Any
 from unicodedata import normalize
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from .common import file_identity, iter_saved_articles, staged_file
 
@@ -775,6 +776,49 @@ class Workspace:
             self._doi_index = index
             self._manifest = manifest
             self._versions = versions
+
+    @contextmanager
+    def pdf_batch_stage(self) -> Iterator[Path]:
+        """Stage a batch until it is saved and reclaim interrupted batches.
+
+        The workspace lock serializes directory creation, lease acquisition
+        and removal. Each batch holds only its own lease during extraction.
+        The distinct prefix leaves earlier versions' unleased live runs alone.
+        """
+        prefix = "pdf-batch-run-"
+        with self._write_lock:
+            for stage in self.meta_dir.glob(f"{prefix}*"):
+                try:
+                    if not S_ISDIR(stage.lstat().st_mode):
+                        continue
+                    marker = stage / "active.lock"
+                    try:
+                        info = marker.lstat()
+                    except FileNotFoundError:
+                        pass  # Killed before acquiring the lease or during cleanup.
+                    else:
+                        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            continue
+                    # Release before deletion for Windows. Other runs cannot
+                    # acquire this directory while we hold the workspace lock.
+                    with FileLock(marker, timeout=0):
+                        pass
+                    rmtree(stage)
+                except Timeout:
+                    continue
+                except OSError as exc:
+                    logger.warning(
+                        "Cannot remove abandoned PDF batch %s: %s", stage, exc
+                    )
+            stage = Path(mkdtemp(prefix=prefix, dir=self.meta_dir))
+            lease = FileLock(stage / "active.lock")
+            lease.acquire()
+        try:
+            yield stage
+        finally:
+            with self._write_lock:
+                lease.release()
+                rmtree(stage)
 
     @contextmanager
     def batch_articles(self) -> Iterator[None]:
@@ -1549,9 +1593,17 @@ class Workspace:
             shutil.rmtree(self.incomplete_dir)
 
         originals = self.path / "pdfs" / "osti"
-        if not originals.parent.is_symlink() and not originals.is_symlink() and originals.is_dir():
+        if (
+            not originals.parent.is_symlink()
+            and not originals.is_symlink()
+            and originals.is_dir()
+        ):
             for pdf in originals.glob("*.pdf"):
-                if pdf.stem.isascii() and pdf.stem.isdecimal() and (pdf.is_symlink() or pdf.is_file()):
+                if (
+                    pdf.stem.isascii()
+                    and pdf.stem.isdecimal()
+                    and (pdf.is_symlink() or pdf.is_file())
+                ):
                     pdf.unlink()
 
         # Recreate directories

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 from xml.etree import ElementTree
 
 import pytest
 from click.testing import CliRunner
+from text_fetch import workspace as workspace_module
 from text_fetch.cli import cli
 from text_fetch.common import sha1_of_file
 from text_fetch.grobid import GROBIDClient, get_default_xslt_path
@@ -22,8 +25,69 @@ from text_fetch.pdf import (
 )
 from text_fetch.pmc import JATSValidator, ValidationStatus
 from text_fetch.preprint_files import owns_legacy_pdf_name
-from text_fetch import workspace as workspace_module
 from text_fetch.workspace import Workspace
+
+
+def test_reclaim_killed_batch_without_touching_live_extractions(tmp_path):
+    ws = Workspace.init(tmp_path / "workspace")
+    script = """
+import sys
+from pathlib import Path
+from text_fetch.workspace import Workspace
+
+ws = Workspace.load(sys.argv[1])
+with ws.pdf_batch_stage() as stage:
+    (stage / "0.xml").write_bytes(b"staged")
+    print(stage, flush=True)
+    sys.stdin.readline()
+"""
+    legacy = ws.meta_dir / "pdf-batch-oldstage"
+    legacy.mkdir()
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(ws.path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            stage = Path(child.stdout.readline().strip())
+            with ws.pdf_batch_stage() as concurrent:
+                assert (stage / "0.xml").read_bytes() == b"staged"
+                assert concurrent != stage
+            child.kill()
+            child.wait(timeout=10)
+            assert stage.is_dir()
+            with ws.pdf_batch_stage() as recovered:
+                assert recovered.is_dir()
+                assert not stage.exists()
+                assert legacy.is_dir()
+        finally:
+            child.kill()
+
+
+def test_inaccessible_or_shared_stage_marker_is_left_alone(tmp_path, monkeypatch):
+    ws = Workspace.init(tmp_path / "workspace")
+    inaccessible = ws.meta_dir / "pdf-batch-run-inaccessible"
+    shared = ws.meta_dir / "pdf-batch-run-shared"
+    inaccessible.mkdir()
+    shared.mkdir()
+    source = tmp_path / "original"
+    source.write_bytes(b"preserve")
+    (shared / "active.lock").hardlink_to(source)
+    lstat = Path.lstat
+
+    def inspect(path):
+        if path == inaccessible / "active.lock":
+            raise PermissionError(path)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    with ws.pdf_batch_stage() as stage:
+        assert stage.is_dir()
+        assert source.read_bytes() == b"preserve"
+        assert shared.is_dir()
+        assert inaccessible.is_dir()
 
 
 class TestFindPdfs:
@@ -1431,7 +1495,7 @@ class TestEarlierExtractions:
         ws = self._workspace(tmp_path / "ws", None)
         self._run(grobid, tmp_path / "pdfs", ws, before)
         x_article = ws.doi_owner_file("10.1/d")
-        (a_article,) = [p for p in ws.valid_dir.glob("*.xml") if p != x_article]
+        (a_article,) = (p for p in ws.valid_dir.glob("*.xml") if p != x_article)
         real = Workspace.plan_pdf_batch
 
         def plan_then_change(self, *args):
@@ -1464,7 +1528,7 @@ class TestEarlierExtractions:
         ws = self._workspace(tmp_path / "ws", "10.1/pmc")
         self._run(grobid, tmp_path / "pdfs", ws, before)
         i_article = ws.doi_owner_file("10.1/k")
-        (k_article,) = [p for p in ws.valid_dir.glob("*.jats.xml") if p != i_article]
+        (k_article,) = (p for p in ws.valid_dir.glob("*.jats.xml") if p != i_article)
         real = Workspace.add_file
 
         def refuse_k(self, *args, **kwargs):
