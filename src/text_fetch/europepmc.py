@@ -1750,10 +1750,10 @@ def fetch_europepmc(
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
         update: Fetch by full-text availability with a seven-day overlap after
-            this search's last complete run (requires workspace). The date filters ``FT_CDATE`` and is added to the
-            search, whether built or given as ``query``. A list of
-            ``pmcids`` isn't a search, so it respects only the result limit and doesn't
-            set the date.
+            this search's last complete run (requires workspace). The date filters
+            ``FT_CDATE`` in both built and explicit queries. Explicit ``pmcids``
+            apply publication-type filters and preferences before the result limit
+            and leave the search's update date unchanged.
         email: Email for NCBI API (required for PMC-source articles).
         api_key: Optional NCBI API key for higher rate limits.
         checkpoint_name: Checkpoint to save progress in and resume from,
