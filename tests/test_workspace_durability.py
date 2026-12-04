@@ -413,7 +413,8 @@ def _workspace_with_earlier_pdf_article(path: Path) -> Workspace:
 
 
 @pytest.mark.parametrize("halt", ["after-intent", "after-unlink"])
-def test_interrupted_removal_of_earlier_pdf_article_finishes(tmp_path, halt):
+@pytest.mark.parametrize("displaced", [False, True])
+def test_interrupted_removal_of_earlier_pdf_article_finishes(tmp_path, halt, displaced):
     ws = _workspace_with_earlier_pdf_article(tmp_path)
     writer = dedent("""
         import os, sys
@@ -443,7 +444,15 @@ def test_interrupted_removal_of_earlier_pdf_article_finishes(tmp_path, halt):
     # Versions that predate removals require this field, so they refuse the
     # record instead of replaying it as a publication of the file.
     assert "reclassified" not in intent
+    if displaced:
+        target = ws.valid_dir / "abc.jats.xml"
+        target.unlink(missing_ok=True)
+        target.mkdir()
+        (target / "keep").write_text("saved")
     restored = Workspace.load(tmp_path)
+    if displaced:
+        (saved,) = restored.meta_dir.glob("displaced-article-*/abc.jats.xml/keep")
+        assert saved.read_text() == "saved"
     assert not (restored.valid_dir / "abc.jats.xml").exists()
     assert set(restored.doi_index) == {"10.1234/pmc"}
     assert restored.manifest.statistics["total_valid"] == 1
@@ -2029,3 +2038,190 @@ def test_corrupt_index_stops_fetch_until_restored(tmp_path: Path) -> None:
     result = runner.invoke(cli, ["workspace", "status", str(ws.path)])
     assert result.exit_code == 0, result.output
     assert "Unique DOIs: 1" in result.output
+
+
+@pytest.mark.parametrize("entry", ["folder", "fifo", "link"])
+@pytest.mark.parametrize("was_valid", [False, True], ids=["replace", "move"])
+@pytest.mark.parametrize("stop", ["publishing-article.json", "scan.jats.xml"])
+def test_displaced_publication_target_can_be_reopened(tmp_path, entry, was_valid, stop):
+    ws = _workspace_with_pdf_article(tmp_path / "workspace", was_valid)
+    _run_interrupted_writer(_STOP_AFTER, ws.path, stop)
+    target = ws.incomplete_dir / "scan.jats.xml"
+    target.unlink(missing_ok=True)
+    if entry == "folder":
+        target.mkdir()
+        (target / "keep").write_text("user data")
+    elif entry == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("requires FIFO support")
+        os.mkfifo(target)
+    else:
+        try:
+            target.symlink_to(tmp_path / "missing")
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    reopened = Workspace.load(ws.path)
+    (saved,) = ws.meta_dir.glob("displaced-article-*/scan.jats.xml")
+    assert os.path.lexists(saved)
+    if entry == "folder":
+        assert (saved / "keep").read_text() == "user data"
+    assert not reopened._publication_path.exists()
+    if stop == "publishing-article.json":
+        assert target.read_text() == "<new/>"
+        assert reopened.doi_owner_file("10.1234/new") == target
+    else:
+        assert not target.exists()
+        assert not reopened.has_doi("10.1234/new")
+        assert reopened.has_doi("10.1234/scan") is was_valid
+    for key in ("total_valid", "total_incomplete", "unique_dois"):
+        assert reopened.manifest.statistics[key] == reopened.get_statistics()[key]
+    reopened.flush()
+    assert set(Workspace.load(ws.path).doi_index) == set(reopened.doi_index)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+def test_normal_write_preserves_special_entry(tmp_path):
+    ws = Workspace.init(tmp_path)
+    path = ws.valid_dir / "paper.xml"
+    os.mkfifo(path)
+    with pytest.raises(WorkspaceError, match="regular workspace article"):
+        ws.add_file("<article/>", "10.1/test", "pmc", "s", True, "paper.xml")
+    assert path.is_fifo()
+    assert not ws._publication_path.exists()
+    assert not Workspace.load(ws.path).has_doi("10.1/test")
+
+
+@pytest.mark.parametrize("stop", ["publishing-article.json", "scan.jats.xml"])
+@pytest.mark.parametrize("was_valid", [True, False], ids=["move", "replace"])
+def test_displaced_article_metadata_follows_surviving_file(tmp_path, was_valid, stop):
+    ws = Workspace.init(tmp_path)
+    # Interrupt the second publication of an ongoing batch. Both the previous
+    # article labels and the unrelated article are still in the pending batch.
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        with ws.batch_articles():
+            ws.add_file("<other/>", None, "pdf", "s", True, "other.xml",
+                        publication_types=["Conference"])
+            ws.add_file("<old/>", "10.1234/old", "pdf", "s", sys.argv[3] == "valid",
+                        "scan.jats.xml", pdf_sha1="abc", publication_types=["Review"])
+            real = os.replace
+            def stop_after(src, dst):
+                real(src, dst)
+                if Path(dst).name == sys.argv[2]:
+                    os._exit(73)
+            os.replace = stop_after
+            ws.add_file("<new/>", "10.1234/new", "pdf", "s", False,
+                        "scan.jats.xml", pdf_sha1="abc", publication_types=["Editorial"])
+    """)
+    _run_interrupted_writer(
+        writer, ws.path, stop, "valid" if was_valid else "incomplete"
+    )
+    target = ws.incomplete_dir / "scan.jats.xml"
+    target.unlink(missing_ok=True)
+    target.mkdir()
+    expected = {"valid/other.xml": ["Conference"]}
+    if stop == "publishing-article.json":
+        expected["incomplete/scan.jats.xml"] = ["Editorial"]
+    elif was_valid:
+        expected["valid/scan.jats.xml"] = ["Review"]
+    for _ in range(2):
+        reopened = Workspace.load(ws.path)
+        assert {
+            name: article["source_types"]["pdf"]
+            for name, article in reopened.manifest.articles.items()
+        } == expected
+        reopened.flush()
+
+
+def test_recovery_checks_backup_parent_before_restoring(tmp_path):
+    ws = _workspace_with_pdf_article(tmp_path / "ws", True)
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    previous = tmp_path / "previous-valid"
+    ws.valid_dir.rename(previous)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    backup = elsewhere / ".text-fetch-article.old"
+    backup.write_text("independent data")
+    try:
+        ws.valid_dir.symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(WorkspaceError, match="leaves the workspace"):
+        Workspace.load(ws.path)
+    assert backup.read_text() == "independent data"
+    assert not (elsewhere / "scan.jats.xml").exists()
+    ws.valid_dir.unlink()
+    previous.rename(ws.valid_dir)
+    assert Workspace.load(ws.path).has_doi("10.1234/scan")
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "previous-journal"])
+def test_lost_move_keeps_original_filename_and_metadata(tmp_path, legacy):
+    ws = Workspace.init(tmp_path)
+    ws.add_file(
+        "<old/>",
+        "10.1234/old",
+        "pdf",
+        "s",
+        True,
+        "Scan.jats.xml",
+        pdf_sha1="abc",
+        publication_types=["Review"],
+    )
+    if not (ws.valid_dir / "scan.jats.xml").exists():
+        pytest.skip("case-sensitive volume")
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    if legacy:
+        journal = json.loads(ws._publication_path.read_text())
+        assert journal.pop("previous_article") == "valid/Scan.jats.xml"
+        ws._publication_path.write_text(json.dumps(journal))
+    reopened = Workspace.load(ws.path)
+    assert "Scan.jats.xml" in os.listdir(ws.valid_dir)
+    assert reopened.manifest.articles["valid/Scan.jats.xml"]["source_types"]["pdf"] == [
+        "Review"
+    ]
+    reopened.add_file(
+        "<next/>",
+        "10.1234/next",
+        "pdf",
+        "s",
+        True,
+        "scan.jats.xml",
+        pdf_sha1="abc",
+        publication_types=["Editorial"],
+    )
+    saved = Workspace.load(ws.path)
+    assert list(saved.manifest.articles) == ["valid/Scan.jats.xml"]
+    assert saved.manifest.articles["valid/Scan.jats.xml"]["source_types"]["pdf"] == [
+        "Editorial"
+    ]
+    assert set(saved.doi_index) == {"10.1234/next"}
+
+
+@pytest.mark.parametrize("link_name", ["scan.jats.xml", ".text-fetch-article.old"])
+def test_lost_move_does_not_index_a_displaced_old_link(tmp_path, link_name):
+    ws = _workspace_with_pdf_article(tmp_path / "ws", True)
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    (ws.valid_dir / ".text-fetch-article.old").unlink()
+    outside = tmp_path / "other.xml"
+    outside.write_text("independent content")
+    try:
+        (ws.valid_dir / link_name).symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    restored = Workspace.load(ws.path)
+    assert set(restored.doi_index) == {"10.1234/pmc"}
+    assert set(restored.manifest.articles) == {"valid/PMC1.xml"}
+    assert restored.manifest.statistics["total_valid"] == 1
+    assert not (ws.valid_dir / "scan.jats.xml").exists()
+    (link,) = restored.meta_dir.glob("displaced-article-*/scan.jats.xml")
+    assert link.is_symlink()
+    assert link.samefile(outside)
+    assert outside.read_text() == "independent content"
