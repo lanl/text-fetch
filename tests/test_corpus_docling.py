@@ -10,7 +10,6 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
-
 from text_fetch import corpus_docling
 from text_fetch.cli import cli
 from text_fetch.corpus_docling import (
@@ -804,3 +803,79 @@ def test_config_command_displays_pdf_section(
     assert "[pdf]" in res.output
     assert "backend: docling" in res.output
     assert "docling_model: ibm-granite/granite-docling-258M" in res.output
+
+
+@pytest.mark.parametrize(
+    ("tops", "boxes", "expected"),
+    [
+        ([50], [(47, 105), (113, 155), (163, 205), (213, 255)], 1),
+        ([20, 56], [(60, 122), (180, 253)], 2),
+        ([20, 34], [(71, 121), (121, 172)], 2),
+        ([20, 34], [(71, 121), (121, 172), (220, 270)], 3),
+    ],
+    ids=["single", "two-lines", "touching-lines", "touching-lines-with-phantom"],
+)
+def test_repeated_granite_rows_require_raster_evidence(tops, boxes, expected):
+    Image = pytest.importorskip("PIL.Image")
+    from lxml import etree
+    from text_fetch.corpus_docling import extract_pdf_with_docling
+
+    sentence = "Calibration factor: seventeen volts."
+    # Model boxes from #79 point at different rows even for phantom copies.
+    tags = (
+        "<doctag>"
+        + "".join(
+            f"<text><loc_6><loc_{top}><loc_493><loc_{bottom}>{sentence}</text>"
+            for top, bottom in boxes
+        )
+        + "</doctag>"
+    )
+
+    class Converter:
+        runtime = "transformers"
+        model_id = "fixture"
+
+        def convert_image(self, image):
+            return tags
+
+    def raster(_):
+        page = Image.new("L", (550, 140), 255)
+        for top in tops:
+            for x in range(12, 500, 8):
+                page.paste(0, (x, top, x + 5, top + 14))
+        return page
+
+    sample = Path(__file__).parent / "fixtures" / "corpus" / "scan.pdf"
+    result = extract_pdf_with_docling(
+        sample,
+        Path("scan.pdf"),
+        converter=Converter(),
+        render_pages=lambda *_: iter([(0, b"")]),
+        image_loader=raster,
+    )
+    root = etree.fromstring(result.jats_bytes)
+    assert root.xpath("//body//p/text()") == [sentence] * expected
+    assert "".join(root.xpath("//abstract//text()")).count(sentence) == expected
+
+
+def test_issue_79_calibration_scan():
+    pytest.importorskip("PIL")
+    pytest.importorskip("pypdfium2")
+    from lxml import etree
+    from text_fetch.corpus_docling import extract_pdf_with_docling
+
+    sentence = "Calibration factor: seventeen volts."
+
+    class Converter:
+        runtime = "transformers"
+        model_id = "regression"
+
+        def convert_image(self, img):
+            # Unedited output from the CPU Transformers backend on this PDF.
+            return source.with_suffix(".doctags").read_text(encoding="utf-8")
+
+    source = Path(__file__).parent / "fixtures" / "docling" / "calibration.pdf"
+    result = extract_pdf_with_docling(source, Path(source.name), converter=Converter())
+    article = etree.fromstring(result.jats_bytes)
+    assert article.xpath("//body//p/text()") == [sentence]
+    assert "".join(article.xpath("//abstract//text()")).count(sentence) == 1

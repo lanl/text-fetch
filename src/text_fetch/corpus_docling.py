@@ -19,6 +19,7 @@ import inspect
 import io
 import os
 import platform
+import re
 import struct
 import sys
 import zlib
@@ -807,6 +808,72 @@ def _preflight_pdf_metadata(path: Path) -> tuple[str, int]:
     return title, page_count
 
 
+# The 258M model describes paragraph boxes in units of 1/500 of a page.
+_LOCATED_TEXT = re.compile(
+    r"<text>\s*<loc_(\d{1,3})><loc_(\d{1,3})><loc_(\d{1,3})><loc_(\d{1,3})>([^<>]+)</text>"
+)
+
+
+def _check_repeated_scan_line(doctags: str, image: Any) -> str:
+    """Drop phantom rows only on a scan with one visible line of ink."""
+    if doctags.count("<text>") < 2 or not hasattr(image, "convert"):
+        return doctags
+    lines = list(_LOCATED_TEXT.finditer(doctags))
+    if len(lines) < 2 or len({m[5].strip() for m in lines}) != 1:
+        return doctags
+    # Restrict the correction to a page made entirely of copies of one
+    # plain-text line. Preserve mixed layouts and differently placed columns.
+    rest = _LOCATED_TEXT.sub("", doctags)
+    if re.sub(r"</?(?:doctag|doctags|doclang)>|<\|[^>]*\|>|</s>|<s>|\s+", "", rest):
+        return doctags
+    boxes = [tuple(int(v) for v in m.groups()[:4]) for m in lines]
+    x0, _, x1, _ = boxes[0]
+    last_y = -1
+    for left, top, right, bottom in boxes:
+        if not (0 <= left < right <= 500 and last_y <= top < bottom <= 500):
+            return doctags
+        if abs(left - x0) > 10 or abs(right - x1) > 10:
+            return doctags
+        last_y = bottom
+
+    # Require an unbroken band of ink with clear space above and below.
+    # Faint marks count as ink, so a second printed line or a noisy scan
+    # conservatively retains the original transcription.
+    with image.convert("L") as gray, gray.point(lambda v: 255 if v < 250 else 0) as ink:
+        cols, rows = (bytes(axis) for axis in ink.getprojection())
+        band = rows.strip(b"\0")
+        if (
+            not band
+            or 0 in band
+            or not rows.startswith(b"\0")
+            or not rows.endswith(b"\0")
+        ):
+            return doctags
+        typical_height = max(bottom - top for _, top, _, bottom in boxes)
+        if len(band) > 2 * typical_height * gray.height / 500:
+            return doctags
+        # Ink from adjacent real lines can touch and look like one band.
+        # At least one claimed row must be entirely blank, and two boxes
+        # mostly spanned by ink are evidence for two printed rows, even
+        # when rounding the coordinates adds a few white edge pixels.
+        supports = []
+        for _, top, _, bottom in boxes:
+            region = rows[
+                top * gray.height // 500 : (bottom * gray.height + 499) // 500
+            ]
+            supports.append((any(region), 5 * sum(region) >= 4 * len(region)))
+        if (
+            all(has_ink for has_ink, _ in supports)
+            or sum(mostly_ink for _, mostly_ink in supports) > 1
+        ):
+            return doctags
+        # Two separately positioned labels can share a baseline.
+        if b"\0" * len(band) in cols.strip(b"\0"):
+            return doctags
+    end = lines[0].end()
+    return doctags[:end] + _LOCATED_TEXT.sub("", doctags[end:])
+
+
 def extract_pdf_with_docling(
     path: Path,
     relative: Path,
@@ -871,7 +938,9 @@ def extract_pdf_with_docling(
             for page_idx, png_bytes in rendered:
                 img = load_image(png_bytes)
                 try:
-                    page_doctags[page_idx] = active_converter.convert_image(img)
+                    page_doctags[page_idx] = _check_repeated_scan_line(
+                        active_converter.convert_image(img), img
+                    )
                 finally:
                     close_img = getattr(img, "close", None)
                     if callable(close_img):

@@ -38,7 +38,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "3.12"
-      - run: uv sync --locked --extra dev --no-editable
+      - run: uv sync --locked --extra dev --extra ocr --no-editable
       - run: uv run --no-sync text-fetch corpus import --help
       - run: uv run --no-sync pytest -q tests/test_corpus.py tests/test_corpus_docling.py tests/test_corpus_ocr.py tests/test_corpus_pdf.py tests/test_docling_jats.py tests/test_pdf_batch.py
       - run: uv run --no-sync pytest -q tests/test_workspace_durability.py
