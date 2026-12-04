@@ -44,6 +44,11 @@ def test_cap_after_normalization(tmp_path, expansion_apis, expand, preview):
         if not expand:
             assert apis.mock.request_history == []
     else:
+        assert (
+            source["details"]["articles_found"]
+            == source["details"]["full_text_available"]
+            == 1
+        )
         assert apis.downloads == (["PMC1", "PMC11", "PMC12"] if expand else ["PMC1"])
     assert all(
         "pmc2" not in request.url.lower() for request in apis.mock.request_history

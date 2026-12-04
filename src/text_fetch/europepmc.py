@@ -1612,6 +1612,7 @@ def fetch_europepmc(
     # Get articles either by search or by PMCIDs. An empty list means
     # "fetch nothing", not "search everything": with no search terms the
     # query would match all of Europe PMC's open-access full text.
+    duplicate_ids = 0
     if pmcids is not None:
         requested = []
         for pmcid in pmcids:
@@ -1644,7 +1645,6 @@ def fetch_europepmc(
                     logger.error("PMCID not found in Europe PMC: %s", pmcid)
                 stats["errors"] += 1
         stats["articles_found"] = len(articles) + stats["skipped"]
-        stats["skipped"] += duplicate_ids
     else:
         # Execute the filtered query used by the checkpoint.
         assert query is not None
@@ -1679,6 +1679,7 @@ def fetch_europepmc(
     # regardless of Europe PMC's has_full_text flag
     fetchable = [a for a in articles if a.pmcid]
     stats["full_text_available"] = len(fetchable) + stats["skipped"]
+    stats["skipped"] += duplicate_ids
 
     if verbose:
         logger.info("%d have PMCIDs (downloadable from NCBI)", len(fetchable))
