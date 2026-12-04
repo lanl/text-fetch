@@ -66,6 +66,30 @@ with ws.pdf_batch_stage() as stage:
             child.kill()
 
 
+def test_inaccessible_or_shared_stage_marker_is_left_alone(tmp_path, monkeypatch):
+    ws = Workspace.init(tmp_path / "workspace")
+    inaccessible = ws.meta_dir / "pdf-batch-run-inaccessible"
+    shared = ws.meta_dir / "pdf-batch-run-shared"
+    inaccessible.mkdir()
+    shared.mkdir()
+    source = tmp_path / "original"
+    source.write_bytes(b"preserve")
+    (shared / "active.lock").hardlink_to(source)
+    lstat = Path.lstat
+
+    def inspect(path):
+        if path == inaccessible / "active.lock":
+            raise PermissionError(path)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    with ws.pdf_batch_stage() as stage:
+        assert stage.is_dir()
+        assert source.read_bytes() == b"preserve"
+        assert shared.is_dir()
+        assert inaccessible.is_dir()
+
+
 class TestFindPdfs:
     """Tests for find_pdfs function."""
 

@@ -788,12 +788,17 @@ class Workspace:
         prefix = "pdf-batch-run-"
         with self._write_lock:
             for stage in self.meta_dir.glob(f"{prefix}*"):
-                if stage.is_symlink() or not stage.is_dir():
-                    continue
-                marker = stage / "active.lock"
-                if marker.is_symlink() or (_lexists(marker) and not marker.is_file()):
-                    continue
                 try:
+                    if not S_ISDIR(stage.lstat().st_mode):
+                        continue
+                    marker = stage / "active.lock"
+                    try:
+                        info = marker.lstat()
+                    except FileNotFoundError:
+                        pass  # Killed before acquiring the lease or during cleanup.
+                    else:
+                        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            continue
                     # Release before deletion for Windows. Other runs cannot
                     # acquire this directory while we hold the workspace lock.
                     with FileLock(marker, timeout=0):
