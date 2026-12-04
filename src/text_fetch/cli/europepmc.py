@@ -30,6 +30,7 @@ from ._common import (
     orcid_option,
     output_location,
     preview_error,
+    search_dates,
     show_previews,
     source_result,
 )
@@ -66,6 +67,13 @@ def europepmc(ctx: click.Context) -> None:
 @europepmc.command(name="fetch")
 @agent_command
 @orcid_option
+@click.option(
+    "--expansion-date-from",
+    help="Earliest publication date for linked papers (YYYY-MM-DD)",
+)
+@click.option(
+    "--expansion-date-to", help="Latest publication date for linked papers (YYYY-MM-DD)"
+)
 @click.option("--query", help="Raw Lucene query string")
 @click.option("--author", help="Author name")
 @click.option("--keyword", multiple=True, help="Keywords to search")
@@ -180,6 +188,8 @@ def europepmc_fetch(
     expand_references: bool,
     expand_citations: bool,
     expand: bool,
+    expansion_date_from: str | None,
+    expansion_date_to: str | None,
     expansion_depth: int,
     max_expansion: int,
     dry_run: bool,
@@ -289,6 +299,12 @@ def europepmc_fetch(
     do_expand_cites = expand_citations or expand
     has_expansion = do_expand_refs or do_expand_cites
 
+    expansion_dates = search_dates(expansion_date_from, expansion_date_to)
+    if expansion_dates and not has_expansion:
+        raise click.UsageError(
+            "Expansion dates require --expand, --expand-references, or --expand-citations"
+        )
+
     # Resolve max_expansion (0 means unlimited)
     effective_max_expansion = max_expansion if max_expansion > 0 else None
     seed_ids = list(dict.fromkeys(normalize_pmcid(i) for i in pmcid)) or None
@@ -385,7 +401,10 @@ def europepmc_fetch(
             dry: bool, expansion_plan: ExpansionPlan | None = None
         ) -> dict[str, Any]:
             return _handle_europepmc_expansion(
-                config=SearchConfig(max_results_per_source=max_results or 0),
+                config=SearchConfig(
+                    max_results_per_source=max_results or 0,
+                    expansion_date_range=expansion_dates,
+                ),
                 seed_query=seed_query,
                 seed_pmcids=seed_ids,
                 output_dir=Path(out),
@@ -546,6 +565,11 @@ def europepmc_fetch(
             "expand_citations": do_expand_cites,
             "expansion_depth": expansion_depth,
             "max_expansion": max_expansion,
+            **(
+                {"expansion_date_range": expansion_dates.to_dict()}
+                if expansion_dates
+                else {}
+            ),
         }
         ws.record_search(
             config=search_config,
@@ -587,6 +611,15 @@ def europepmc_fetch(
     if has_expansion:
         result["expansion"] = {
             "expanded": expanded,
+            **(
+                {
+                    "excluded_by_date": expansion.get("expansion_stats", {}).get(
+                        "excluded_by_date", 0
+                    )
+                }
+                if expansion_dates
+                else {}
+            ),
             "fetched": stats["expanded_fetched"],
             "valid": stats["expanded_valid"],
             "errors": stats["expanded_errors"],
@@ -691,6 +724,10 @@ def _report_expansion(plan: ExpansionPlan, output_dir: Path) -> None:
         },
         "layers": stats.get("layers", []),
     }
+    if "expansion_date_range" in plan.expansion_config:
+        manifest["expansion_config"]["expansion_date_range"] = plan.expansion_config[
+            "expansion_date_range"
+        ]
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "expansion_manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"

@@ -169,6 +169,18 @@ def _recent_dates(days: int) -> tuple[str, str]:
     return (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
 
 
+def listing_dates(
+    start_date: str | None, end_date: str | None, days: int | None
+) -> tuple[str, str]:
+    """Freeze both bounds of a posting-date listing before paging it."""
+    if days or not (start_date or end_date):
+        return _recent_dates(days or 30)
+    # Both preprint servers began after 2000. The details API needs two
+    # dates even when the user wants everything up to an end date.
+    end = end_date or datetime.now().strftime("%Y-%m-%d")
+    return start_date or min("2000-01-01", end), end
+
+
 class BiorxivClient:
     """bioRxiv/medRxiv API client with rate limiting.
 
@@ -573,10 +585,7 @@ class BiorxivClient:
         Returns:
             List of matching articles.
         """
-        if days or not start_date or not end_date:
-            # The recent-days endpoint does not accept a cursor. Freeze both
-            # dates before paging so the interval also stays fixed at midnight.
-            start_date, end_date = _recent_dates(days or 30)
+        start_date, end_date = listing_dates(start_date, end_date, days)
 
         return list(
             self.iter_by_date_range(start_date, end_date, category, max_results)

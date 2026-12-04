@@ -363,6 +363,15 @@ def unified_fetch(
                     "without_pmcid": pmcid_lookup.get("without_pmcid", 0),
                     "pmid_lookup_failed": pmcid_lookup.get("lookup_failed", 0),
                     "plan_reused": expansion_result.get("plan_reused"),
+                    **(
+                        {
+                            "excluded_by_date": expansion_result["expansion_stats"].get(
+                                "excluded_by_date", 0
+                            )
+                        }
+                        if config.expansion_date_range
+                        else {}
+                    ),
                 }
                 source_stats = _expansion_source_stats(expansion_result)
             else:
@@ -662,6 +671,8 @@ def _handle_europepmc_expansion(
     matcher = config.author_matcher("europepmc")
     if matcher:
         expansion_config["author_profile"] = matcher.key
+    if config.expansion_date_range:
+        expansion_config["expansion_date_range"] = config.expansion_date_range.to_dict()
     if seed_pmcids is not None:
         expansion_config["seed_pmcids"] = seed_pmcids
     search_key = compute_config_hash({"query": base_query, **expansion_config})
@@ -900,6 +911,7 @@ def _build_expansion_plan(
         depth=expansion_config["depth"],
         max_expansion=expansion_config["max_expansion"],
         progress_callback=expansion_progress,
+        expansion_date_range=config.expansion_date_range,
     )
 
     if (

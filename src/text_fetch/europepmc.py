@@ -37,6 +37,7 @@ import requests
 
 from .authors import Author, AuthorMatcher, AuthorPaper, epmc_author
 from .common import RateLimiter, error_code, normalize_pmcid
+from .query import DateRange
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -1015,6 +1016,107 @@ def _article_to_dict(article: EuropePMCArticle) -> dict:
 # =============================================================================
 
 
+class _ExpansionDates:
+    """Resolve publication dates at the precision needed for an inclusive interval."""
+
+    def __init__(self, dates: DateRange) -> None:
+        if errors := dates.validate():
+            raise ValueError(", ".join(errors))
+        self.start = (dates.start or "0001/01/01").replace("/", "-")
+        self.end = (dates.end or "9999/12/31").replace("/", "-")
+        self.resolved: dict[tuple[str, str], bool | None] = {}
+        self.excluded: list[tuple[set[str], bool]] = []
+        self.eligible_keys: set[str] = set()
+
+    def _classify(self, exact: Any, year: Any) -> bool | None:
+        """True inside, False outside, None when more precision is needed."""
+        if isinstance(exact, str):
+            try:
+                value = datetime.strptime(exact, "%Y-%m-%d").date().isoformat()
+                return self.start <= value <= self.end
+            except ValueError:
+                pass
+        year = str(year)
+        if len(year) != 4 or not year.isascii() or not year.isdecimal():
+            return None
+        first, last = year + "-01-01", year + "-12-31"
+        if first > self.end or last < self.start:
+            return False
+        if self.start <= first and last <= self.end:
+            return True
+        return None
+
+    def filter(
+        self, client: EuropePMCClient, papers: list[dict], seen: set[str]
+    ) -> tuple[list[dict], bool]:
+        """Resolve only missing/ambiguous dates and retain partial lookup successes."""
+        pending: dict[str, set[str]] = {"PMC": set(), "MED": set()}
+        states = []
+        for paper in papers:
+            keys = _get_identity_keys(paper)
+            status = self._classify(
+                paper.get("firstPublicationDate") or paper.get("publicationDate"),
+                paper.get("pubYear") or paper.get("year"),
+            )
+            source, identifier = _get_best_id(paper)
+            native_id = (source, identifier) if source and identifier else None
+            if (
+                keys
+                and not keys & seen
+                and status is None
+                and native_id
+                and native_id[0] in pending
+                and native_id not in self.resolved
+            ):
+                pending[native_id[0]].add(native_id[1])
+            states.append((keys, status, native_id))
+
+        failed = False
+        for source, ids in pending.items():
+            if not ids:
+                continue
+            found, failures = client._lookup_ids(
+                sorted(ids), "PMCID" if source == "PMC" else "PMID"
+            )
+            failed_ids = set(failures)
+            failed |= bool(failed_ids)
+            for identifier in ids - failed_ids:
+                article = found.get(identifier)
+                decision = None
+                if article:
+                    exact = article.first_publication_date
+                    decision = self._classify(
+                        exact.date().isoformat() if exact else None, article.pub_year
+                    )
+                self.resolved[source, identifier] = decision
+
+        kept = []
+        for paper, (keys, status, native_id) in zip(papers, states, strict=True):
+            if not keys or keys & seen:
+                kept.append(paper)
+                continue
+            if status is None and native_id:
+                status = self.resolved.get(native_id)
+            if status:
+                kept.append(paper)
+                self.eligible_keys.update(keys)
+            else:
+                self.excluded.append((keys, status is None))
+        return kept, failed
+
+    def statistics(self) -> dict[str, int]:
+        """Count each discoverable excluded paper once across citation lists."""
+        counted = set(self.eligible_keys)
+        excluded = unknown = 0
+        # Prefer a known out-of-range date over an undated duplicate.
+        for keys, undated in sorted(self.excluded, key=lambda item: item[1]):
+            if not keys & counted:
+                excluded += 1
+                unknown += undated
+            counted.update(keys)
+        return {"excluded_by_date": excluded, "unknown_publication_date": unknown}
+
+
 def expand_papers(
     client: EuropePMCClient,
     seeds: list[EuropePMCArticle],
@@ -1025,6 +1127,7 @@ def expand_papers(
     progress_callback: Callable[[str, int, int], None] | None = None,
     *,
     collect_seed_links: bool = False,
+    expansion_date_range: DateRange | None = None,
 ) -> ExpansionResult:
     """Expand seed papers by following citation relationships.
 
@@ -1038,6 +1141,7 @@ def expand_papers(
         expand_citations: If True, follow citations (papers citing seeds).
         depth: Number of expansion hops (1 = direct only).
         max_expansion: Optional cap on total expanded papers.
+        expansion_date_range: Optional inclusive publication dates for linked papers.
         progress_callback: Optional callback(stage, current, total).
         collect_seed_links: Count distinct seeds directly linked to each expanded
             paper, inspecting the remaining seeds even after filling the cap.
@@ -1048,12 +1152,16 @@ def expand_papers(
     from collections import deque
 
     # Track configuration
-    config = {
+    config: dict[str, Any] = {
         "expand_references": expand_references,
         "expand_citations": expand_citations,
         "depth": depth,
         "max_expansion": max_expansion,
     }
+
+    dates = _ExpansionDates(expansion_date_range) if expansion_date_range else None
+    if expansion_date_range:
+        config["expansion_date_range"] = expansion_date_range.to_dict()
 
     # Initialize tracking
     seen_keys: set[str] = set()
@@ -1204,16 +1312,25 @@ def expand_papers(
 
                 if related:
                     covered.add(direction)
+                received = len(related)
+                if dates:
+                    related, dates_failed = dates.filter(client, related, seen_keys)
+                    if dates_failed:
+                        id_issues["lookup_failed"].append(
+                            f"{source}/{identifier}: publication date"
+                        )
+                        if paper.get("_seed_pmcid"):
+                            id_issues["retry_seeds"].append(paper["_seed_pmcid"])
                 if coverage_only:
-                    if related:
+                    if received:
                         max_reached = True
                         left_out += count_left_out(related)
                     break
 
                 if direction == "citations":
-                    total_cites_found += len(related)
+                    total_cites_found += received
                 else:
-                    total_refs_found += len(related)
+                    total_refs_found += received
 
                 for index, related_paper in enumerate(related):
                     identity_keys = _get_identity_keys(related_paper)
@@ -1328,6 +1445,7 @@ def expand_papers(
             "lookup_failed": len(id_issues["lookup_failed"]),
             "max_reached": max_reached,
             "truncated_by_max": left_out,
+            **(dates.statistics() if dates else {}),
         },
         id_issues=id_issues,
         layers=layers,
