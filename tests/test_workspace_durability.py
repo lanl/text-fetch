@@ -2089,3 +2089,72 @@ def test_normal_write_preserves_special_entry(tmp_path):
     assert path.is_fifo()
     assert not ws._publication_path.exists()
     assert not Workspace.load(ws.path).has_doi("10.1/test")
+
+
+@pytest.mark.parametrize("stop", ["publishing-article.json", "scan.jats.xml"])
+@pytest.mark.parametrize("was_valid", [True, False], ids=["move", "replace"])
+def test_displaced_article_metadata_follows_surviving_file(tmp_path, was_valid, stop):
+    ws = Workspace.init(tmp_path)
+    # Interrupt the second publication of an ongoing batch. Both the previous
+    # article labels and the unrelated article are still in the pending batch.
+    writer = dedent("""
+        import os, sys
+        from pathlib import Path
+        from text_fetch.workspace import Workspace
+
+        ws = Workspace.load(sys.argv[1])
+        with ws.batch_articles():
+            ws.add_file("<other/>", None, "pdf", "s", True, "other.xml",
+                        publication_types=["Conference"])
+            ws.add_file("<old/>", "10.1234/old", "pdf", "s", sys.argv[3] == "valid",
+                        "scan.jats.xml", pdf_sha1="abc", publication_types=["Review"])
+            real = os.replace
+            def stop_after(src, dst):
+                real(src, dst)
+                if Path(dst).name == sys.argv[2]:
+                    os._exit(73)
+            os.replace = stop_after
+            ws.add_file("<new/>", "10.1234/new", "pdf", "s", False,
+                        "scan.jats.xml", pdf_sha1="abc", publication_types=["Editorial"])
+    """)
+    _run_interrupted_writer(
+        writer, ws.path, stop, "valid" if was_valid else "incomplete"
+    )
+    target = ws.incomplete_dir / "scan.jats.xml"
+    target.unlink(missing_ok=True)
+    target.mkdir()
+    expected = {"valid/other.xml": ["Conference"]}
+    if stop == "publishing-article.json":
+        expected["incomplete/scan.jats.xml"] = ["Editorial"]
+    elif was_valid:
+        expected["valid/scan.jats.xml"] = ["Review"]
+    for _ in range(2):
+        reopened = Workspace.load(ws.path)
+        assert {
+            name: article["source_types"]["pdf"]
+            for name, article in reopened.manifest.articles.items()
+        } == expected
+        reopened.flush()
+
+
+def test_recovery_checks_backup_parent_before_restoring(tmp_path):
+    ws = _workspace_with_pdf_article(tmp_path / "ws", True)
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    previous = tmp_path / "previous-valid"
+    ws.valid_dir.rename(previous)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    backup = elsewhere / ".text-fetch-article.old"
+    backup.write_text("independent data")
+    try:
+        ws.valid_dir.symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(WorkspaceError, match="leaves the workspace"):
+        Workspace.load(ws.path)
+    assert backup.read_text() == "independent data"
+    assert not (elsewhere / "scan.jats.xml").exists()
+    ws.valid_dir.unlink()
+    previous.rename(ws.valid_dir)
+    assert Workspace.load(ws.path).has_doi("10.1234/scan")

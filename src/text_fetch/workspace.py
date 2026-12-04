@@ -648,7 +648,9 @@ class Workspace:
                 else self.valid_dir
             )
             relative = Path(other.name, *target.relative_to(self.path).parts[1:])
-            old = self.path / relative
+            # Both the backup and the old name are manipulated through this
+            # parent, even when the leaf itself is missing after a stop.
+            old = self._article_path(str(relative), follow_leaf=False)
             set_aside = old.with_name(_SET_ASIDE_NAME)
             try:
                 old = self._article_path(str(relative))
@@ -776,7 +778,18 @@ class Workspace:
             stats[other_count] = stats.get(other_count, 0) + 1
         records.update(changes)
         stats["unique_dois"] = sum(record is not None for record in records.values())
-        repaired = {**publication, "statistics": stats, "dois": changes}
+        # Article metadata follows the same rollback. Keep previously pending
+        # labels for a restored backup and drop labels for a missing file.
+        articles = dict(previous.get("articles", {}))
+        for name in affected:
+            if not _is_regular_file(self.path / name):
+                articles[name] = None
+        repaired = {
+            **publication,
+            "statistics": stats,
+            "dois": changes,
+            "articles": articles,
+        }
         # Keep the intent until the repaired batch is durable. Reapplying it
         # after an interruption computes the same owners and absolute counts.
         _write_json_atomically(self._pending_path, repaired)
