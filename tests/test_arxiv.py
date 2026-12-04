@@ -164,9 +164,9 @@ class TestArxivClient:
     @pytest.mark.parametrize(
         ("arxiv_id", "pdf_id"),
         [
-            ("2301.12345v12", "2301.12345"),
-            ("hep-th/9901001v1", "hep-th/9901001"),
-            ("solv-int/9901001v2", "solv-int/9901001"),
+            ("2301.12345v12", "2301.12345v12"),
+            ("hep-th/9901001v1", "hep-th/9901001v1"),
+            ("solv-int/9901001v2", "solv-int/9901001v2"),
             ("solv-int/9901001", "solv-int/9901001"),
         ],
     )
@@ -215,7 +215,7 @@ class TestArxivClient:
         assert article.abstract == "This is the abstract."
         assert article.authors == ["John Doe", "Jane Smith"]
         assert "cs.AI" in article.categories
-        assert article.pdf_url == "https://arxiv.org/pdf/2301.12345.pdf"
+        assert article.pdf_url == "https://arxiv.org/pdf/2301.12345v1.pdf"
 
     def test_search_empty_results(self, requests_mock):
         """search handles empty results."""

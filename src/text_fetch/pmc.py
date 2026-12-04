@@ -517,6 +517,7 @@ def fetch_pmc(
     max_results: int | None = None,
     *,
     types: TypeSelection | None = None,
+    pmids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fetch PMC articles via PubMed search.
 
@@ -529,6 +530,7 @@ def fetch_pmc(
     6. Update manifest
 
     Args:
+        pmids: Exact PubMed identifiers to fetch without searching.
         config: SearchConfig instance (optional if query provided).
         query: Raw PubMed query string (optional if config provided).
         email: Email for NCBI API (required).
@@ -575,13 +577,16 @@ def fetch_pmc(
     # Validate inputs
     if not email:
         raise ValueError("Email is required for NCBI API access")
-    if config is None and query is None:
+    if pmids is not None and (config is not None or query is not None):
+        raise ValueError("pmids cannot be combined with a search")
+    if config is None and query is None and pmids is None:
         raise ValueError("Either config or query must be provided")
 
     # Build query string
     pubmed_query = (
         config.to_pubmed_query(filter_types=False) if config is not None else query
     )
+    matcher = config.author_matcher("pmc") if config else None
     if max_results is None:
         max_results = config.result_limit("pmc") if config else 0
 
@@ -599,8 +604,16 @@ def fetch_pmc(
     effective_query = str(pubmed_query) if pubmed_query else ""
     if types is None:
         types = config.type_selection if config else TypeSelection()
-    effective_query = types.steps("pmc", effective_query)[-1][1]
-    search_key = compute_config_hash({"query": effective_query, **types.to_dict()})
+    explicit_pmids = pmids is not None
+    if not explicit_pmids:
+        effective_query = types.steps("pmc", effective_query)[-1][1]
+    search_key = compute_config_hash(
+        {
+            "query": effective_query,
+            **types.to_dict(),
+            **({"author_profile": matcher.key} if matcher else {}),
+        }
+    )
     skip_saved = update and workspace is not None
     if skip_saved and verbose:
         logger.info("Update mode: skipping papers already in the workspace")
@@ -634,13 +647,47 @@ def fetch_pmc(
         if verbose:
             logger.info("Searching PubMed...")
         searched_at = datetime.now(UTC).isoformat()
+        labels: dict[str, list[str]] = {}
         try:
-            pmids, stats["pmids_matched"] = ranked_page(
-                types.tiers("pmc", effective_query),
-                max_results,
-                client.search_pubmed,
-                lambda term: client.esearch(term, max_results=0)["count"],
-            )
+            if pmids is None:
+                pmids, stats["pmids_matched"] = ranked_page(
+                    types.tiers("pmc", effective_query),
+                    max_results,
+                    client.search_pubmed,
+                    lambda term: client.esearch(term, max_results=0)["count"],
+                )
+            else:
+                if any(not uid.isascii() or not uid.isdecimal() for uid in pmids):
+                    raise ValueError("Expected numeric PubMed identifiers")
+                pmids = list(dict.fromkeys(pmids))
+                if types:
+                    from itertools import batched
+
+                    for batch in batched(pmids, 100):
+                        for record in client.summarize_pubmed(
+                            list(batch), require_complete=True
+                        ):
+                            labels[record["pmid"]] = record["publication_types"]
+                    pmids, stats["type_filters_removed"] = types.select(
+                        pmids, labels.__getitem__
+                    )
+                stats["pmids_matched"] = len(pmids)
+                pmids = pmids[: max_results or None]
+            complete_search = len(pmids) >= stats["pmids_matched"]
+            if matcher:
+                from .authors import AuthorPaper
+
+                papers = (
+                    AuthorPaper.from_pubmed(node)
+                    for node in client.pubmed_records(pmids)
+                )
+                rows = matcher.select(papers, workspace, save=True)
+                stats["author_matches"] = rows
+                pmids = [
+                    pmid
+                    for pmid, row in zip(pmids, rows, strict=True)
+                    if row["accepted"]
+                ]
             if update and workspace:
                 from itertools import batched
 
@@ -664,7 +711,6 @@ def fetch_pmc(
             logger.error(stats["search_error"])
             return stats
         stats["pmids_found"] = len(pmids)
-        complete_search = len(pmids) >= stats["pmids_matched"]
         if workspace and not complete_search:
             logger.warning(
                 "PubMed search was limited. The workspace update date will stay unchanged."
@@ -680,7 +726,7 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace and complete_search:
+            if workspace and complete_search and not explicit_pmids:
                 workspace.update_source_record(
                     "pmc", 0, config_hash=search_key, searched_at=searched_at
                 )
@@ -704,7 +750,7 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace and complete_search:
+            if workspace and complete_search and not explicit_pmids:
                 workspace.update_source_record(
                     "pmc", 0, config_hash=search_key, searched_at=searched_at
                 )
@@ -713,13 +759,15 @@ def fetch_pmc(
         from itertools import batched
 
         try:
-            labels = {
-                record["pmid"]: record["publication_types"]
-                for batch in batched(pmcid_map, 100)
-                for record in client.summarize_pubmed(
-                    list(batch), require_complete=True
-                )
-            }
+            labels.update(
+                {
+                    record["pmid"]: record["publication_types"]
+                    for batch in batched((i for i in pmcid_map if i not in labels), 100)
+                    for record in client.summarize_pubmed(
+                        list(batch), require_complete=True
+                    )
+                }
+            )
         except NCBIError as exc:
             stats.update(
                 errors=1,
@@ -732,6 +780,10 @@ def fetch_pmc(
             "query": effective_query,
             **types.to_dict(),
         }
+        if explicit_pmids:
+            fetch_config["pmids"] = pmids
+        if matcher:
+            fetch_config["author_profile"] = matcher.key
         if max_results:
             fetch_config["max_results"] = max_results
 
@@ -790,6 +842,8 @@ def fetch_pmc(
                     xml_content = client.fetch_pmc_xml(pmcid, raise_on_invalid=True)
 
                     if xml_content is None:
+                        if explicit_pmids:
+                            stats["unavailable"] = stats.get("unavailable", 0) + 1
                         has_unavailable_full_text = True
                         stats["skipped"] += 1
                         checkpoint.mark_failed(pmcid, "Full text unavailable")
@@ -879,6 +933,7 @@ def fetch_pmc(
     if (
         workspace
         and complete_search
+        and not explicit_pmids
         and stats["errors"] == 0
         and not has_unavailable_full_text
     ):

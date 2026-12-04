@@ -42,6 +42,16 @@ def normalized_type(label: str) -> str:
     return _ALIASES.get(name, name)
 
 
+def pubmed_labels(record: ElementTree.Element) -> list[str]:
+    """Read publication types from journal and book records in PubMed XML."""
+    nodes = record.findall(
+        "MedlineCitation/Article/PublicationTypeList/PublicationType"
+    )
+    nodes += record.findall("BookDocument/PublicationTypeList/PublicationType")
+    nodes += record.findall("BookDocument/PublicationType")
+    return ["".join(node.itertext()).strip() for node in nodes]
+
+
 def jats_labels(content: str) -> list[str]:
     """Read the article type and journal section headings from the article front."""
     try:
@@ -195,3 +205,18 @@ def ranked_page[T](
             items.extend(rows)
             total += total_for_term
     return items, total
+
+
+def ordered_items[T](
+    tiers: tuple[str, ...],
+    limit: int | None,
+    fetch: Callable[[str, int | None], Iterable[T]],
+) -> list[T]:
+    """Read preferred source matches first and stop at the shared cap."""
+    rows: list[T] = []
+    for term in tiers:
+        remaining = limit - len(rows) if limit else limit
+        rows.extend(fetch(term, remaining))
+        if limit and len(rows) >= limit:
+            break
+    return rows

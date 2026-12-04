@@ -19,6 +19,7 @@ from ..common import (
 )
 
 if TYPE_CHECKING:
+    from ..query import DateRange
     from ..workspace import Workspace
 
 # How to supply an NCBI email, for "email required" errors
@@ -32,6 +33,26 @@ UPDATE_NOTE = (
     "With --update, only papers new since the last fetch are downloaded; "
     "the counts are for the whole search."
 )
+
+
+def search_dates(
+    start: str | None, end: str | None, original: DateRange | None = None
+) -> DateRange | None:
+    """Override the specified config bounds with inclusive CLI dates."""
+    from ..query import DateRange
+
+    if start is None and end is None:
+        return original
+    bounds = original.to_dict() if original else {}
+    for name, value in (("start", start), ("end", end)):
+        if value is not None:
+            if "/" in value or not value:
+                raise click.UsageError(f"Invalid {name} date (expected YYYY-MM-DD)")
+            bounds[name] = value.replace("-", "/")
+    result = DateRange(**bounds)
+    if errors := result.validate():
+        raise click.UsageError(", ".join(errors).replace("YYYY/MM/DD", "YYYY-MM-DD"))
+    return result
 
 
 def handle_tarball_creation(
@@ -158,6 +179,24 @@ def scalar_details(stats: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def orcid_option(function: Callable) -> Callable:
+    """Accept the standard iD and URL forms on each supported search command."""
+    from ..authors import normalize_orcid
+
+    def validate(
+        ctx: click.Context, param: click.Parameter, value: str | None
+    ) -> str | None:
+        try:
+            return normalize_orcid(value) if value is not None else None
+        except ValueError as exc:
+            raise click.BadParameter(str(exc)) from exc
+
+    decorated: Callable = click.option(
+        "--orcid", callback=validate, help="Search by the author's ORCID iD."
+    )(function)
+    return decorated
+
+
 def source_result(
     source: str, stats: dict[str, Any], max_results: int | None
 ) -> dict[str, Any]:
@@ -185,6 +224,15 @@ def source_result(
         "max_results": cap,
         "truncated": truncated,
     }
+    if "author_matches" in stats:
+        rows = stats["author_matches"]
+        result["author_matches"] = rows
+        result["selected"] = sum(row["accepted"] for row in rows)
+        result["truncated"] = (
+            len(rows) < matched
+            if matched is not None
+            else bool(cap and len(rows) >= cap)
+        )
     for key in _COUNTS:
         result[key] = stats.get(key, 0)
     if "fetched" not in stats:
@@ -228,6 +276,15 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
             else {}
         ),
         "truncated_by_max": truncated_by_max,
+        **(
+            {
+                "date_range": config["expansion_date_range"],
+                "excluded_by_date": stats.get("excluded_by_date", 0),
+                "unknown_publication_date": stats.get("unknown_publication_date", 0),
+            }
+            if "expansion_date_range" in config
+            else {}
+        ),
         "truncated": truncated,
         "downloadable": downloadable,
         "without_pmcid": lookup.get("without_pmcid", 0),
@@ -264,6 +321,10 @@ def expansion_preview(
             preview = preview_europepmc(seed_stats["query"], max_results=max_results)
         else:
             preview = preview_europepmc(pmcids=list(plan.seed_pmcids) if plan else [])
+    if "author_matches" in seed_stats:
+        rows = seed_stats["author_matches"]
+        preview["author_matches"] = rows
+        preview["selected"] = sum(row["accepted"] for row in rows)
     preview["expansion"] = expansion_summary(expansion)
     return preview
 

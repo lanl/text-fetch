@@ -60,7 +60,7 @@ def test_arxiv_fetch_saves_versioned_archive_id(
         text='<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
         "<id>http://arxiv.org/abs/solv-int/9901001v2</id></entry></feed>",
     )
-    requests_mock.get("https://arxiv.org/pdf/solv-int/9901001.pdf", content=b"PDF")
+    requests_mock.get("https://arxiv.org/pdf/solv-int/9901001v2.pdf", content=b"PDF")
     stats = fetch_arxiv(
         query="id:solv-int/9901001", output_dir=tmp_path, workspace=workspace
     )
@@ -252,8 +252,8 @@ def test_failed_preprint_is_retried_on_resume(
             "<entry><id>http://arxiv.org/abs/2401.00001v1</id></entry>"
             "<entry><id>http://arxiv.org/abs/2401.00002v1</id></entry></feed>",
         )
-        good = requests_mock.get("https://arxiv.org/pdf/2401.00001.pdf", content=b"P")
-        bad = "https://arxiv.org/pdf/2401.00002.pdf"
+        good = requests_mock.get("https://arxiv.org/pdf/2401.00001v1.pdf", content=b"P")
+        bad = "https://arxiv.org/pdf/2401.00002v1.pdf"
         requests_mock.get(bad, status_code=404)
 
         def run(resume: bool) -> dict:

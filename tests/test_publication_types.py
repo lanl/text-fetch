@@ -387,3 +387,175 @@ def test_incomplete_summary_preserves_warning_and_update_date(
     restored = Workspace.load(ws.path)
     assert restored.manifest.articles["incomplete/PMC8.xml"] == original
     assert restored.get_last_fetch_date("pmc") is None
+
+
+def test_candidate_and_author_previews_keep_type_preference_before_budgets(
+    tmp_path, requests_mock, no_rate_limit, monkeypatch
+):
+    """The source filter, semantic ordering and author decision compose on the CLI."""
+    records = {
+        1: ["Review"],
+        2: ["Editorial"],
+        3: ["Journal Article"],
+        4: ["Editorial", "Retracted Publication"],
+    }
+
+    def search(request, context):
+        params = parse_qs(urlsplit(request.url).query)
+        query = params["query"][0]
+        if "PMCID:" in query:
+            assert "PMC4" in query
+            ids = [4]
+        else:
+            assert 'AUTH:"Wang J"' in query and "HAS_FT:Y" in query
+            ids = list(records)
+            if ' NOT (PUB_TYPE:"review")' in query:
+                ids.remove(1)
+            if ' AND (PUB_TYPE:"editorial")' in query:
+                ids = [n for n in ids if "Editorial" in records[n]]
+            elif ' NOT (PUB_TYPE:"editorial")' in query:
+                ids = [n for n in ids if "Editorial" not in records[n]]
+        return {
+            "hitCount": len(ids),
+            "resultList": {
+                "result": [
+                    {
+                        "id": str(n),
+                        "pmid": str(n),
+                        "pmcid": f"PMC{n}",
+                        "source": "MED",
+                        "title": str(n),
+                        "pubTypeList": {"pubType": records[n]},
+                    }
+                    for n in ids[: int(params["pageSize"][0])]
+                ]
+            },
+        }
+
+    requests_mock.get(EUROPE, json=search)
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "sources": ["europepmc"],
+                "author": "Wang J",
+                "author_disambiguation": {
+                    "accept": ["pmid:3", "pmid:4"],
+                    "reject": ["pmid:2"],
+                },
+                "exclude_types": ["review"],
+                "prefer_types": ["editorial"],
+            }
+        )
+    )
+    ws = tmp_path / "workspace"
+
+    def run(*args):
+        output = CliRunner().invoke(
+            cli,
+            [
+                "fetch",
+                "--out",
+                str(tmp_path / "out"),
+                "--workspace",
+                str(ws),
+                "--email",
+                "a@example.org",
+                "--json",
+                *args,
+            ],
+        )
+        assert output.exit_code == 0, output.output
+        return json.loads(output.stdout)
+
+    search_args = ["--config-file", str(config), "--dry-run"]
+    preview = run(*search_args, "--max-papers", "2")["sources"]["europepmc"]
+    assert (preview["matched"], preview["selected"]) == (3, 1)
+    assert preview["type_filters_removed"] == {"exclude:review": 1}
+    assert [row["id"] for row in preview["author_matches"]] == ["pmid:2", "pmid:4"]
+    assert preview["samples"][0]["retracted"]
+    assert preview["samples"][0]["publication_types"] == ["editorial", "retracted"]
+    path = tmp_path / "candidates.jsonl"
+    monkeypatch.setattr(
+        "text_fetch.candidates._specter_scores",
+        lambda rows, topic: [(float(r.id == "PMC3"), "test") for r in rows],
+    )
+    result = run(
+        *search_args,
+        "--max-papers",
+        "1",
+        "--candidate-limit",
+        "3",
+        "--candidates",
+        str(path),
+        "--rank-by",
+        "optics",
+    )
+    assert result["type_filters_removed"] == {"europepmc": {"exclude:review": 1}}
+    assert (result["count"], result["selected"]) == (3, 1)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(r["id"], r["selected"]) for r in rows] == [
+        ("PMC2", False),
+        ("PMC4", True),
+        ("PMC3", False),
+    ]
+    assert rows[0]["author_match"]["evidence"]["override"] == "reject"
+    assert rows[1]["publication_types"] == ["Editorial", "Retracted Publication"]
+    assert rows[1]["normalized_types"] == ["editorial", "retracted"]
+    assert rows[1]["retracted"] is True
+    assert rows[2]["score"] > rows[1]["score"]
+    selected = tmp_path / "chosen.jsonl"
+    selected.write_text(json.dumps(rows[1]) + "\n")
+    download = requests_mock.get(f"{NCBIClient.BASE_URL}/efetch.fcgi", text=JATS)
+    replay = run("--from-candidates", str(selected))
+    assert replay["totals"]["fetched"] == download.call_count == 1
+    metadata = Workspace.load(ws).manifest.articles["incomplete/PMC4.xml"]
+    assert metadata["source_types"]["europepmc"] == records[4]
+    assert metadata["retracted"] is True
+
+
+def test_explicit_pubmed_type_selection_precedes_paper_cap(
+    tmp_path, requests_mock, no_rate_limit
+):
+    summary = requests_mock.get(
+        f"{NCBIClient.BASE_URL}/esummary.fcgi",
+        json={
+            "result": {
+                "1": {"pubtype": ["Review"]},
+                "2": {"pubtype": ["Journal Article"]},
+                "3": {"pubtype": ["Editorial"]},
+            }
+        },
+    )
+    mapping = requests_mock.get(
+        NCBIClient.ID_CONVERTER_URL, json={"records": [{"pmid": 3, "pmcid": "PMC3"}]}
+    )
+    requests_mock.get(f"{NCBIClient.BASE_URL}/efetch.fcgi", text=JATS)
+    ws = Workspace.init(tmp_path / "ws")
+    fetched = fetch_pmc(
+        pmids=["1", "2", "3"],
+        email="a@b.org",
+        workspace=ws,
+        types=TypeSelection(exclude=("review",), prefer=("editorial",)),
+        max_results=1,
+    )
+    assert fetched["type_filters_removed"] == {"exclude:review": 1}
+    assert fetched["fetched"] == summary.call_count == 1
+    assert mapping.last_request.qs["ids"] == ["3"]
+    assert ws.manifest.articles["incomplete/PMC3.xml"]["source_types"]["pmc"] == [
+        "Editorial"
+    ]
+
+
+@pytest.mark.parametrize("invalid", [None, "Review", [123]])
+def test_invalid_candidate_labels_report_input_line(tmp_path, invalid):
+    from text_fetch.candidates import read_candidates
+
+    file = tmp_path / "candidates"
+    file.write_text(
+        json.dumps({"id": "PMC1", "source": "europepmc", "publication_types": invalid})
+    )
+    with pytest.raises(
+        ValueError, match="line 1: expected a list of publication type names"
+    ):
+        read_candidates(file)

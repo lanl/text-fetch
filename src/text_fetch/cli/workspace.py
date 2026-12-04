@@ -277,8 +277,7 @@ def workspace_list_searches(path: str) -> dict[str, Any]:
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="List the searches that would be repeated, without searching or "
-    "downloading",
+    help="List the searches that would be repeated, without searching or downloading",
 )
 @click.option("--grobid-url", help="GROBID service URL (for arxiv, chemrxiv, osti)")
 @click.option(
@@ -625,6 +624,9 @@ def _run_source_update(
                     {
                         "max_results_per_source": search_config.get("max_results") or 0,
                         **TypeSelection.from_dict(search_config).to_dict(),
+                        "expansion_date_range": search_config.get(
+                            "expansion_date_range"
+                        ),
                     }
                 ),
                 output_dir=workspace.path,

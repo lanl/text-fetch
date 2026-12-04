@@ -32,12 +32,15 @@ from typing import TYPE_CHECKING, Any
 from .publication_types import (
     NO_TYPE_FILTERS,
     TypeSelection,
+    ordered_items,
     ranked_page,
     type_metadata,
 )
 
 if TYPE_CHECKING:
+    from .authors import AuthorMatcher
     from .query import SearchConfig
+    from .workspace import Workspace
 
 SAMPLE_SIZE = 10
 
@@ -292,13 +295,9 @@ def preprint_dates(
     start_date: str | None, end_date: str | None, days: int | None
 ) -> tuple[str, str]:
     """The posting-date interval a bioRxiv or medRxiv listing covers."""
-    from .biorxiv import _recent_dates
+    from .biorxiv import listing_dates
 
-    if start_date and not end_date and not days:
-        end_date = datetime.now().strftime("%Y-%m-%d")
-    if days or not start_date or not end_date:
-        return _recent_dates(days or 30)
-    return start_date, end_date
+    return listing_dates(start_date, end_date, days)
 
 
 def preview_preprints(
@@ -483,10 +482,103 @@ def preview_osti(
                 doi=record.doi,
                 date=record.publication_date,
             )
+            | type_metadata(
+                {"osti": [record.product_type] if record.product_type else []}
+            )
         )
     result = _preview("osti", params, total, max_results, samples)
     if removed:
         result["type_filters_removed"] = removed
+    return result
+
+
+def preview_author_matches(
+    source: str,
+    config: SearchConfig,
+    matcher: AuthorMatcher,
+    *,
+    email: str | None = None,
+    api_key: str | None = None,
+    workspace: Workspace | None = None,
+    max_results: int | None = None,
+    sample_size: int = SAMPLE_SIZE,
+) -> dict[str, Any]:
+    """Read metadata up to the request's cap and report every author decision."""
+    from .authors import AuthorPaper
+    from .europepmc import EuropePMCClient
+    from .ncbi import NCBIClient
+    from .osti import OstiClient
+
+    limit = config.result_limit(source) if max_results is None else max_results
+    types = config.type_selection
+    query: Any
+    if source == "pmc":
+        if not email:
+            raise ValueError("NCBI email required for the pmc source")
+        steps = types.steps(source, config.to_pubmed_query(filter_types=False))
+        query = steps[-1][1]
+        with NCBIClient(email=email, api_key=api_key) as client:
+
+            def pubmed_count(term: str) -> int:
+                return int(client.esearch(term, max_results=0)["count"])
+
+            pmids, total = ranked_page(
+                types.tiers(source, query), limit, client.search_pubmed, pubmed_count
+            )
+            removed = types.counts(steps, pubmed_count, total)
+            papers = [AuthorPaper.from_pubmed(n) for n in client.pubmed_records(pmids)]
+    elif source == "europepmc":
+        steps = types.steps(source, config.to_europepmc_query(filter_types=False))
+        query = steps[-1][1]
+        client_epmc = EuropePMCClient()
+
+        def epmc_count(term: str) -> int:
+            return client_epmc.search(
+                term, page_size=1, result_type="lite", raise_on_error=True
+            )[2]
+
+        total = epmc_count(query)
+        removed = types.counts(steps, epmc_count, total)
+        records = ordered_items(
+            types.tiers(source, query),
+            limit or None,
+            lambda term, cap: client_epmc.iter_search(
+                term, max_results=cap, raise_on_error=True
+            ),
+        )
+        papers = [AuthorPaper.from_epmc(a) for a in records]
+    else:
+        params = config.to_osti_params()
+        params.pop("max_results")
+        client_osti = OstiClient()
+        query = client_osti.search_params(**params)
+        osti_records = client_osti.iter_search(
+            **params, max_results=None if types else limit or None
+        )
+        if types:
+            matches, removed = types.select(osti_records, lambda r: [r.product_type])
+            total = len(matches)
+            papers = [AuthorPaper.from_osti(r) for r in matches[: limit or None]]
+        else:
+            _, total = client_osti._search_page(query, 1, 1)
+            removed = {}
+            papers = [AuthorPaper.from_osti(r) for r in osti_records]
+    rows = matcher.select(papers, workspace, save=False)
+    result = _preview(
+        source,
+        query,
+        total,
+        limit,
+        [
+            sample(r["id"], title=r["title"]) | type_metadata(r["source_types"])
+            for r in rows
+            if r["accepted"]
+        ][:sample_size],
+    )
+    if removed:
+        result["type_filters_removed"] = removed
+    result["author_matches"] = rows
+    result["selected"] = sum(r["accepted"] for r in rows)
     return result
 
 
@@ -497,6 +589,7 @@ def preview_source(
     email: str | None = None,
     api_key: str | None = None,
     sample_size: int = SAMPLE_SIZE,
+    workspace: Workspace | None = None,
 ) -> dict[str, Any]:
     """Preview one source of a search config, as ``unified_fetch`` searches it.
 
@@ -530,6 +623,17 @@ def preview_source(
             for paper in unfiltered["samples"]:
                 paper.update(type_metadata({source: ["Preprint"]}))
         return unfiltered
+    matcher = config.author_matcher(source)
+    if matcher:
+        return preview_author_matches(
+            source,
+            config,
+            matcher,
+            email=email,
+            api_key=api_key,
+            sample_size=sample_size,
+            workspace=workspace,
+        )
     if source == "pmc":
         if not email:
             raise ValueError("NCBI email required for the pmc source")

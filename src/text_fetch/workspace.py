@@ -18,7 +18,7 @@ import logging
 import os
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from itertools import chain
@@ -26,12 +26,15 @@ from pathlib import Path
 from shutil import copymode
 from stat import S_ISDIR, S_ISREG
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
 
 from filelock import FileLock
 
 from .common import file_identity, iter_saved_articles, staged_file
+
+if TYPE_CHECKING:
+    from .authors import AuthorMatcher, AuthorPaper
 
 logger = logging.getLogger(__name__)
 
@@ -1493,6 +1496,43 @@ class Workspace:
             self.manifest.updated = datetime.now(UTC).isoformat()
             self._save_article_change()
 
+    def _author_decision_path(self, key: str) -> Path:
+        if len(key) != 16 or any(ch not in "0123456789abcdef" for ch in key):
+            raise ValueError("Invalid author profile key")
+        return self.meta_dir / "author-decisions" / f"{key}.json"
+
+    def get_author_decisions(self, key: str) -> dict[str, Any]:
+        """Load a consistent snapshot of a saved author's decisions."""
+        try:
+            with self._author_decision_path(key).open(encoding="utf-8") as stream:
+                history: dict[str, Any] = json.load(stream)
+                return history
+        except FileNotFoundError:
+            return {}
+
+    def record_author_decisions(
+        self, key: str, matcher: AuthorMatcher, papers: Sequence[AuthorPaper]
+    ) -> list[dict[str, Any]]:
+        """Score new name matches and atomically extend this profile's history."""
+        with self._writing():
+            history = self.get_author_decisions(key)
+            history["profile"] = asdict(matcher)
+            rows = matcher.decide(papers, history)
+            _write_json_atomically(self._author_decision_path(key), history)
+            return rows
+
+    @_workspace_write
+    def remember_planned_author_matches(
+        self, matcher: AuthorMatcher, rows: list[dict[str, Any]]
+    ) -> None:
+        """Save the seed decisions that were made before a citation plan was fetched."""
+        history = self.get_author_decisions(matcher.key)
+        history["profile"] = asdict(matcher)
+        previous = history.setdefault("decisions", {})
+        for row in rows:
+            previous.setdefault(row["id"], row)
+        _write_json_atomically(self._author_decision_path(matcher.key), history)
+
     @_workspace_write
     def record_search(
         self,
@@ -1661,6 +1701,10 @@ class Workspace:
         self.manifest.articles = {}
 
         if not keep_history:
+            # Clear the saved author decisions along with their search history.
+            decisions = self.meta_dir / "author-decisions"
+            if decisions.is_dir():
+                shutil.rmtree(decisions)
             # Clear search history
             searches_dir = self.meta_dir / self.SEARCHES_DIR
             if searches_dir.exists():

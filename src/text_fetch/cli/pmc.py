@@ -22,8 +22,10 @@ from ._agent import (
 from ._common import (
     fetch_result,
     handle_tarball_creation,
+    orcid_option,
     output_location,
     preview_first,
+    search_dates,
 )
 from ._publication_types import selected_types, type_options
 
@@ -44,6 +46,9 @@ def pmc(ctx: click.Context) -> None:
 @pmc.command(name="fetch")
 @agent_command
 @type_options
+@orcid_option
+@click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
+@click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
 @click.option("--config-file", type=click.Path(exists=True), help="JSON search config")
 @click.option("--query", help="Raw PubMed query string")
 @max_results_option(None, "PubMed matches")
@@ -93,6 +98,9 @@ def pmc(ctx: click.Context) -> None:
 def pmc_fetch(
     ctx: click.Context,
     config_file: str | None,
+    orcid: str | None,
+    date_from: str | None,
+    date_to: str | None,
     query: str | None,
     max_results: int | None,
     include_types: tuple[str, ...],
@@ -145,7 +153,7 @@ def pmc_fetch(
 
     require_online(offline)
 
-    if not config_file and not query:
+    if not (config_file or query or orcid or date_from or date_to):
         raise click.UsageError("Either --config-file or --query is required")
 
     # Validate update flag
@@ -184,6 +192,22 @@ def pmc_fetch(
             raise click.UsageError(f"Invalid search config: {e}") from e
 
     types = selected_types(include_types, exclude_types, prefer_types, search_config)
+    if orcid:
+        if search_config is not None:
+            search_config.orcid = orcid
+        else:
+            clause = f'"{orcid}"[auid]'
+            query = f"({query}) AND {clause}" if query else clause
+
+    if date_from or date_to:
+        dates = search_dates(
+            date_from, date_to, search_config.date_range if search_config else None
+        )
+        if search_config:
+            search_config.date_range = dates
+        elif dates:
+            clause = dates.to_pubmed_filter()
+            query = f"({query}) AND {clause}" if query else clause
 
     # Show query that will be used
     pubmed_query: str = (
@@ -203,18 +227,36 @@ def pmc_fetch(
         uncapped = ["pmc"] if not limit and not given(ctx, "max_results") else []
         require_cap(ctx, uncapped)
     else:
-        from ..preview import preview_pmc
+        from ..preview import preview_author_matches, preview_pmc
 
-        ended = preview_first(
-            ctx,
-            "pmc",
-            lambda: preview_pmc(
+        def preview() -> dict[str, Any]:
+            if search_config and (matcher := search_config.author_matcher("pmc")):
+                ws_preview = (
+                    Workspace.load(workspace)
+                    if workspace and (Path(workspace) / Workspace.META_DIR).is_dir()
+                    else None
+                )
+                return preview_author_matches(
+                    "pmc",
+                    search_config,
+                    matcher,
+                    email=resolved_email,
+                    api_key=resolved_api_key,
+                    workspace=ws_preview,
+                    max_results=limit,
+                )
+            return preview_pmc(
                 pubmed_query,
                 types=types,
                 email=resolved_email,
                 api_key=resolved_api_key,
                 max_results=limit,
-            ),
+            )
+
+        ended = preview_first(
+            ctx,
+            "pmc",
+            preview,
             yes=yes,
             caps=caps,
             output=output_location(out, workspace),
@@ -328,7 +370,7 @@ def pmc_fetch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
     return fetch_result("pmc", stats, caps, output_location(out, ws), tarball_info)
 
