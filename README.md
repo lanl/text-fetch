@@ -598,6 +598,8 @@ uv run text-fetch europepmc fetch --keyword "ebolavirus vaccine" --expand --out 
 
 Build a deduplicated corpus across multiple searches:
 
+If an interrupted article write finds a directory, link, or special file at the article's path on reopen, the workspace preserves that entry under `.text-fetch/displaced-article-*/` and logs its location. It finishes from the staged article when available, otherwise restores any earlier copy and reports DOIs whose article was lost.
+
 ```bash
 # Initialize workspace
 uv run text-fetch workspace init ./my-corpus

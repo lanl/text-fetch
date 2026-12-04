@@ -25,6 +25,7 @@ from itertools import chain
 from pathlib import Path
 from shutil import copymode
 from stat import S_ISDIR, S_ISREG
+from tempfile import mkdtemp
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
@@ -562,12 +563,16 @@ class Workspace:
                 f"Cannot load pending article changes {path}: {exc}"
             ) from exc
 
-    def _article_path(self, relative: str) -> Path:
+    def _article_path(self, relative: str, *, follow_leaf: bool = True) -> Path:
         parts = Path(_stored_article_name(relative)).parts
         if len(parts) < 2 or parts[0] not in ("valid", "incomplete") or ".." in parts:
             raise WorkspaceError(f"Invalid workspace article path: {relative}")
         path = self.path.joinpath(*parts)
-        if not path.resolve().is_relative_to((self.path / parts[0]).resolve()):
+        checked = path if follow_leaf else path.parent
+        root = (self.path / parts[0]).resolve()
+        if not checked.resolve().is_relative_to(root) or not root.is_relative_to(
+            self.path
+        ):
             raise WorkspaceError(f"Article path leaves the workspace: {relative}")
         if any(
             part.rstrip(" .").casefold() in (_STAGE_NAME, _SET_ASIDE_NAME)
@@ -595,7 +600,9 @@ class Workspace:
             current = candidate
         return current
 
-    def _finish_publication(self, pending: dict[str, Any]) -> None:
+    def _finish_publication(
+        self, pending: dict[str, Any], *, recovering: bool = False
+    ) -> None:
         # The write lock covers the stage, article rename, old class, and journal.
         # Each step can run again after the process stops at any rename.
         name = pending.get("article")
@@ -607,7 +614,17 @@ class Workspace:
             raise WorkspaceError(
                 f"Invalid article publication in {self._publication_path}"
             )
-        target = self._article_path(name)
+        target = self._article_path(name, follow_leaf=not recovering)
+        if recovering and _lexists(target) and not S_ISREG(target.lstat().st_mode):
+            # Preserve the directory entry itself without following a link or
+            # opening a device/FIFO. A stop after the rename leaves the same
+            # journal and a missing target, both handled by the steps below.
+            saved = (
+                Path(mkdtemp(prefix="displaced-article-", dir=self.meta_dir))
+                / target.name
+            )
+            target.replace(saved)
+            logger.warning("Preserved displaced entry %s at %s", target, saved)
         if pending.get("removed"):
             try:
                 target.unlink(missing_ok=True)
@@ -671,6 +688,11 @@ class Workspace:
                     raise  # Published despite the error: finish on the next open.
                 self._undo_publication(staged, old, set_aside)
                 raise
+        elif recovering and not _lexists(target):
+            if set_aside is not None and old is not None and _lexists(set_aside):
+                set_aside.replace(old)
+            self._settle_lost_article(pending, target, old)
+            return
         elif not _is_regular_file(target):
             raise WorkspaceError(f"Cannot recover missing workspace article: {target}")
         elif (
@@ -712,6 +734,59 @@ class Workspace:
                 logger.warning("Cannot delete %s: %s", set_aside, e)
         self._publication_path.replace(self._pending_path)
 
+    def _settle_lost_article(
+        self, publication: dict[str, Any], target: Path, old: Path | None
+    ) -> None:
+        """Restore the previous DOI owners that still have an article on disk."""
+        # The base snapshot and pending batch still describe the state before
+        # this single publication. Keep unrelated, unflushed DOI changes.
+        previous = (
+            self._read_pending(self._pending_path)
+            if _lexists(self._pending_path)
+            else {}
+        )
+        changes = dict(previous.get("dois", {}))
+        records = (
+            DOIIndex(self.meta_dir / self.DOI_INDEX_FILE, workspace=self)._index
+            | changes
+        )
+        affected = {
+            p.relative_to(self.path).as_posix() for p in (target, old) if p is not None
+        }
+        lost = {
+            doi
+            for doi, entry in publication["dois"].items()
+            if entry and entry.get("file") == publication["article"]
+        }
+        for doi, record in records.items():
+            if not record:
+                continue
+            name = _stored_article_name(record.get("file", ""))
+            if any(
+                _same_name(name, path) for path in affected
+            ) and not _is_regular_file(self.path / name):
+                changes[doi] = None
+                lost.add(doi)
+        stats = dict(publication["statistics"])
+        target_valid = target.is_relative_to(self.valid_dir)
+        target_count = "total_valid" if target_valid else "total_incomplete"
+        stats[target_count] = max(0, stats.get(target_count, 0) - 1)
+        if old is not None and _is_regular_file(old):
+            other_count = "total_incomplete" if target_valid else "total_valid"
+            stats[other_count] = stats.get(other_count, 0) + 1
+        records.update(changes)
+        stats["unique_dois"] = sum(record is not None for record in records.values())
+        repaired = {**publication, "statistics": stats, "dois": changes}
+        # Keep the intent until the repaired batch is durable. Reapplying it
+        # after an interruption computes the same owners and absolute counts.
+        _write_json_atomically(self._pending_path, repaired)
+        self._publication_path.unlink()
+        logger.warning(
+            "Lost published article %s; unavailable DOIs: %s",
+            target,
+            ", ".join(sorted(doi for doi in lost if not records.get(doi))) or "(none)",
+        )
+
     def _undo_publication(
         self, staged: Path, old: Path | None, set_aside: Path | None
     ) -> None:
@@ -740,7 +815,8 @@ class Workspace:
                     if _lexists(self._publication_path):
                         try:
                             self._finish_publication(
-                                self._read_pending(self._publication_path)
+                                self._read_pending(self._publication_path),
+                                recovering=True,
                             )
                         except (OSError, WorkspaceError) as e:
                             if _lexists(self._publication_path):
@@ -1400,7 +1476,7 @@ class Workspace:
         staged.unlink(missing_ok=True)
         try:
             staged.write_text(jats_content, encoding="utf-8")
-            if _exists(target_path):
+            if target_exists:
                 os.close(os.open(target_path, os.O_WRONLY))
                 copymode(target_path, staged)
             if reclassified:
