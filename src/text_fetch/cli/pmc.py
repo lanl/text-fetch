@@ -25,6 +25,7 @@ from ._common import (
     orcid_option,
     output_location,
     preview_first,
+    search_dates,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +45,8 @@ def pmc(ctx: click.Context) -> None:
 @pmc.command(name="fetch")
 @agent_command
 @orcid_option
+@click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
+@click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
 @click.option("--config-file", type=click.Path(exists=True), help="JSON search config")
 @click.option("--query", help="Raw PubMed query string")
 @max_results_option(None, "PubMed matches")
@@ -94,6 +97,8 @@ def pmc_fetch(
     ctx: click.Context,
     config_file: str | None,
     orcid: str | None,
+    date_from: str | None,
+    date_to: str | None,
     query: str | None,
     max_results: int | None,
     out: str,
@@ -143,7 +148,7 @@ def pmc_fetch(
 
     require_online(offline)
 
-    if not config_file and not query and not orcid:
+    if not (config_file or query or orcid or date_from or date_to):
         raise click.UsageError("Either --config-file or --query is required")
 
     # Validate update flag
@@ -186,6 +191,16 @@ def pmc_fetch(
             search_config.orcid = orcid
         else:
             clause = f'"{orcid}"[auid]'
+            query = f"({query}) AND {clause}" if query else clause
+
+    if date_from or date_to:
+        dates = search_dates(
+            date_from, date_to, search_config.date_range if search_config else None
+        )
+        if search_config:
+            search_config.date_range = dates
+        elif dates:
+            clause = dates.to_pubmed_filter()
             query = f"({query}) AND {clause}" if query else clause
 
     # Show query that will be used

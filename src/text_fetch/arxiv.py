@@ -28,6 +28,7 @@ from .common import MAX_RETRY_WAIT, RateLimiter, error_code, retry_after_seconds
 from .preprint_files import preprint_filename
 
 if TYPE_CHECKING:
+    from .query import SearchConfig
     from .workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,14 @@ def build_query(
         parts.append(f"({' OR '.join(cat_parts)})")
 
     return " AND ".join(parts)
+
+
+def search_query(config: SearchConfig | None, query: str | None) -> str:
+    """Combine a raw arXiv query with structured criteria, grouping Boolean terms."""
+    if config is None:
+        return query or ""
+    structured = config.to_arxiv_query()
+    return f"({query}) AND ({structured})" if query else structured
 
 
 class ArxivClient:
@@ -432,7 +441,7 @@ def fetch_arxiv(
         raise ValueError("Either config or query must be provided")
 
     # Build query
-    arxiv_query = config.to_arxiv_query() if config else query
+    arxiv_query = search_query(config, query)
 
     # Determine output path and search_id
     if workspace:

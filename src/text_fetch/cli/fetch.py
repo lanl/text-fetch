@@ -29,6 +29,7 @@ from ._common import (
     orcid_option,
     output_location,
     preview_error,
+    search_dates,
     show_previews,
     source_result,
 )
@@ -43,6 +44,15 @@ if TYPE_CHECKING:
 @click.command(name="fetch")
 @agent_command
 @orcid_option
+@click.option(
+    "--expansion-date-from",
+    help="Earliest publication date for linked papers (YYYY-MM-DD)",
+)
+@click.option(
+    "--expansion-date-to", help="Latest publication date for linked papers (YYYY-MM-DD)"
+)
+@click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
+@click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -180,6 +190,8 @@ def unified_fetch_cmd(
     rank_by_seed_links: bool,
     from_candidates: Path | None,
     orcid: str | None,
+    date_from: str | None,
+    date_to: str | None,
     from_tarball: str | None,
     out: str,
     workspace: str | None,
@@ -195,6 +207,8 @@ def unified_fetch_cmd(
     expand_citations: bool,
     expand: bool,
     no_expand: bool,
+    expansion_date_from: str | None,
+    expansion_date_to: str | None,
     expansion_depth: int | None,
     max_expansion: int | None,
     dry_run: bool,
@@ -279,6 +293,10 @@ def unified_fetch_cmd(
             "orcid",
             "from_tarball",
             "from_plan",
+            "date_from",
+            "date_to",
+            "expansion_date_from",
+            "expansion_date_to",
             "sources",
             "max_results",
             "expand",
@@ -330,6 +348,10 @@ def unified_fetch_cmd(
     if from_plan:
         if orcid:
             raise click.UsageError("--orcid cannot be combined with --from-plan")
+        if any((date_from, date_to, expansion_date_from, expansion_date_to)):
+            raise click.UsageError(
+                "Dates must be supplied when creating the expansion plan"
+            )
         if dry_run:
             raise click.UsageError(
                 "--dry-run can't be used with --from-plan. The plan is shown "
@@ -402,6 +424,12 @@ def unified_fetch_cmd(
 
     if orcid:
         search_config.orcid = orcid
+    search_config.date_range = search_dates(
+        date_from, date_to, search_config.date_range
+    )
+    search_config.expansion_date_range = search_dates(
+        expansion_date_from, expansion_date_to, search_config.expansion_date_range
+    )
 
     # Override sources if specified
     if sources:
@@ -442,6 +470,11 @@ def unified_fetch_cmd(
     has_expansion = do_expand_refs or do_expand_cites
     expands = has_expansion and "europepmc" in effective_sources
 
+    if (expansion_date_from or expansion_date_to) and not expands:
+        raise click.UsageError(
+            "Expansion dates require a Europe PMC citation or reference expansion"
+        )
+
     try:
         for source in effective_sources:
             search_config.author_matcher(source)
@@ -467,12 +500,14 @@ def unified_fetch_cmd(
                 and (Path(workspace) / Workspace.META_DIR).is_dir()
             ):
                 existing_ws = Workspace.load(workspace)
+            expansion_counts: dict[str, int] = {}
             rows, capped = discover(
                 search_config,
                 candidate_limit,
                 resolved_email,
                 resolved_api_key,
                 existing_ws,
+                expansion_counts=expansion_counts,
             )
             candidate_result = export_candidates(
                 candidates, rows, rank_by, rank_by_seed_links, search_config
@@ -488,6 +523,14 @@ def unified_fetch_cmd(
         candidate_result.update(
             {"candidate_limit_per_source": candidate_limit, "truncated_sources": capped}
         )
+        if expands and search_config.expansion_date_range:
+            candidate_result["expansion"] = {
+                "date_range": search_config.expansion_date_range.to_dict(),
+                "excluded_by_date": expansion_counts.get("excluded_by_date", 0),
+                "unknown_publication_date": expansion_counts.get(
+                    "unknown_publication_date", 0
+                ),
+            }
         return candidate_result
 
     # PMC and Europe PMC both download full text from NCBI

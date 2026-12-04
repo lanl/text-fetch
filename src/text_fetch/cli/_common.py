@@ -19,6 +19,7 @@ from ..common import (
 )
 
 if TYPE_CHECKING:
+    from ..query import DateRange
     from ..workspace import Workspace
 
 # How to supply an NCBI email, for "email required" errors
@@ -32,6 +33,26 @@ UPDATE_NOTE = (
     "With --update, only papers new since the last fetch are downloaded; "
     "the counts are for the whole search."
 )
+
+
+def search_dates(
+    start: str | None, end: str | None, original: DateRange | None = None
+) -> DateRange | None:
+    """Override the specified config bounds with inclusive CLI dates."""
+    from ..query import DateRange
+
+    if start is None and end is None:
+        return original
+    bounds = original.to_dict() if original else {}
+    for name, value in (("start", start), ("end", end)):
+        if value is not None:
+            if "/" in value or not value:
+                raise click.UsageError(f"Invalid {name} date (expected YYYY-MM-DD)")
+            bounds[name] = value.replace("-", "/")
+    result = DateRange(**bounds)
+    if errors := result.validate():
+        raise click.UsageError(", ".join(errors).replace("YYYY/MM/DD", "YYYY-MM-DD"))
+    return result
 
 
 def handle_tarball_creation(
@@ -250,6 +271,15 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
         "citations_found": stats.get("citations_found", 0),
         "unique_expanded": stats.get("total_unique", 0),
         "truncated_by_max": truncated_by_max,
+        **(
+            {
+                "date_range": config["expansion_date_range"],
+                "excluded_by_date": stats.get("excluded_by_date", 0),
+                "unknown_publication_date": stats.get("unknown_publication_date", 0),
+            }
+            if "expansion_date_range" in config
+            else {}
+        ),
         "truncated": truncated,
         "downloadable": downloadable,
         "without_pmcid": lookup.get("without_pmcid", 0),

@@ -740,6 +740,24 @@ output/
 
 **Deduplication priority:** PMC > Europe PMC > bioRxiv > medRxiv > arXiv > ChemRxiv > OSTI.GOV
 
+#### Date ranges for searches and citation expansion
+
+`--date-from` and `--date-to` accept inclusive dates in `YYYY-MM-DD` form. Either bound may be given alone. PubMed uses publication dates and arXiv uses UTC submission dates through 23:59 on the final day. bioRxiv and medRxiv also accept their earlier `--start-date` and `--end-date` spellings.
+
+An expansion's `--expansion-date-from` and `--expansion-date-to` apply to linked papers at every hop. By default, references and citations can come from any year. A config can specify separate windows for the seed search and its expansion.
+
+```json
+{
+  "sources": ["europepmc"],
+  "keywords": ["particle diffusion"],
+  "date_range": {"start": "2020/01/01", "end": "2024/12/31"},
+  "expand_references": true,
+  "expansion_date_range": {"start": "2010/01/01"}
+}
+```
+
+Expansion checks linked papers before they consume the paper budget or enter the next hop. A year alone is sufficient when the entire year falls inside or outside the window. For a boundary year or missing date, text-fetch looks up MED or PMC metadata. Papers whose dates remain uncertain are excluded. A JSON dry run reports the distinct papers excluded in the links examined under `expansion.excluded_by_date`, including those with unresolved dates under `expansion.unknown_publication_date`.
+
 ### Choose papers before downloading
 
 A candidate export searches metadata for all configured sources and writes one JSON

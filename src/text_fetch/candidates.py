@@ -178,6 +178,7 @@ def _europepmc_rows(
     limit: int,
     matcher: AuthorMatcher | None,
     workspace: Workspace | None,
+    expansion_counts: dict[str, int] | None,
 ) -> Iterator[Candidate]:
     client = EuropePMCClient()
     expand = config.expand_references or config.expand_citations
@@ -211,7 +212,11 @@ def _europepmc_rows(
             config.expansion_depth,
             limit - len(seeds),
             collect_seed_links=True,
+            expansion_date_range=config.expansion_date_range,
         )
+        if expansion_counts is not None and config.expansion_date_range:
+            for key in ("excluded_by_date", "unknown_publication_date"):
+                expansion_counts[key] = result.expansion_stats.get(key, 0)
         if result.id_issues["lookup_failed"]:
             raise ValueError("Incomplete Europe PMC citation or reference lists")
         yield from _expanded_metadata(client, result.all_papers)
@@ -224,6 +229,7 @@ def _source_rows(
     email: str | None,
     api_key: str | None,
     workspace: Workspace | None,
+    expansion_counts: dict[str, int] | None,
 ) -> Iterator[Candidate]:
     matcher = config.author_matcher(source)
     if source == "pmc":
@@ -248,7 +254,7 @@ def _source_rows(
                 for record in client.pubmed_records(ids):
                     yield _pubmed_candidate(record)
     elif source == "europepmc":
-        yield from _europepmc_rows(config, limit, matcher, workspace)
+        yield from _europepmc_rows(config, limit, matcher, workspace, expansion_counts)
     elif source == "arxiv":
         from .arxiv import ArxivClient
 
@@ -344,6 +350,8 @@ def discover(
     email: str | None,
     api_key: str | None,
     workspace: Workspace | None = None,
+    *,
+    expansion_counts: dict[str, int] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Enumerate up to limit source records per source, independently of download budgets."""
     rows = []
@@ -351,7 +359,9 @@ def discover(
     for source in dict.fromkeys(config.sources or ["pmc"]):
         seen = set()
         for n, row in enumerate(
-            _source_rows(source, config, limit + 1, email, api_key, workspace)
+            _source_rows(
+                source, config, limit + 1, email, api_key, workspace, expansion_counts
+            )
         ):
             if n == limit:
                 capped.append(source)

@@ -225,13 +225,9 @@ def preprint_dates(
     start_date: str | None, end_date: str | None, days: int | None
 ) -> tuple[str, str]:
     """The posting-date interval a bioRxiv or medRxiv listing covers."""
-    from .biorxiv import _recent_dates
+    from .biorxiv import listing_dates
 
-    if start_date and not end_date and not days:
-        end_date = datetime.now().strftime("%Y-%m-%d")
-    if days or not start_date or not end_date:
-        return _recent_dates(days or 30)
-    return start_date, end_date
+    return listing_dates(start_date, end_date, days)
 
 
 def preview_preprints(

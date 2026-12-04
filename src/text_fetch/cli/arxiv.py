@@ -20,6 +20,7 @@ from ._common import (
     handle_tarball_creation,
     output_location,
     preview_first,
+    search_dates,
 )
 
 
@@ -32,6 +33,8 @@ def arxiv(ctx: click.Context) -> None:
 
 @arxiv.command(name="fetch")
 @agent_command
+@click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
+@click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -79,6 +82,8 @@ def arxiv(ctx: click.Context) -> None:
 def arxiv_fetch(
     ctx: click.Context,
     config_file: str | None,
+    date_from: str | None,
+    date_to: str | None,
     query: str | None,
     categories: tuple[str, ...],
     max_results: int,
@@ -127,13 +132,19 @@ def arxiv_fetch(
     import logging
     import sys
 
-    from ..arxiv import fetch_arxiv
+    from ..arxiv import fetch_arxiv, search_query
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
 
     require_online(offline)
 
-    if not config_file and not query and not categories:
+    if (
+        not config_file
+        and not query
+        and not categories
+        and not date_from
+        and not date_to
+    ):
         raise click.UsageError(
             "Either --config-file, --query, or --categories required"
         )
@@ -158,11 +169,22 @@ def arxiv_fetch(
             search_config = SearchConfig.from_json(config_file)
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
-    elif categories:
-        search_config = SearchConfig(arxiv_categories=list(categories))
+    if categories:
+        search_config = search_config or SearchConfig()
+        search_config.arxiv_categories = list(categories)
+
+    if date_from or date_to:
+        dates = search_dates(
+            date_from, date_to, search_config.date_range if search_config else None
+        )
+        if search_config:
+            search_config.date_range = dates
+        elif dates:
+            clause = dates.to_arxiv_filter()
+            query = f"({query}) AND {clause}" if query else clause
 
     # Show query
-    arxiv_query: str | None = search_config.to_arxiv_query() if search_config else query
+    arxiv_query = search_query(search_config, query)
     click.echo(f"Query: {arxiv_query}")
 
     caps = {"max_results": max_results or None}
@@ -278,6 +300,6 @@ def arxiv_fetch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
     return fetch_result("arxiv", stats, caps, output_location(out, ws), tarball_info)
