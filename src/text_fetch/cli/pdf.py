@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
+from ._agent import agent_command, failure, offline_option, require_online
 from ._common import handle_tarball_creation
 
 
@@ -16,6 +19,8 @@ def pdf(ctx: click.Context) -> None:
 
 
 @pdf.command("batch")
+@agent_command
+@offline_option
 @click.option(
     "--dir",
     "-d",
@@ -123,6 +128,7 @@ def pdf_batch(
     save_tei: bool,
     legacy_tei_mode: str | None,
     resolve_ncbi: bool,
+    offline: bool,
     email: str | None,
     api_key: str | None,
     csv_path: str | None,
@@ -132,7 +138,7 @@ def pdf_batch(
     tarball: bool,
     tarball_name: str | None,
     verbose: bool,
-) -> None:
+) -> dict[str, Any]:
     """Process PDF files in a directory via GROBID.
 
     \b
@@ -155,13 +161,15 @@ def pdf_batch(
     from text_fetch.pdf import find_pdfs, process_pdf_batch
     from text_fetch.workspace import Workspace
 
+    if resolve_ncbi:
+        require_online(offline)
+
     # Check for OCRmyPDF before anything is created.
     if ocr:
         try:
             require_ocrmypdf()
         except OCRUnavailableError as exc:
-            click.echo(f"Error: {exc}", err=True)
-            raise SystemExit(1) from exc
+            raise click.ClickException(str(exc)) from exc
 
     # Resolve XSLT path
     resolved_xslt = Path(xslt_path) if xslt_path else get_default_xslt_path()
@@ -175,11 +183,9 @@ def pdf_batch(
         email_val = email or get_ncbi_email(config=config)
         api_key_val = api_key or get_ncbi_api_key(config=config)
         if not email_val:
-            click.echo(
-                "Error: --email or config email required with --resolve-ncbi",
-                err=True,
+            raise click.UsageError(
+                "--email or config email required with --resolve-ncbi"
             )
-            raise SystemExit(1)
         email = email_val
         api_key = api_key_val
 
@@ -195,7 +201,14 @@ def pdf_batch(
     pdfs = find_pdfs(pdf_dir)
     if not pdfs:
         click.echo("No PDF files found.")
-        return
+        return {
+            "total": 0,
+            "valid": 0,
+            "incomplete": 0,
+            "errors": 0,
+            "duplicates_skipped": 0,
+            "tarball": None,
+        }
 
     click.echo(f"Found {len(pdfs)} PDF files in {pdf_dir}")
     if ws:
@@ -229,8 +242,7 @@ def pdf_batch(
             include_corpus_source=corpus_source,
         )
     except OCRUnavailableError as exc:
-        click.echo(f"Error: {exc}", err=True)
-        raise SystemExit(1) from exc
+        raise click.ClickException(str(exc)) from exc
 
     # Record search in workspace
     if ws:
@@ -317,9 +329,10 @@ def pdf_batch(
         click.echo(f"Wrote metadata to {csv_path}")
 
     # Create tarball if requested (only if not using workspace)
+    archive = None
     if not ws:
         cmd = f"text-fetch pdf batch --dir {pdf_dir} --out {output_dir}"
-        handle_tarball_creation(
+        archive = handle_tarball_creation(
             output_dir=output_dir,
             tarball=tarball,
             tarball_name=tarball_name,
@@ -333,3 +346,13 @@ def pdf_batch(
         click.echo(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
+
+    summary = {
+        key: result[key] for key in ("total", "valid", "incomplete", "errors")
+    } | {
+        "duplicates_skipped": result.get("duplicates_skipped", 0),
+        "tarball": archive,
+    }
+    if result["errors"]:
+        summary.update(failure("error", f"Failed to process {result['errors']} PDFs"))
+    return summary
