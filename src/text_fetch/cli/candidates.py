@@ -85,8 +85,9 @@ def from_candidates_file(
         "ids": groups,
     }
     if dry_run:
-        click.echo(f"Selected {len(rows)} papers from {path}")
-        return {"dry_run": True, "selection": provenance, "count": len(rows)}
+        count = sum(map(len, groups.values()))
+        click.echo(f"Selected {count} papers from {path}")
+        return {"dry_run": True, "selection": provenance, "count": count}
     config = ctx.obj["config"]
     if {"pmc", "europepmc"}.intersection(groups):
         try:

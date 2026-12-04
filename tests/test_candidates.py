@@ -326,7 +326,7 @@ def test_preprint_explicit_doi_cannot_substitute_a_different_paper(requests_mock
         ("europepmc", "PMC3", "europepmc.fetch_europepmc", "pmcids"),
         ("arxiv", "hep-th/9901001v1", "arxiv.fetch_arxiv", "arxiv_ids"),
         ("chemrxiv", "item_2024-abc", "chemrxiv.fetch_chemrxiv", "item_ids"),
-        ("biorxiv", "10.1101/2020.01.01.33", "biorxiv.fetch_biorxiv", "dois"),
+        ("biorxiv", "10.1101/series/supp:1", "biorxiv.fetch_biorxiv", "dois"),
         ("medrxiv", "10.1101/2020.01.01.33", "biorxiv.fetch_medrxiv", "dois"),
         ("osti", "3000", "osti.fetch_osti", "osti_ids"),
     ],
@@ -432,3 +432,69 @@ def test_exact_preprint_selection_matches_latest_discovery_version(requests_mock
     )
     (article,) = BiorxivClient().get_by_dois([doi])
     assert article.version == 2
+
+
+@pytest.mark.parametrize(
+    ("source", "method", "attrs", "expected"),
+    [
+        (
+            "arxiv",
+            "arxiv.ArxivClient.search",
+            {"arxiv_id": "2402.00001v2"},
+            ("2402.00001v2", "Preprint"),
+        ),
+        (
+            "biorxiv",
+            "biorxiv.BiorxivClient.search_europepmc",
+            {},
+            ("10.1101/12345", "Preprint"),
+        ),
+        (
+            "medrxiv",
+            "biorxiv.BiorxivClient.search_europepmc",
+            {},
+            ("10.1101/12345", "Preprint"),
+        ),
+        (
+            "chemrxiv",
+            "chemrxiv.ChemrxivClient.iter_search",
+            {"item_id": "item_2024-abc"},
+            ("item_2024-abc", "Preprint"),
+        ),
+        (
+            "osti",
+            "osti.OstiClient.iter_search",
+            {
+                "osti_id": "77",
+                "product_type": "Technical Report",
+                "publication_date": "2022-05-20",
+                "journal_name": None,
+                "fulltext_url": "https://example.org/pdf",
+            },
+            ("77", "Technical Report"),
+        ),
+    ],
+)
+def test_source_metadata_is_available_in_candidate_file(
+    source, method, attrs, expected
+):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    date = datetime(2022, 5, 20)
+    paper = SimpleNamespace(
+        title="Paper",
+        abstract="Detailed measurement.",
+        doi="10.1101/12345",
+        published=date,
+        date=date,
+        published_date=date,
+        **attrs,
+    )
+    config(source)
+    with patch("text_fetch." + method, return_value=[paper]):
+        fetch("--config-file", "search.json", "--dry-run", "--candidates", "rows")
+    rows, _ = read_candidates(Path("rows"))
+    assert [(r.id, r.publication_types, r.year, r.abstract) for r in rows] == [
+        (expected[0], [expected[1]], 2022, "Detailed measurement.")
+    ]

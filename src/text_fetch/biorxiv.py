@@ -303,8 +303,17 @@ class BiorxivClient:
         Returns:
             BiorxivArticle or None if not found.
         """
-        articles, _ = self._parse_response(self._doi_details(doi))
-        return articles[0] if articles else None
+        doi = self.normalize_doi(doi).casefold()
+        data = self._doi_details(doi)
+        articles, _ = self._parse_response(data)
+        if any(a.doi.casefold() != doi for a in articles) or any(
+            row.get("server", self.server).casefold() != self.server
+            for row in (data or {}).get("collection", [])
+        ):
+            raise requests.RequestException(
+                f"Record belongs to a different DOI or server than {self.server}/{doi}"
+            )
+        return max(articles, key=lambda a: a.version, default=None)
 
     def _latest_by_doi(self, doi: str) -> BiorxivArticle | None:
         """Resolve a discovery hit to the latest version on the requested server."""
@@ -344,7 +353,7 @@ class BiorxivClient:
         """
         articles = []
         for doi in dois:
-            article = self._latest_by_doi(self.normalize_doi(doi).casefold())
+            article = self.get_by_doi(doi)
             if article:
                 articles.append(article)
         return articles

@@ -426,7 +426,9 @@ def selected_ids(rows: list[Candidate]) -> dict[str, list[str]]:
             ):
                 raise ValueError(f"Invalid arXiv ID {value!r}")
         elif row.source in ("biorxiv", "medrxiv"):
-            if not re.fullmatch(r"10\.\d{4,9}/[A-Za-z0-9._-]+", value):
+            if not re.fullmatch(r"10\.[0-9]{4,9}/[-._;()/:A-Za-z0-9]+", value) or any(
+                part in ("", ".", "..") for part in value.split("/")
+            ):
                 raise ValueError(f"Invalid {row.source} DOI {value!r}")
             value = value.lower()
         elif row.source == "osti":

@@ -278,12 +278,12 @@ class TestBiorxivClient:
             "messages": [{"status": "ok", "count": 1}],
         }
         requests_mock.get(
-            "https://api.biorxiv.org/details/biorxiv/10.1101/test/na",
+            "https://api.biorxiv.org/details/biorxiv/10.1101/2024.01.15.123456/na",
             json=response,
         )
 
         client = BiorxivClient()
-        article = client.get_by_doi("10.1101/test")
+        article = client.get_by_doi("10.1101/2024.01.15.123456")
 
         assert article is not None
         assert article.published_doi == "10.1234/journal.123"
