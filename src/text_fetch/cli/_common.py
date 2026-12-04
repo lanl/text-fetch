@@ -208,8 +208,10 @@ def source_result(
     matches may have been left out.
     """
     error = stats.get("search_error") or stats.get("error")
-    selected = stats.get("pmids_found", stats.get("articles_found"))
-    matched = stats.get("pmids_matched")
+    selected = stats.get(
+        "ids_selected", stats.get("pmids_found", stats.get("articles_found"))
+    )
+    matched = stats.get("ids_matched", stats.get("pmids_matched"))
     cap = max_results or None
     if matched is not None and selected is not None:
         truncated = selected < matched

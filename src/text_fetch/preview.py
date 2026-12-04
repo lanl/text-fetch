@@ -105,14 +105,21 @@ def _preview(
     }
 
 
-def preview_id_list(source: str, ids: list[str], key: str = "id") -> dict[str, Any]:
+def preview_id_list(
+    source: str,
+    ids: list[str],
+    key: str = "id",
+    *,
+    max_results: int | None = None,
+    sample_size: int = SAMPLE_SIZE,
+) -> dict[str, Any]:
     """Preview a fetch of a list of IDs, without asking the source."""
     unique = list(dict.fromkeys(ids))
     samples = [
         sample(i, **({key: i} if key in ("doi", "pmcid", "pmid") else {}))
-        for i in unique[:SAMPLE_SIZE]
+        for i in unique[: min(sample_size, max_results or sample_size)]
     ]
-    return _preview(source, None, len(unique), None, samples)
+    return _preview(source, None, len(unique), max_results, samples)
 
 
 def preview_pmc(
@@ -234,7 +241,13 @@ def preview_europepmc(
             except ValueError:
                 continue
         if not types:
-            return preview_id_list("europepmc", valid, "pmcid")
+            return preview_id_list(
+                "europepmc",
+                valid,
+                "pmcid",
+                max_results=max_results,
+                sample_size=sample_size,
+            )
         import requests
 
         ids = list(dict.fromkeys(valid))
@@ -251,7 +264,10 @@ def preview_europepmc(
             None,
             len(articles),
             max_results,
-            [europepmc_sample(a) for a in articles[:sample_size]],
+            [
+                europepmc_sample(a)
+                for a in articles[: min(sample_size, max_results or sample_size)]
+            ],
         )
         result["type_filters_removed"] = removed
         return result

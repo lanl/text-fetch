@@ -692,7 +692,13 @@ def _handle_europepmc_expansion(
     if config.expansion_date_range:
         expansion_config["expansion_date_range"] = config.expansion_date_range.to_dict()
     if seed_pmcids is not None:
-        expansion_config["seed_pmcids"] = seed_pmcids
+        limit = expansion_config["max_results"] or None
+        # Ranking or excluding by type needs metadata for every explicit seed.
+        expansion_config["seed_pmcids"] = (
+            seed_pmcids if config.type_selection else seed_pmcids[:limit]
+        )
+        if limit and len(seed_pmcids) > limit:
+            expansion_config["seed_ids_matched"] = len(seed_pmcids)
     search_key = compute_config_hash({"query": base_query, **expansion_config})
     update_since = (
         workspace.get_update_since("europepmc", search_key)
@@ -828,7 +834,12 @@ def _build_expansion_plan(
         missing_seed_pmcids = len(requested_pmcids) - len(seeds)
         if types:
             seeds, type_counts = types.select(seeds, lambda a: a.publication_types)
-        total_from_api = len(seeds)
+            total_from_api = len(seeds)
+            seeds = seeds[: max_results or None]
+        else:
+            total_from_api = expansion_config.get(
+                "seed_ids_matched", len(requested_pmcids)
+            )
     elif types:
         from .publication_types import ranked_page
 

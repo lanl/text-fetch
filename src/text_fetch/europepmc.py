@@ -1750,10 +1750,10 @@ def fetch_europepmc(
         progress_callback: Optional callback(pmcid, current, total).
         resume: Resume from checkpoint if available.
         update: Fetch by full-text availability with a seven-day overlap after
-            this search's last complete run (requires workspace). The date filters ``FT_CDATE`` and is added to the
-            search, whether built or given as ``query``. A list of
-            ``pmcids`` isn't a search, so it is fetched in full and doesn't
-            set the date.
+            this search's last complete run (requires workspace). The date filters
+            ``FT_CDATE`` in both built and explicit queries. Explicit ``pmcids``
+            apply publication-type filters and preferences before the result limit
+            and leave the search's update date unchanged.
         email: Email for NCBI API (required for PMC-source articles).
         api_key: Optional NCBI API key for higher rate limits.
         checkpoint_name: Checkpoint to save progress in and resume from,
@@ -1907,6 +1907,7 @@ def fetch_europepmc(
     # Get articles either by search or by PMCIDs. An empty list means
     # "fetch nothing", not "search everything": with no search terms the
     # query would match all of Europe PMC's open-access full text.
+    duplicate_ids = 0
     if pmcids is not None:
         requested = []
         for pmcid in pmcids:
@@ -1916,9 +1917,15 @@ def fetch_europepmc(
                 logger.error("Skipping %r: %s", pmcid, e)
                 stats["errors"] += 1
 
+        unique = list(dict.fromkeys(requested))
+        duplicate_ids = len(requested) - len(unique)
+        stats["ids_matched"] = len(unique)
+        requested = unique if types else unique[: max_results or None]
+        stats["ids_selected"] = len(requested)
+
         # A saved plan already knows these IDs. Skip completed papers before
         # their metadata lookup, including when the metadata service is down.
-        if keep_checkpoint and checkpoint is not None:
+        if keep_checkpoint and checkpoint is not None and not types:
             remaining = [i for i in requested if not checkpoint.should_skip(i)]
             stats["skipped"] = len(requested) - len(remaining)
             requested = remaining
@@ -1936,8 +1943,9 @@ def fetch_europepmc(
             articles, stats["type_filters_removed"] = types.select(
                 articles, lambda a: a.publication_types
             )
-            if max_results:
-                articles = articles[:max_results]
+            stats["ids_matched"] = len(articles)
+            articles = articles[: max_results or None]
+            stats["ids_selected"] = len(articles)
         stats["articles_found"] = len(articles) + stats["skipped"]
     else:
         # Execute the filtered query used by the checkpoint.
@@ -1979,6 +1987,7 @@ def fetch_europepmc(
     # regardless of Europe PMC's has_full_text flag
     fetchable = [a for a in articles if a.pmcid]
     stats["full_text_available"] = len(fetchable) + stats["skipped"]
+    stats["skipped"] += duplicate_ids
 
     if verbose:
         logger.info("%d have PMCIDs (downloadable from NCBI)", len(fetchable))
