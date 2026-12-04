@@ -2158,3 +2158,69 @@ def test_recovery_checks_backup_parent_before_restoring(tmp_path):
     ws.valid_dir.unlink()
     previous.rename(ws.valid_dir)
     assert Workspace.load(ws.path).has_doi("10.1234/scan")
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "previous-journal"])
+def test_lost_move_keeps_original_filename_and_metadata(tmp_path, legacy):
+    ws = Workspace.init(tmp_path)
+    ws.add_file(
+        "<old/>",
+        "10.1234/old",
+        "pdf",
+        "s",
+        True,
+        "Scan.jats.xml",
+        pdf_sha1="abc",
+        publication_types=["Review"],
+    )
+    if not (ws.valid_dir / "scan.jats.xml").exists():
+        pytest.skip("case-sensitive volume")
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    if legacy:
+        journal = json.loads(ws._publication_path.read_text())
+        assert journal.pop("previous_article") == "valid/Scan.jats.xml"
+        ws._publication_path.write_text(json.dumps(journal))
+    reopened = Workspace.load(ws.path)
+    assert "Scan.jats.xml" in os.listdir(ws.valid_dir)
+    assert reopened.manifest.articles["valid/Scan.jats.xml"]["source_types"]["pdf"] == [
+        "Review"
+    ]
+    reopened.add_file(
+        "<next/>",
+        "10.1234/next",
+        "pdf",
+        "s",
+        True,
+        "scan.jats.xml",
+        pdf_sha1="abc",
+        publication_types=["Editorial"],
+    )
+    saved = Workspace.load(ws.path)
+    assert list(saved.manifest.articles) == ["valid/Scan.jats.xml"]
+    assert saved.manifest.articles["valid/Scan.jats.xml"]["source_types"]["pdf"] == [
+        "Editorial"
+    ]
+    assert set(saved.doi_index) == {"10.1234/next"}
+
+
+@pytest.mark.parametrize("link_name", ["scan.jats.xml", ".text-fetch-article.old"])
+def test_lost_move_does_not_index_a_displaced_old_link(tmp_path, link_name):
+    ws = _workspace_with_pdf_article(tmp_path / "ws", True)
+    _run_interrupted_writer(_STOP_AFTER, ws.path, "scan.jats.xml")
+    (ws.incomplete_dir / "scan.jats.xml").unlink()
+    (ws.valid_dir / ".text-fetch-article.old").unlink()
+    outside = tmp_path / "other.xml"
+    outside.write_text("independent content")
+    try:
+        (ws.valid_dir / link_name).symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    restored = Workspace.load(ws.path)
+    assert set(restored.doi_index) == {"10.1234/pmc"}
+    assert set(restored.manifest.articles) == {"valid/PMC1.xml"}
+    assert restored.manifest.statistics["total_valid"] == 1
+    assert not (ws.valid_dir / "scan.jats.xml").exists()
+    (link,) = restored.meta_dir.glob("displaced-article-*/scan.jats.xml")
+    assert link.is_symlink() and link.readlink() == outside
+    assert outside.read_text() == "independent content"

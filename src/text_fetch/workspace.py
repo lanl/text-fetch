@@ -619,12 +619,7 @@ class Workspace:
             # Preserve the directory entry itself without following a link or
             # opening a device/FIFO. A stop after the rename leaves the same
             # journal and a missing target, both handled by the steps below.
-            saved = (
-                Path(mkdtemp(prefix="displaced-article-", dir=self.meta_dir))
-                / target.name
-            )
-            target.replace(saved)
-            logger.warning("Preserved displaced entry %s at %s", target, saved)
+            self._preserve_displaced_entry(target)
         if pending.get("removed"):
             try:
                 target.unlink(missing_ok=True)
@@ -648,6 +643,12 @@ class Workspace:
                 else self.valid_dir
             )
             relative = Path(other.name, *target.relative_to(self.path).parts[1:])
+            stored = pending.get("previous_article", relative.as_posix())
+            if not isinstance(stored, str) or not _same_name(
+                stored, relative.as_posix()
+            ):
+                raise WorkspaceError(f"Invalid previous article for {target}: {stored}")
+            relative = Path(stored)
             # Both the backup and the old name are manipulated through this
             # parent, even when the leaf itself is missing after a stop.
             old = self._article_path(str(relative), follow_leaf=False)
@@ -691,9 +692,7 @@ class Workspace:
                 self._undo_publication(staged, old, set_aside)
                 raise
         elif recovering and not _lexists(target):
-            if set_aside is not None and old is not None and _lexists(set_aside):
-                set_aside.replace(old)
-            self._settle_lost_article(pending, target, old)
+            self._settle_lost_article(pending, target, old, set_aside)
             return
         elif not _is_regular_file(target):
             raise WorkspaceError(f"Cannot recover missing workspace article: {target}")
@@ -736,8 +735,33 @@ class Workspace:
                 logger.warning("Cannot delete %s: %s", set_aside, e)
         self._publication_path.replace(self._pending_path)
 
+    def _preserve_displaced_entry(self, path: Path) -> None:
+        saved = (
+            Path(mkdtemp(prefix="displaced-article-", dir=self.meta_dir)) / path.name
+        )
+        path.replace(saved)
+        logger.warning("Preserved displaced entry %s at %s", path, saved)
+
+    def _legacy_backup_spelling(
+        self, old: Path, backup: Path, prior_names: Collection[str]
+    ) -> Path:
+        # Older journals omitted the former spelling. Only a case-insensitive
+        # filesystem can use a differently spelled name for this same article.
+        alias = backup.with_name(_SET_ASIDE_NAME.upper())
+        if not _lexists(alias) or not os.path.samestat(alias.lstat(), backup.lstat()):
+            return old
+        expected = old.relative_to(self.path).as_posix()
+        matches = [name for name in prior_names if _same_name(name, expected)]
+        if len(matches) == 1:
+            return self._article_path(matches[0], follow_leaf=False)
+        return old
+
     def _settle_lost_article(
-        self, publication: dict[str, Any], target: Path, old: Path | None
+        self,
+        publication: dict[str, Any],
+        target: Path,
+        old: Path | None,
+        set_aside: Path | None,
     ) -> None:
         """Restore the previous DOI owners that still have an article on disk."""
         # The base snapshot and pending batch still describe the state before
@@ -752,6 +776,30 @@ class Workspace:
             DOIIndex(self.meta_dir / self.DOI_INDEX_FILE, workspace=self)._index
             | changes
         )
+        articles = dict(previous.get("articles", {}))
+        prior_names = self._read_manifest().articles.keys() | articles.keys()
+        if old is not None and set_aside is not None:
+            if _lexists(set_aside):
+                if "previous_article" not in publication:
+                    names = prior_names | {
+                        _stored_article_name(r["file"])
+                        for r in records.values()
+                        if r and r.get("file")
+                    }
+                    old = self._legacy_backup_spelling(old, set_aside, names)
+                set_aside.replace(old)
+            # A displaced old entry, or a displaced backup just restored under
+            # its old name, cannot back the old DOI or its publication labels.
+            old_root = (
+                self.valid_dir
+                if old.is_relative_to(self.valid_dir)
+                else self.incomplete_dir
+            )
+            if _lexists(old) and (
+                not _is_regular_file(old)
+                or not old.resolve().is_relative_to(old_root.resolve())
+            ):
+                self._preserve_displaced_entry(old)
         affected = {
             p.relative_to(self.path).as_posix() for p in (target, old) if p is not None
         }
@@ -780,9 +828,10 @@ class Workspace:
         stats["unique_dois"] = sum(record is not None for record in records.values())
         # Article metadata follows the same rollback. Keep previously pending
         # labels for a restored backup and drop labels for a missing file.
-        articles = dict(previous.get("articles", {}))
-        for name in affected:
-            if not _is_regular_file(self.path / name):
+        for name in prior_names:
+            if any(
+                _same_name(name, path) for path in affected
+            ) and not _is_regular_file(self.path / name):
                 articles[name] = None
         repaired = {
             **publication,
@@ -913,7 +962,7 @@ class Workspace:
     def _save_article_change(
         self,
         target: Path | None = None,
-        reclassified: bool = False,
+        old: Path | None = None,
         *,
         removed: bool = False,
     ) -> None:
@@ -936,7 +985,9 @@ class Workspace:
                 # so they refuse this record instead of keeping the file.
                 pending["removed"] = True
             else:
-                pending["reclassified"] = reclassified
+                pending["reclassified"] = old is not None
+                if old is not None:
+                    pending["previous_article"] = old.relative_to(self.path).as_posix()
             _write_json_atomically(self._publication_path, pending)
             self._finish_publication(pending)
         if self._batch_depth and self._pending_count < self.BATCH_SIZE:
@@ -1541,7 +1592,7 @@ class Workspace:
         stats["unique_dois"] = len(self.doi_index)
         self.manifest.updated = datetime.now(UTC).isoformat()
         try:
-            self._save_article_change(target_path, reclassified)
+            self._save_article_change(target_path, old_path)
         except BaseException:
             if not _lexists(self._publication_path):
                 staged.unlink(missing_ok=True)
