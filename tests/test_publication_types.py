@@ -652,3 +652,54 @@ def test_epmc_update_retains_previous_labels_until_metadata_is_available(
     metadata = saved.manifest.articles["incomplete/PMC8.xml"]
     assert metadata["source_types"]["europepmc"] == ["Journal Article", "Editorial"]
     assert not metadata["retracted"]
+
+
+def test_retried_expansion_seed_uses_current_publication_type(
+    requests_mock, no_rate_limit
+):
+    from text_fetch.fetch import _build_expansion_plan
+
+    config = SearchConfig.from_dict(
+        {"keywords": ["optics"], "exclude_types": ["retracted"]}
+    )
+
+    def search(request, context):
+        query = parse_qs(urlsplit(request.url).query)["query"][0]
+        records = []
+        if "PMCID:" in query:
+            for n, label in [("8", "Retracted Publication"), ("9", "Editorial")]:
+                records.append(
+                    {
+                        "id": n,
+                        "source": "MED",
+                        "pmid": n,
+                        "pmcid": "PMC" + n,
+                        "pubTypeList": {"pubType": [label]},
+                    }
+                )
+        return {"hitCount": len(records), "resultList": {"result": records}}
+
+    requests_mock.get(EUROPE, json=search)
+    links = requests_mock.get(
+        EUROPE.removesuffix("/search") + "/MED/9/references",
+        json={"hitCount": 0, "referenceList": {"reference": []}},
+    )
+    plan = _build_expansion_plan(
+        config,
+        "optics",
+        dict(
+            max_results=1,
+            depth=1,
+            expand_references=True,
+            expand_citations=False,
+            max_expansion=1,
+        ),
+        False,
+        None,
+        retry_pmcids=["PMC8", "PMC9"],
+    )
+    assert plan.seed_pmcids == ["PMC9"] and links.call_count == 1
+    assert plan.stats["retry_seeds"] == [] and plan.stats["retried_seeds"] == [
+        "PMC8",
+        "PMC9",
+    ]

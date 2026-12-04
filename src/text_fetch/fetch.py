@@ -892,7 +892,11 @@ def _build_expansion_plan(
     missing_retries = set(outstanding)
     if outstanding:
         recovered, _ = client._lookup_ids(outstanding, "PMCID")
-        seeds.extend(recovered.values())
+        candidates = [recovered[pmcid] for pmcid in outstanding if pmcid in recovered]
+        if types:
+            candidates, _ = types.select(candidates, lambda a: a.publication_types)
+        seeds.extend(candidates)
+        # A successfully checked seed that is now excluded is no longer pending.
         missing_retries.difference_update(recovered)
 
     author_stats: dict[str, Any] = {}
