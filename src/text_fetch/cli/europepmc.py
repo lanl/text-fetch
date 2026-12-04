@@ -276,7 +276,7 @@ def europepmc_fetch(
     effective_max_expansion = max_expansion if max_expansion > 0 else None
     seed_ids = list(dict.fromkeys(normalize_pmcid(i) for i in pmcid)) or None
     caps = {
-        "max_results": None if seed_ids else max_results or None,
+        "max_results": max_results or None,
         "max_expansion": effective_max_expansion if has_expansion else None,
     }
 
@@ -454,6 +454,9 @@ def europepmc_fetch(
                 "articles_found": expansion["seed_stats"]["articles_found"],
                 "full_text_available": expansion["seed_stats"]["with_pmcid"],
             }
+            if seed_ids:
+                stats["ids_matched"] = len(seed_ids)
+                stats["ids_selected"] = len(seed_ids[: max_results or None])
             for key in (
                 "fetched",
                 "valid",

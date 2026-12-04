@@ -95,14 +95,21 @@ def _preview(
     }
 
 
-def preview_id_list(source: str, ids: list[str], key: str = "id") -> dict[str, Any]:
+def preview_id_list(
+    source: str,
+    ids: list[str],
+    key: str = "id",
+    *,
+    max_results: int | None = None,
+    sample_size: int = SAMPLE_SIZE,
+) -> dict[str, Any]:
     """Preview a fetch of a list of IDs, without asking the source."""
     unique = list(dict.fromkeys(ids))
     samples = [
         sample(i, **({key: i} if key in ("doi", "pmcid", "pmid") else {}))
-        for i in unique[:SAMPLE_SIZE]
+        for i in unique[: min(sample_size, max_results or sample_size)]
     ]
-    return _preview(source, None, len(unique), None, samples)
+    return _preview(source, None, len(unique), max_results, samples)
 
 
 def preview_pmc(
@@ -199,7 +206,13 @@ def preview_europepmc(
                 valid.append(normalize_pmcid(pmcid))
             except ValueError:
                 continue
-        return preview_id_list("europepmc", valid, "pmcid")
+        return preview_id_list(
+            "europepmc",
+            valid,
+            "pmcid",
+            max_results=max_results,
+            sample_size=sample_size,
+        )
 
     client = EuropePMCClient()
     try:

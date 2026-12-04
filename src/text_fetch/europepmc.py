@@ -1476,7 +1476,7 @@ def fetch_europepmc(
         update: Fetch by full-text availability with a seven-day overlap after
             this search's last complete run (requires workspace). The date filters ``FT_CDATE`` and is added to the
             search, whether built or given as ``query``. A list of
-            ``pmcids`` isn't a search, so it is fetched in full and doesn't
+            ``pmcids`` isn't a search, so it respects only the result limit and doesn't
             set the date.
         email: Email for NCBI API (required for PMC-source articles).
         api_key: Optional NCBI API key for higher rate limits.
@@ -1621,6 +1621,12 @@ def fetch_europepmc(
                 logger.error("Skipping %r: %s", pmcid, e)
                 stats["errors"] += 1
 
+        unique = list(dict.fromkeys(requested))
+        duplicate_ids = len(requested) - len(unique)
+        stats["ids_matched"] = len(unique)
+        requested = unique[: max_results or None]
+        stats["ids_selected"] = len(requested)
+
         # A saved plan already knows these IDs. Skip completed papers before
         # their metadata lookup, including when the metadata service is down.
         if keep_checkpoint and checkpoint is not None:
@@ -1638,6 +1644,7 @@ def fetch_europepmc(
                     logger.error("PMCID not found in Europe PMC: %s", pmcid)
                 stats["errors"] += 1
         stats["articles_found"] = len(articles) + stats["skipped"]
+        stats["skipped"] += duplicate_ids
     else:
         # Execute the filtered query used by the checkpoint.
         assert query is not None
