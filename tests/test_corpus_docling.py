@@ -805,8 +805,16 @@ def test_config_command_displays_pdf_section(
     assert "docling_model: ibm-granite/granite-docling-258M" in res.output
 
 
-@pytest.mark.parametrize("physical_rows", [1, 2])
-def test_repeated_granite_rows_require_raster_evidence(physical_rows, tmp_path):
+@pytest.mark.parametrize(
+    ("tops", "boxes", "expected"),
+    [
+        ([50], [(47, 105), (113, 155), (163, 205), (213, 255)], 1),
+        ([20, 56], [(60, 122), (180, 253)], 2),
+        ([20, 34], [(71, 121), (121, 172)], 2),
+    ],
+    ids=["single", "two-lines", "touching-lines"],
+)
+def test_repeated_granite_rows_require_raster_evidence(tops, boxes, expected):
     Image = pytest.importorskip("PIL.Image")
     from lxml import etree
     from text_fetch.corpus_docling import extract_pdf_with_docling
@@ -817,7 +825,7 @@ def test_repeated_granite_rows_require_raster_evidence(physical_rows, tmp_path):
         "<doctag>"
         + "".join(
             f"<text><loc_6><loc_{top}><loc_493><loc_{bottom}>{sentence}</text>"
-            for top, bottom in [(47, 105), (113, 155)]
+            for top, bottom in boxes
         )
         + "</doctag>"
     )
@@ -831,9 +839,9 @@ def test_repeated_granite_rows_require_raster_evidence(physical_rows, tmp_path):
 
     def raster(_):
         page = Image.new("L", (550, 140), 255)
-        for row in range(physical_rows):
+        for top in tops:
             for x in range(12, 500, 8):
-                page.paste(0, (x, 20 + row * 36, x + 5, 34 + row * 36))
+                page.paste(0, (x, top, x + 5, top + 14))
         return page
 
     sample = Path(__file__).parent / "fixtures" / "corpus" / "scan.pdf"
@@ -845,5 +853,43 @@ def test_repeated_granite_rows_require_raster_evidence(physical_rows, tmp_path):
         image_loader=raster,
     )
     root = etree.fromstring(result.jats_bytes)
-    assert root.xpath("//body//p/text()") == [sentence] * physical_rows
-    assert "".join(root.xpath("//abstract//text()")).count(sentence) == physical_rows
+    assert root.xpath("//body//p/text()") == [sentence] * expected
+    assert "".join(root.xpath("//abstract//text()")).count(sentence) == expected
+
+
+def test_issue_79_calibration_scan():
+    pytest.importorskip("PIL")
+    pytest.importorskip("pypdfium2")
+    from lxml import etree
+    from text_fetch.corpus_docling import extract_pdf_with_docling
+
+    sentence = "Calibration factor: seventeen volts."
+
+    class Converter:
+        runtime = "transformers"
+        model_id = "regression"
+
+        def convert_image(self, img):
+            return (
+                "<doctag>"
+                + "".join(
+                    f"<text><loc_6><loc_{top}><loc_493><loc_{end}>{sentence}</text>"
+                    for top, end in [
+                        (47, 105),
+                        (113, 155),
+                        (163, 205),
+                        (213, 255),
+                        (263, 305),
+                        (313, 355),
+                        (363, 405),
+                        (413, 455),
+                    ]
+                )
+                + "</doctag>"
+            )
+
+    source = Path(__file__).parent / "fixtures" / "docling" / "calibration.pdf"
+    result = extract_pdf_with_docling(source, Path(source.name), converter=Converter())
+    article = etree.fromstring(result.jats_bytes)
+    assert article.xpath("//body//p/text()") == [sentence]
+    assert "".join(article.xpath("//abstract//text()")).count(sentence) == 1

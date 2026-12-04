@@ -810,7 +810,7 @@ def _preflight_pdf_metadata(path: Path) -> tuple[str, int]:
 
 # The 258M model describes paragraph boxes in units of 1/500 of a page.
 _LOCATED_TEXT = re.compile(
-    r"<text>\s*<loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)>([^<>]+)</text>"
+    r"<text>\s*<loc_(\d{1,3})><loc_(\d{1,3})><loc_(\d{1,3})><loc_(\d{1,3})>([^<>]+)</text>"
 )
 
 
@@ -851,6 +851,20 @@ def _check_repeated_scan_line(doctags: str, image: Any) -> str:
             return doctags
         typical_height = max(bottom - top for _, top, _, bottom in boxes)
         if len(band) > 2 * typical_height * gray.height / 500:
+            return doctags
+        # Ink from adjacent real lines can touch and look like one band.
+        # At least one claimed row must be entirely blank, and two boxes
+        # entirely spanned by ink are evidence for two printed rows.
+        supports = []
+        for _, top, _, bottom in boxes:
+            region = rows[
+                top * gray.height // 500 : (bottom * gray.height + 499) // 500
+            ]
+            supports.append((any(region), all(region)))
+        if (
+            all(has_ink for has_ink, _ in supports)
+            or sum(full for _, full in supports) > 1
+        ):
             return doctags
         # Two separately positioned labels can share a baseline.
         if b"\0" * len(band) in cols.strip(b"\0"):
