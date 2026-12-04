@@ -1449,6 +1449,12 @@ class Workspace:
             self._article_path((Path(target_dir.name) / filename).as_posix())
         )
         target_exists = _is_regular_file(target_path)
+        if not target_exists and _lexists(target_path):
+            if S_ISDIR(target_path.lstat().st_mode):
+                raise IsADirectoryError(
+                    errno.EISDIR, "Not a workspace article", str(target_path)
+                )
+            raise WorkspaceError(f"Not a regular workspace article: {target_path}")
         opposite = self.incomplete_dir if is_valid else self.valid_dir
         reclassified = pdf_sha1 is not None and _is_regular_file(opposite / filename)
         # Looked up before staging, so that an error here leaves nothing behind.

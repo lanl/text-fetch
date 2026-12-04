@@ -2077,3 +2077,15 @@ def test_displaced_publication_target_can_be_reopened(tmp_path, entry, was_valid
         assert reopened.manifest.statistics[key] == reopened.get_statistics()[key]
     reopened.flush()
     assert set(Workspace.load(ws.path).doi_index) == set(reopened.doi_index)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+def test_normal_write_preserves_special_entry(tmp_path):
+    ws = Workspace.init(tmp_path)
+    path = ws.valid_dir / "paper.xml"
+    os.mkfifo(path)
+    with pytest.raises(WorkspaceError, match="regular workspace article"):
+        ws.add_file("<article/>", "10.1/test", "pmc", "s", True, "paper.xml")
+    assert path.is_fifo()
+    assert not ws._publication_path.exists()
+    assert not Workspace.load(ws.path).has_doi("10.1/test")
