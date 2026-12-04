@@ -10,7 +10,6 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
-
 from text_fetch import corpus_docling
 from text_fetch.cli import cli
 from text_fetch.corpus_docling import (
@@ -804,3 +803,47 @@ def test_config_command_displays_pdf_section(
     assert "[pdf]" in res.output
     assert "backend: docling" in res.output
     assert "docling_model: ibm-granite/granite-docling-258M" in res.output
+
+
+@pytest.mark.parametrize("physical_rows", [1, 2])
+def test_repeated_granite_rows_require_raster_evidence(physical_rows, tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    from lxml import etree
+    from text_fetch.corpus_docling import extract_pdf_with_docling
+
+    sentence = "Calibration factor: seventeen volts."
+    # Model boxes from #79 point at different rows even for phantom copies.
+    tags = (
+        "<doctag>"
+        + "".join(
+            f"<text><loc_6><loc_{top}><loc_493><loc_{bottom}>{sentence}</text>"
+            for top, bottom in [(47, 105), (113, 155)]
+        )
+        + "</doctag>"
+    )
+
+    class Converter:
+        runtime = "transformers"
+        model_id = "fixture"
+
+        def convert_image(self, image):
+            return tags
+
+    def raster(_):
+        page = Image.new("L", (550, 140), 255)
+        for row in range(physical_rows):
+            for x in range(12, 500, 8):
+                page.paste(0, (x, 20 + row * 36, x + 5, 34 + row * 36))
+        return page
+
+    sample = Path(__file__).parent / "fixtures" / "corpus" / "scan.pdf"
+    result = extract_pdf_with_docling(
+        sample,
+        Path("scan.pdf"),
+        converter=Converter(),
+        render_pages=lambda *_: iter([(0, b"")]),
+        image_loader=raster,
+    )
+    root = etree.fromstring(result.jats_bytes)
+    assert root.xpath("//body//p/text()") == [sentence] * physical_rows
+    assert "".join(root.xpath("//abstract//text()")).count(sentence) == physical_rows
