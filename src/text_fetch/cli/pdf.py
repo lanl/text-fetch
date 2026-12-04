@@ -7,7 +7,7 @@ from typing import Any
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
-from ._agent import agent_command, offline_option, require_online
+from ._agent import agent_command, failure, offline_option, require_online
 from ._common import handle_tarball_creation
 
 
@@ -201,7 +201,14 @@ def pdf_batch(
     pdfs = find_pdfs(pdf_dir)
     if not pdfs:
         click.echo("No PDF files found.")
-        return {"total": 0, "valid": 0, "incomplete": 0, "errors": 0}
+        return {
+            "total": 0,
+            "valid": 0,
+            "incomplete": 0,
+            "errors": 0,
+            "duplicates_skipped": 0,
+            "tarball": None,
+        }
 
     click.echo(f"Found {len(pdfs)} PDF files in {pdf_dir}")
     if ws:
@@ -340,7 +347,12 @@ def pdf_batch(
             "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
 
-    return {key: result[key] for key in ("total", "valid", "incomplete", "errors")} | {
+    summary = {
+        key: result[key] for key in ("total", "valid", "incomplete", "errors")
+    } | {
         "duplicates_skipped": result.get("duplicates_skipped", 0),
         "tarball": archive,
     }
+    if result["errors"]:
+        summary.update(failure("error", f"Failed to process {result['errors']} PDFs"))
+    return summary

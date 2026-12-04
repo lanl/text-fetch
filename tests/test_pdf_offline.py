@@ -51,4 +51,28 @@ def test_pdf_batch_without_ncbi_allows_local_work_offline(runner):
         cli, ["pdf", "batch", "--dir", ".", "--out", "out", "--offline", "--json"]
     )
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["total"] == 0
+    document = json.loads(result.stdout)
+    assert document["total"] == document["duplicates_skipped"] == 0
+    assert document["tarball"] is None
+
+
+def test_failed_batch_reports_errors(runner, monkeypatch):
+    Path("paper.pdf").touch()
+    monkeypatch.setattr(
+        "text_fetch.pdf.process_pdf_batch",
+        lambda **kwargs: {
+            "total": 1,
+            "valid": 0,
+            "incomplete": 0,
+            "errors": 1,
+            "results": [],
+        },
+    )
+    result = runner.invoke(
+        cli, ["pdf", "batch", "--dir", ".", "--out", "out", "--json"]
+    )
+    assert result.exit_code == 1
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    assert document["errors"] == 1
+    assert document["error"]["code"] == "error"
