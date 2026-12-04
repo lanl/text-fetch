@@ -163,7 +163,9 @@ def test_pubmed_metadata_contains_abstract_and_types_without_fulltext(requests_m
           <PublicationTypeList><PublicationType>Review</PublicationType></PublicationTypeList>
         </Article></MedlineCitation><PubmedData><ArticleIdList>
           <ArticleId IdType="pmc">PMC30</ArticleId><ArticleId IdType="doi">10.1/test</ArticleId>
-        </ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>""",
+        </ArticleIdList><ReferenceList><Reference><ArticleIdList>
+            <ArticleId IdType="doi">10.1/cited</ArticleId><ArticleId IdType="pmc">PMC999</ArticleId>
+          </ArticleIdList></Reference></ReferenceList></PubmedData></PubmedArticle></PubmedArticleSet>""",
     )
     fetch(
         "--config-file",
@@ -498,3 +500,92 @@ def test_source_metadata_is_available_in_candidate_file(
     assert [(r.id, r.publication_types, r.year, r.abstract) for r in rows] == [
         (expected[0], [expected[1]], 2022, "Detailed measurement.")
     ]
+
+
+def test_author_decisions_precede_candidate_budget_and_expansion(requests_mock):
+    search = Path("search.json")
+    search.write_text(
+        json.dumps(
+            {
+                "sources": ["europepmc"],
+                "author": "Wang J",
+                "author_disambiguation": {"accept": ["pmid:2"]},
+            }
+        )
+    )
+    requests_mock.get(
+        SEARCH,
+        [
+            {"json": {"hitCount": 2, "resultList": {"result": [hit(1), hit(2)]}}},
+            {"json": {"hitCount": 1, "resultList": {"result": [hit(3)]}}},
+        ],
+    )
+    links = requests_mock.get(
+        f"{EuropePMCClient.BASE_URL}/MED/2/references",
+        json={
+            "hitCount": 1,
+            "referenceList": {"reference": [{"id": "3", "source": "MED"}]},
+        },
+    )
+    fetch(
+        "--config-file",
+        str(search),
+        "--dry-run",
+        "--expand-references",
+        "--candidates",
+        "rows",
+        "--workspace",
+        "new-workspace",
+    )
+    assert links.call_count == 1
+    assert not Path("new-workspace").exists()
+    rows, _ = read_candidates(Path("rows"))
+    assert [(r.id, r.selected) for r in rows] == [
+        ("PMC1", False),
+        ("PMC2", True),
+        ("PMC3", True),
+    ]
+    assert rows[1].author_match["evidence"] == {"override": "accept"}
+    assert not rows[0].author_match["accepted"]
+
+
+def test_exact_arxiv_versions_have_distinct_pdfs_files_and_resume_keys(
+    requests_mock, monkeypatch
+):
+    from text_fetch.grobid import GROBIDClient
+
+    versions = ["2301.12345v1", "2301.12345v2"]
+    rows = Path("chosen")
+    write_candidates(rows, [Candidate("arxiv", v) for v in versions])
+    err = fetch("--from-candidates", str(rows), "--workspace", "ws", success=False)
+    assert "Choose one arXiv version" in err["error"]["message"]
+    assert not Path("ws").exists() and not requests_mock.called
+
+    monkeypatch.setattr(GROBIDClient, "is_available", lambda self: True)
+    monkeypatch.setattr(
+        GROBIDClient,
+        "pdf_to_jats",
+        lambda self, data, _: f"<article><body><p>{data.decode()}</p></body></article>",
+    )
+    feed = (
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        + "".join(
+            f"<entry><id>https://arxiv.org/abs/{v}</id></entry>"
+            for v in reversed(versions)
+        )
+        + "</feed>"
+    )
+    requests_mock.get(ArxivClient.BASE_URL, text=feed)
+    first = requests_mock.get(
+        f"https://arxiv.org/pdf/{versions[0]}.pdf", content=b"version-one"
+    )
+    second = requests_mock.get(
+        f"https://arxiv.org/pdf/{versions[1]}.pdf",
+        [{"status_code": 404}, {"content": b"version-two"}],
+    )
+    fetch("--from-candidates", str(rows), success=False)
+    fetch("--from-candidates", str(rows), "--resume")
+    assert (first.call_count, second.call_count) == (1, 2)
+    for v, content in zip(versions, ("version-one", "version-two"), strict=True):
+        (file,) = Path("output/arxiv").glob(f"*/arxiv_{v}.xml")
+        assert content in file.read_text()

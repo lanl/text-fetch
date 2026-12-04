@@ -90,6 +90,33 @@ Configuration can also be set via environment variables:
 
 Priority: CLI options > environment variables > config file
 
+### Search for a specific author
+
+Use `--orcid 0000-0002-1825-0097` on `pmc fetch`, `europepmc fetch`, or unified `fetch` for records indexed with that ORCID iD. The JSON config accepts the same `orcid` field. For papers whose authors have no ORCID in the source metadata, add a name and an `author_disambiguation` policy to a search config.
+
+```json
+{
+  "sources": ["pmc", "europepmc"],
+  "author": "wang j",
+  "orcid": "0000-0002-1825-0097",
+  "author_disambiguation": {
+    "affiliations": ["Example University"],
+    "coauthors": ["garcia lm"],
+    "topics": ["particle diffusion"],
+    "minimum_score": 2,
+    "accept": [],
+    "reject": []
+  },
+  "max_results_per_source": 200
+}
+```
+
+Run `text-fetch fetch --config-file author.json --email you@example.org --out results --dry-run --json`. Each source's `author_matches` lists every candidate examined up to its cap with an ID, title, evidence, score, and decision. Supply candidate IDs in `accept` or `reject` to override the score. For OSTI include `"source_options": {"osti": {"author": "Wang, Jane"}}`. OSTI searches by name and checks each listed author's ORCID and affiliations locally.
+
+A matching ORCID scores 5. Among name matches, an affiliation substring scores 2, a shared coauthor scores 2, and a matching topic phrase in the title or abstract scores 1. The search also uses ORCID-confirmed papers as examples, matching their affiliations, coauthors, and titles with at least three substantive words in common. A conflicting ORCID on every matching name scores 0. The default threshold is 2. Write coauthors as surname and initials.
+
+Fetch with `--workspace ./corpus` to save decisions and confirmed examples in `.text-fetch/author-decisions/`. Each source keeps its own evidence and decisions because source records can differ for the same PMID. Explicit overrides apply to all matching IDs. With the same policy, `--update` retains earlier decisions and scores new candidates with the saved evidence. `workspace update` replays the policy even after the original config file moves. During citation expansion the author policy selects the seeds.
+
 ## Getting Help
 
 Use `--help` after any command to see available options:
@@ -748,11 +775,16 @@ this count and the hop depth. Seeds and expanded papers share the candidate pool
 
 On a search export, the `selected` flag marks rows within the configured
 per-source download limits in ranked order; `--max-expansion` sets the separate
-budget for expanded papers. To take those rows, run
+budget for expanded papers. With author disambiguation each seed row also records
+the identity decision and evidence in `author_match`. Rejected rows remain
+available for inspection and do not consume the budget or seed an expansion.
+To take the selected rows, run
 `jq -c 'select(.selected)' candidates.jsonl > chosen.jsonl`. Re-ranking a saved
 file preserves its existing flags, so select your own prefix or edit its rows.
 `--from-candidates` fetches every distinct source/ID pair **in the input file**.
-An empty list downloads zero papers. A workspace search record retains the
+To download multiple explicit versions of one arXiv paper, use a plain output
+directory. A workspace deduplicates papers by DOI. An empty file downloads
+zero papers. A workspace search record retains the
 input path, SHA-256 digest and selected identifiers.
 
 ### PDF Processing

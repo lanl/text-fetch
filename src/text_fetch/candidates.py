@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
+from .authors import AuthorMatcher, AuthorPaper
 from .common import normalize_pmcid, staged_file
 from .europepmc import (
     EuropePMCArticle,
@@ -44,6 +45,7 @@ class Candidate:
     journal: str | None = None
     publication_types: list[str] = field(default_factory=list)
     open_access: bool | None = None
+    author_match: dict[str, Any] | None = None
     selected: bool = True
     expansion_depth: int = 0
     seed_links: int = 0
@@ -60,8 +62,10 @@ def _pubmed_candidate(record: ET.Element) -> Candidate:
     base = "BookDocument" if book else "MedlineCitation"
     article = base if book else f"{base}/Article"
     pmid = record.findtext(f"{base}/PMID") or ""
+    metadata = "PubmedBookData" if book else "PubmedData"
     ids = {
-        e.get("IdType"): e.text for e in record.findall(".//ArticleIdList/ArticleId")
+        e.get("IdType"): e.text
+        for e in record.findall(f"{metadata}/ArticleIdList/ArticleId")
     }
     date = f"{base}/Book/PubDate" if book else f"{article}/Journal/JournalIssue/PubDate"
     year = re.search(
@@ -150,7 +154,31 @@ def _expanded_metadata(
             yield row
 
 
-def _europepmc_rows(config: SearchConfig, limit: int) -> Iterator[Candidate]:
+def _match_authors(
+    rows: list[Candidate],
+    papers: Iterator[AuthorPaper],
+    matcher: AuthorMatcher,
+    workspace: Workspace | None,
+    limit: int,
+) -> None:
+    # Discovery requests one extra record to detect truncation. Evidence from an
+    # unseen record must not change a decision in the exported pool.
+    from itertools import islice
+
+    decisions = matcher.select(islice(papers, limit - 1), workspace, save=False)
+    for row, decision in zip(rows[: limit - 1], decisions, strict=True):
+        row.author_match = {
+            k: decision[k] for k in ("id", "score", "accepted", "evidence")
+        }
+        row.selected = decision["accepted"]
+
+
+def _europepmc_rows(
+    config: SearchConfig,
+    limit: int,
+    matcher: AuthorMatcher | None,
+    workspace: Workspace | None,
+) -> Iterator[Candidate]:
     client = EuropePMCClient()
     expand = config.expand_references or config.expand_citations
     seed_limit = (
@@ -161,12 +189,23 @@ def _europepmc_rows(config: SearchConfig, limit: int) -> Iterator[Candidate]:
             config.to_europepmc_query(), max_results=seed_limit, raise_on_error=True
         )
     )
-    for seed in seeds:
-        yield _europepmc_candidate(seed)
-    if expand and len(seeds) < limit and seeds:
+    seed_rows = [_europepmc_candidate(seed) for seed in seeds]
+    if matcher:
+        _match_authors(
+            seed_rows,
+            (AuthorPaper.from_epmc(seed) for seed in seeds),
+            matcher,
+            workspace,
+            limit,
+        )
+    yield from seed_rows
+    accepted = [
+        seed for seed, row in zip(seeds, seed_rows, strict=True) if row.selected
+    ]
+    if expand and len(seeds) < limit and accepted:
         result = expand_papers(
             client,
-            seeds,
+            accepted,
             config.expand_references,
             config.expand_citations,
             config.expansion_depth,
@@ -184,7 +223,9 @@ def _source_rows(
     limit: int,
     email: str | None,
     api_key: str | None,
+    workspace: Workspace | None,
 ) -> Iterator[Candidate]:
+    matcher = config.author_matcher(source)
     if source == "pmc":
         from .ncbi import NCBIClient
 
@@ -192,10 +233,22 @@ def _source_rows(
             raise ValueError("PMC candidate discovery requires an NCBI email")
         with NCBIClient(email=email, api_key=api_key) as client:
             ids, _ = client.search_pubmed(config.to_pubmed_query(), max_results=limit)
-            for record in client.pubmed_records(ids):
-                yield _pubmed_candidate(record)
+            if matcher:
+                records = list(client.pubmed_records(ids))
+                rows = [_pubmed_candidate(record) for record in records]
+                _match_authors(
+                    rows,
+                    (AuthorPaper.from_pubmed(record) for record in records),
+                    matcher,
+                    workspace,
+                    limit,
+                )
+                yield from rows
+            else:
+                for record in client.pubmed_records(ids):
+                    yield _pubmed_candidate(record)
     elif source == "europepmc":
-        yield from _europepmc_rows(config, limit)
+        yield from _europepmc_rows(config, limit, matcher, workspace)
     elif source == "arxiv":
         from .arxiv import ArxivClient
 
@@ -257,18 +310,30 @@ def _source_rows(
         from .osti import OstiClient
 
         params = {**config.to_osti_params(), "max_results": limit}
+        rows = []
+        people = []
         for item in OstiClient().iter_search(**params):
-            yield Candidate(
-                source,
-                item.osti_id,
-                item.title,
-                item.abstract,
-                doi=item.doi,
-                year=int(item.publication_date[:4]) if item.publication_date else None,
-                publication_types=[item.product_type] if item.product_type else [],
-                journal=item.journal_name,
-                open_access=True if item.fulltext_url else None,
+            if matcher:
+                people.append(AuthorPaper.from_osti(item))
+
+            rows.append(
+                Candidate(
+                    source,
+                    item.osti_id,
+                    item.title,
+                    item.abstract,
+                    doi=item.doi,
+                    year=int(item.publication_date[:4])
+                    if item.publication_date
+                    else None,
+                    publication_types=[item.product_type] if item.product_type else [],
+                    journal=item.journal_name,
+                    open_access=True if item.fulltext_url else None,
+                )
             )
+        if matcher:
+            _match_authors(rows, iter(people), matcher, workspace, limit)
+        yield from rows
     else:
         raise ValueError(f"Unknown candidate source: {source}")
 
@@ -278,6 +343,7 @@ def discover(
     limit: int,
     email: str | None,
     api_key: str | None,
+    workspace: Workspace | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Enumerate up to limit source records per source, independently of download budgets."""
     rows = []
@@ -285,7 +351,7 @@ def discover(
     for source in dict.fromkeys(config.sources or ["pmc"]):
         seen = set()
         for n, row in enumerate(
-            _source_rows(source, config, limit + 1, email, api_key)
+            _source_rows(source, config, limit + 1, email, api_key, workspace)
         ):
             if n == limit:
                 capped.append(source)
@@ -345,6 +411,9 @@ def apply_budgets(rows: list[Candidate], config: SearchConfig) -> None:
     """Mark the highest-ranked matches within each configured download budget."""
     taken: dict[tuple[str, bool], int] = defaultdict(int)
     for row in rows:
+        if row.author_match and not row.author_match["accepted"]:
+            row.selected = False
+            continue
         expanded = bool(row.expansion_depth)
         budget = config.max_expansion if expanded else config.result_limit(row.source)
         group = row.source, expanded
@@ -401,7 +470,9 @@ def read_candidates(path: Path) -> tuple[list[Candidate], str]:
     return rows, digest.hexdigest()
 
 
-def selected_ids(rows: list[Candidate]) -> dict[str, list[str]]:
+def selected_ids(
+    rows: list[Candidate], *, workspace: bool = False
+) -> dict[str, list[str]]:
     """Validate the entire selection before creating output or downloading."""
     from .chemrxiv import ChemrxivClient
     from .osti import OstiClient
@@ -438,6 +509,17 @@ def selected_ids(rows: list[Candidate]) -> dict[str, list[str]]:
         else:
             raise ValueError(f"Unknown candidate source: {row.source}")
         groups[row.source].append(value)
+    versions: dict[str, str] = {}
+    for identifier in groups.get("arxiv", []):
+        base = re.sub(r"v[0-9]+$", "", identifier)
+        other = versions.setdefault(base, identifier)
+        if other != identifier and (workspace or identifier == base or other == base):
+            reason = (
+                "a workspace deduplicates by DOI"
+                if workspace
+                else "an unversioned ID may refer to the same version"
+            )
+            raise ValueError(f"Choose one arXiv version for {base}: {reason}")
     return {source: list(dict.fromkeys(ids)) for source, ids in groups.items()}
 
 

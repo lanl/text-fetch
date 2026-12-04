@@ -558,6 +558,7 @@ def fetch_pmc(
 
     # Build query string
     pubmed_query = config.to_pubmed_query() if config is not None else query
+    matcher = config.author_matcher("pmc") if config else None
     if max_results is None:
         max_results = config.result_limit("pmc") if config else 0
 
@@ -574,7 +575,12 @@ def fetch_pmc(
     # the workspace. A date filter would miss full text released late.
     effective_query = str(pubmed_query) if pubmed_query else ""
     explicit_pmids = pmids is not None
-    search_key = compute_config_hash({"query": effective_query})
+    search_key = compute_config_hash(
+        {
+            "query": effective_query,
+            **({"author_profile": matcher.key} if matcher else {}),
+        }
+    )
     skip_saved = update and workspace is not None
     if skip_saved and verbose:
         logger.info("Update mode: skipping papers already in the workspace")
@@ -619,6 +625,21 @@ def fetch_pmc(
                 pmids = list(dict.fromkeys(pmids))
                 stats["pmids_matched"] = len(pmids)
                 pmids = pmids[: max_results or None]
+            complete_search = len(pmids) >= stats["pmids_matched"]
+            if matcher:
+                from .authors import AuthorPaper
+
+                papers = (
+                    AuthorPaper.from_pubmed(node)
+                    for node in client.pubmed_records(pmids)
+                )
+                rows = matcher.select(papers, workspace, save=True)
+                stats["author_matches"] = rows
+                pmids = [
+                    pmid
+                    for pmid, row in zip(pmids, rows, strict=True)
+                    if row["accepted"]
+                ]
         except NCBIError as exc:
             stats["errors"] = 1
             stats["search_error"] = f"PubMed search failed: {exc}"
@@ -626,7 +647,6 @@ def fetch_pmc(
             logger.error(stats["search_error"])
             return stats
         stats["pmids_found"] = len(pmids)
-        complete_search = len(pmids) >= stats["pmids_matched"]
         if workspace and not complete_search:
             logger.warning(
                 "PubMed search was limited. The workspace update date will stay unchanged."
@@ -678,6 +698,8 @@ def fetch_pmc(
         }
         if explicit_pmids:
             fetch_config["pmids"] = pmids
+        if matcher:
+            fetch_config["author_profile"] = matcher.key
         if max_results:
             fetch_config["max_results"] = max_results
 

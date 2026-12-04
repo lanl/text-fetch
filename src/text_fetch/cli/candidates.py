@@ -76,7 +76,7 @@ def from_candidates_file(
         rows, digest = read_candidates(path)
         if export is not None:
             return export_candidates(export, rows, topic, by_seed_links)
-        groups = selected_ids(rows)
+        groups = selected_ids(rows, workspace=workspace is not None)
     except (OSError, ValueError) as exc:
         raise click.UsageError(str(exc)) from exc
     provenance = {

@@ -26,6 +26,7 @@ from ._common import (
     dry_run_result,
     expansion_preview,
     handle_tarball_creation,
+    orcid_option,
     output_location,
     preview_error,
     show_previews,
@@ -36,10 +37,12 @@ if TYPE_CHECKING:
     from click._termui_impl import ProgressBar
 
     from ..query import SearchConfig
+    from ..workspace import Workspace
 
 
 @click.command(name="fetch")
 @agent_command
+@orcid_option
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -176,6 +179,7 @@ def unified_fetch_cmd(
     rank_by: str | None,
     rank_by_seed_links: bool,
     from_candidates: Path | None,
+    orcid: str | None,
     from_tarball: str | None,
     out: str,
     workspace: str | None,
@@ -272,6 +276,7 @@ def unified_fetch_cmd(
     if from_candidates:
         forbidden = (
             "config_file",
+            "orcid",
             "from_tarball",
             "from_plan",
             "sources",
@@ -323,6 +328,8 @@ def unified_fetch_cmd(
 
     # Handle --from-plan mode (different validation)
     if from_plan:
+        if orcid:
+            raise click.UsageError("--orcid cannot be combined with --from-plan")
         if dry_run:
             raise click.UsageError(
                 "--dry-run can't be used with --from-plan. The plan is shown "
@@ -346,7 +353,7 @@ def unified_fetch_cmd(
         )
 
     # Validate options for normal mode
-    if not config_file and not from_tarball:
+    if not config_file and not from_tarball and not orcid:
         raise click.UsageError(
             "Either --config-file, --from-tarball, or --from-plan is required"
         )
@@ -384,13 +391,17 @@ def unified_fetch_cmd(
             raise click.ClickException(f"Invalid config in tarball: {e}") from e
         if verbose:
             click.echo(f"Loaded config from tarball: {from_tarball}")
+    elif config_file is None:
+        search_config = SearchConfig(orcid=orcid)
+        config_source = "ORCID"
     else:
-        # config_file is not None here (validated above)
-        assert config_file is not None
         try:
             search_config = SearchConfig.from_json(config_file)
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
+
+    if orcid:
+        search_config.orcid = orcid
 
     # Override sources if specified
     if sources:
@@ -431,6 +442,12 @@ def unified_fetch_cmd(
     has_expansion = do_expand_refs or do_expand_cites
     expands = has_expansion and "europepmc" in effective_sources
 
+    try:
+        for source in effective_sources:
+            search_config.author_matcher(source)
+    except SearchConfigError as exc:
+        raise click.UsageError(str(exc)) from exc
+
     if candidates:
         from ..candidates import discover
         from .candidates import export_candidates
@@ -443,8 +460,19 @@ def unified_fetch_cmd(
                 "--candidates must name a different file from the search input"
             )
         try:
+            existing_ws = None
+            if (
+                search_config.author_disambiguation
+                and workspace
+                and (Path(workspace) / Workspace.META_DIR).is_dir()
+            ):
+                existing_ws = Workspace.load(workspace)
             rows, capped = discover(
-                search_config, candidate_limit, resolved_email, resolved_api_key
+                search_config,
+                candidate_limit,
+                resolved_email,
+                resolved_api_key,
+                existing_ws,
             )
             candidate_result = export_candidates(
                 candidates, rows, rank_by, rank_by_seed_links, search_config
@@ -516,8 +544,7 @@ def unified_fetch_cmd(
         if do_expand_cites:
             exp_dirs.append("citations")
         click.echo(
-            f"Expansion: {' + '.join(exp_dirs)} "
-            f"(depth {search_config.expansion_depth})"
+            f"Expansion: {' + '.join(exp_dirs)} (depth {search_config.expansion_depth})"
         )
         max_exp_display = search_config.max_expansion or "all"
         click.echo(f"Max expansion: {max_exp_display}")
@@ -626,7 +653,15 @@ def unified_fetch_cmd(
                     )
                 else:
                     previews[source] = _preview_source(
-                        source, search_config, resolved_email, resolved_api_key
+                        source,
+                        search_config,
+                        resolved_email,
+                        resolved_api_key,
+                        **(
+                            {"workspace": ws}
+                            if ws and search_config.author_disambiguation
+                            else {}
+                        ),
                     )
                     if update:
                         previews[source]["notes"].append(UPDATE_NOTE)
@@ -833,11 +868,18 @@ def _caps(config: SearchConfig, sources: list[str], expands: bool) -> dict[str, 
 
 
 def _preview_source(
-    source: str, config: SearchConfig, email: str | None, api_key: str | None
+    source: str,
+    config: SearchConfig,
+    email: str | None,
+    api_key: str | None,
+    *,
+    workspace: Workspace | None = None,
 ) -> dict[str, Any]:
     from ..preview import preview_source
 
-    return preview_source(source, config, email=email, api_key=api_key)
+    return preview_source(
+        source, config, email=email, api_key=api_key, workspace=workspace
+    )
 
 
 def _display_dry_run_report(
@@ -933,9 +975,7 @@ def _display_dry_run_report(
     already_listed = pmcid_lookup.get("already_listed", 0)
     if already_listed > 0:
         click.echo(f"  Same PMCID as a seed or another paper: {already_listed:,}")
-    click.echo(
-        "  Without a PMCID (skipped): " f"{pmcid_lookup.get('without_pmcid', 0):,}"
-    )
+    click.echo(f"  Without a PMCID (skipped): {pmcid_lookup.get('without_pmcid', 0):,}")
     pmid_lookup_failed = pmcid_lookup.get("lookup_failed", 0)
     if pmid_lookup_failed > 0:
         click.echo(
