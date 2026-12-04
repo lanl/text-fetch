@@ -649,7 +649,9 @@ def fetch_pmc(
                 by_pmid = {pmid: paths[pmcid] for pmcid, pmid in known_ids.items()}
                 with workspace.batch_articles():
                     for batch in batched(known_ids.values(), 100):
-                        for record in client.summarize_pubmed(list(batch)):
+                        for record in client.summarize_pubmed(
+                            list(batch), require_complete=True
+                        ):
                             for name in by_pmid[record["pmid"]]:
                                 workspace.refresh_types(
                                     name, "pmc", record["publication_types"]
@@ -714,7 +716,9 @@ def fetch_pmc(
             labels = {
                 record["pmid"]: record["publication_types"]
                 for batch in batched(pmcid_map, 100)
-                for record in client.summarize_pubmed(list(batch))
+                for record in client.summarize_pubmed(
+                    list(batch), require_complete=True
+                )
             }
         except NCBIError as exc:
             stats.update(

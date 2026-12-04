@@ -296,3 +296,94 @@ def test_workspace_update_replays_direct_type_filters(
     assert all('NOT (PUB_TYPE:"review")' in query for query in calls)
     assert 'AND (PUB_TYPE:"meta-analysis")' in calls[0]
     assert 'NOT (PUB_TYPE:"meta-analysis")' in calls[1]
+
+
+@pytest.mark.parametrize(
+    "policy,expected",
+    [
+        (TypeSelection(exclude=("review",)), "2"),
+        (TypeSelection(prefer=("editorial",)), "3"),
+    ],
+)
+def test_linked_papers_get_type_selection_before_expansion_limit(
+    policy, expected, requests_mock, no_rate_limit
+):
+    from text_fetch.europepmc import EuropePMCClient, expand_papers
+
+    client = EuropePMCClient()
+    seed = client._parse_article({"id": "9", "source": "MED", "pmcid": "PMC9"})
+    base = EUROPE.removesuffix("/search")
+    requests_mock.get(
+        base + "/MED/9/references",
+        json={
+            "hitCount": 3,
+            "referenceList": {
+                "reference": [{"id": k, "source": "MED"} for k in ["1", "2", "3"]]
+            },
+        },
+    )
+    requests_mock.get(
+        EUROPE,
+        json={
+            "hitCount": 3,
+            "resultList": {
+                "result": [
+                    {
+                        "id": k,
+                        "source": "MED",
+                        "pmid": k,
+                        "pmcid": f"PMC{k}",
+                        "pubTypeList": {"pubType": [v]},
+                    }
+                    for k, v in [
+                        ("1", "Review"),
+                        ("2", "Journal Article"),
+                        ("3", "Editorial"),
+                    ]
+                ]
+            },
+        },
+    )
+    result = expand_papers(
+        client, [seed], expand_references=True, max_expansion=1, types=policy
+    )
+    assert [paper["id"] for paper in result.all_papers] == [expected]
+    assert result.expansion_stats["total_unique"] == 1
+    assert result.expansion_stats["truncated_by_max"] == (1 if policy.exclude else 2)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        {},
+        {"8": {"error": "record unavailable"}},
+        {"8": {"title": "Returned without type metadata"}},
+    ],
+)
+def test_incomplete_summary_preserves_warning_and_update_date(
+    tmp_path, requests_mock, no_rate_limit, summary
+):
+    ws = Workspace.init(tmp_path / "ws")
+    ws.add_file(
+        JATS,
+        None,
+        "pmc",
+        "s",
+        False,
+        "PMC8.xml",
+        publication_types=["Retracted Publication"],
+    )
+    original = ws.manifest.articles["incomplete/PMC8.xml"]
+    requests_mock.get(
+        f"{NCBIClient.BASE_URL}/esearch.fcgi",
+        json={"esearchresult": {"idlist": [], "count": "0"}},
+    )
+    requests_mock.get(
+        NCBIClient.ID_CONVERTER_URL, json={"records": [{"pmid": 8, "pmcid": "PMC8"}]}
+    )
+    requests_mock.get(f"{NCBIClient.BASE_URL}/esummary.fcgi", json={"result": summary})
+    result = fetch_pmc(query="optics", email="a@b.org", workspace=ws, update=True)
+    assert result["errors"] == 1 and "ESummary" in result["search_error"]
+    restored = Workspace.load(ws.path)
+    assert restored.manifest.articles["incomplete/PMC8.xml"] == original
+    assert restored.get_last_fetch_date("pmc") is None

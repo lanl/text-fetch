@@ -58,6 +58,7 @@ def _esummary(pmids: list[str]) -> dict:
     docs = {
         pmid: {
             "title": f"Paper {pmid}",
+            "pubtype": [],
             "sortpubdate": "2024/01/02 00:00",
             "articleids": [
                 {"idtype": "doi", "value": f"10.1/{pmid}"},

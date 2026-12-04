@@ -410,11 +410,14 @@ class NCBIClient:
             )
         return list(selected), total
 
-    def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, Any]]:
+    def summarize_pubmed(
+        self, pmids: list[str], *, require_complete: bool = False
+    ) -> list[dict[str, Any]]:
         """Title, date, DOI and PMCID of PubMed records, via ESummary.
 
         Records are returned in the order given; a PMID ESummary doesn't
-        return is left out.
+        return is left out. With `require_complete`, missing records, record
+        errors and unavailable publication-type fields raise NCBIRequestError.
 
         Raises:
             NCBIRequestError: If the request fails or the response isn't an
@@ -436,8 +439,20 @@ class NCBIClient:
         records: list[dict[str, Any]] = []
         for pmid in pmids:
             doc = result.get(pmid)
-            if not isinstance(doc, dict):
+            if not isinstance(doc, dict) or doc.get("error"):
+                if require_complete:
+                    raise NCBIRequestError(
+                        f"Missing or errored ESummary record for PMID {pmid}"
+                    )
                 continue
+            labels = doc.get("pubtype")
+            if require_complete and (
+                not isinstance(labels, list)
+                or not all(isinstance(v, str) for v in labels)
+            ):
+                raise NCBIRequestError(
+                    f"Missing publication types in ESummary record for PMID {pmid}"
+                )
             ids: dict[str, str] = {}
             for entry in doc.get("articleids") or []:
                 if isinstance(entry, dict) and isinstance(entry.get("value"), str):

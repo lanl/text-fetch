@@ -1025,6 +1025,43 @@ def _article_to_dict(article: EuropePMCArticle) -> dict:
 # =============================================================================
 
 
+def _type_expansion_layer(
+    client: EuropePMCClient, papers: list[dict], types: TypeSelection, prior: set[str]
+) -> tuple[list[dict], dict[str, int], int]:
+    """Resolve type evidence before a breadth-first layer spends its budget."""
+    ids = [_get_best_id(paper) for paper in papers]
+    pmcids = [id_ for source, id_ in ids if source == "PMC" and id_]
+    pmids = [
+        id_
+        for source, id_ in ids
+        if source == "MED" and id_ and id_.isascii() and id_.isdecimal()
+    ]
+    pmc, failed_pmc = client._lookup_ids(pmcids, "PMCID")
+    med, failed_med = client._lookup_ids(pmids, "PMID")
+    if failed_pmc or failed_med:
+        raise requests.RequestException(
+            "Could not check publication types for all expansion candidates"
+        )
+    unique = []
+    for paper, (source, identifier) in zip(papers, ids, strict=True):
+        records = {"PMC": pmc, "MED": med}.get(source or "", {})
+        record = records.get(identifier or "")
+        if record:
+            paper["publication_types"] = record.publication_types
+            if record.pmcid:
+                paper["pmcid"] = record.pmcid
+        elif source == "PPR":
+            paper["publication_types"] = ["Preprint"]
+        keys = _get_identity_keys(paper)
+        if not keys.intersection(prior):
+            unique.append(paper)
+        prior.update(keys)
+    chosen, removed = types.select(
+        unique, lambda paper: paper.get("publication_types", [])
+    )
+    return chosen, removed, len(papers) - len(unique)
+
+
 def expand_papers(
     client: EuropePMCClient,
     seeds: list[EuropePMCArticle],
@@ -1033,6 +1070,8 @@ def expand_papers(
     depth: int = 1,
     max_expansion: int | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    *,
+    types: TypeSelection = NO_TYPE_FILTERS,
 ) -> ExpansionResult:
     """Expand seed papers by following citation relationships.
 
@@ -1141,7 +1180,39 @@ def expand_papers(
     processed_at_depth: dict[int, int] = {0: 0}
     total_seeds = len(seeds)
 
-    while queue:
+    # Ranking applies within a hop across all seed and link directions. Collect
+    # only that frontier before choosing which papers can be fetched or expanded.
+    pending_layer: list[dict] = []
+    typed_identities = seen_keys.copy() if types else set()
+    filtered_counts: dict[str, int] = {}
+    while queue or pending_layer:
+        if not queue:
+            eligible, removed, duplicates = _type_expansion_layer(
+                client, pending_layer, types, typed_identities
+            )
+            duplicates_skipped += duplicates
+            for group, n in removed.items():
+                filtered_counts[group] = filtered_counts.get(group, 0) + n
+            level = pending_layer[0]["_expansion_depth"]
+            pending_layer.clear()
+            if max_expansion:
+                available = max_expansion - sum(
+                    len(items) for items in expanded_papers.values()
+                )
+                if len(eligible) > available:
+                    max_reached = True
+                    left_out += len(eligible) - available
+                    eligible = eligible[:available]
+            expanded_papers[level].extend(eligible)
+            if level < depth:
+                if (
+                    max_expansion
+                    and sum(map(len, expanded_papers.values())) >= max_expansion
+                ):
+                    max_reached = True
+                    break
+                queue.extend((row, level) for row in eligible if _get_best_id(row)[0])
+            continue
         paper, current_depth = queue.popleft()
 
         # Don't expand beyond max depth
@@ -1150,7 +1221,7 @@ def expand_papers(
 
         # Check max_expansion limit
         total_expanded = sum(len(p) for p in expanded_papers.values())
-        if max_expansion and total_expanded >= max_expansion:
+        if not types and max_expansion and total_expanded >= max_expansion:
             max_reached = True
             break
 
@@ -1177,7 +1248,9 @@ def expand_papers(
             # If the other direction filled the budget, fetch at most one row
             # to retain coverage for this seed. The list never gets fetched twice.
             total_so_far = sum(len(p) for p in expanded_papers.values())
-            coverage_only = bool(max_expansion and total_so_far >= max_expansion)
+            coverage_only = bool(
+                not types and max_expansion and total_so_far >= max_expansion
+            )
             if coverage_only and current_depth:
                 max_reached = True
                 break
@@ -1231,7 +1304,7 @@ def expand_papers(
 
                     # Check max_expansion
                     total_so_far = sum(len(p) for p in expanded_papers.values())
-                    if max_expansion and total_so_far >= max_expansion:
+                    if not types and max_expansion and total_so_far >= max_expansion:
                         max_reached = True
                         left_out += count_left_out(related[index:])
                         break
@@ -1242,6 +1315,9 @@ def expand_papers(
                     related_paper["_expansion_type"] = direction
                     related_paper["_expansion_depth"] = next_depth
                     related_paper["_seed_pmcid"] = paper.get("_seed_pmcid")
+                    if types:
+                        pending_layer.append(related_paper)
+                        continue
                     expanded_papers[next_depth].append(related_paper)
 
                     # Queue for further expansion if we have a usable ID
@@ -1305,6 +1381,7 @@ def expand_papers(
             "lookup_failed": len(id_issues["lookup_failed"]),
             "max_reached": max_reached,
             "truncated_by_max": left_out,
+            **({"type_filters_removed": filtered_counts} if filtered_counts else {}),
         },
         id_issues=id_issues,
         layers=layers,

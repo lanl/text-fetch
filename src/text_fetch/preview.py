@@ -142,7 +142,7 @@ def preview_pmc(
         pmids, total = ranked_page(
             types.tiers("pmc", filtered), sample_size, page, count
         )
-        records = client.summarize_pubmed(pmids)
+        records = client.summarize_pubmed(pmids, require_complete=True)
         removed = types.counts(steps, count, total)
     samples = [
         sample(

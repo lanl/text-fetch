@@ -919,6 +919,7 @@ def _build_expansion_plan(
         depth=expansion_config["depth"],
         max_expansion=expansion_config["max_expansion"],
         progress_callback=expansion_progress,
+        **({"types": types} if types else {}),
     )
 
     if (
@@ -948,24 +949,6 @@ def _build_expansion_plan(
             "PMID lookup failed for %d expanded papers; they are left out",
             resolution.lookup_failed,
         )
-
-    if types and resolution.pmcids:
-        found, failed = client._lookup_ids(resolution.pmcids, "PMCID")
-        if failed:
-            raise requests.RequestException(
-                "Could not check publication types of expanded papers"
-            )
-        chosen, removed = types.select(
-            (found[k] for k in resolution.pmcids if k in found),
-            lambda a: a.publication_types,
-        )
-        resolution.pmcids = [a.pmcid for a in chosen if a.pmcid]
-        for direction, ids in resolution.by_direction.items():
-            selected_ids = set(ids)
-            resolution.by_direction[direction] = [
-                id_ for id_ in resolution.pmcids if id_ in selected_ids
-            ]
-        expansion_result.expansion_stats["type_filters_removed"] = removed
 
     return ExpansionPlan(
         created_at=created_at,
