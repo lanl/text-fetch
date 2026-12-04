@@ -26,6 +26,7 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
+from .authors import Author, AuthorMatcher, AuthorPaper, osti_author
 from .checkpoint import (
     FetchCheckpoint,
     compute_config_hash,
@@ -58,6 +59,7 @@ class OstiRecord:
     journal_name: str | None = None
     research_orgs: list[str] = field(default_factory=list)
     fulltext_url: str | None = None
+    author_details: list[Author] = field(default_factory=list)
 
     @property
     def id_short(self) -> str:
@@ -300,6 +302,9 @@ class OstiClient:
             authors=[
                 name for a in raw.get("authors") or [] if (name := _author_name(a))
             ],
+            author_details=[
+                osti_author(a) for a in raw.get("authors") or [] if isinstance(a, str)
+            ],
             abstract=str(raw.get("description") or ""),
             product_type=str(raw.get("product_type") or ""),
             doi=doi,
@@ -383,6 +388,7 @@ def fetch_osti(
     resume: bool = False,
     update: bool = False,
     keep_pdfs: bool = False,
+    author_matcher: AuthorMatcher | None = None,
 ) -> dict[str, Any]:
     """Fetch OSTI.GOV records with full text and convert their PDFs to JATS.
 
@@ -457,6 +463,10 @@ def fetch_osti(
     )
     # The publication dates stay as requested. An update narrows the search
     # to records OSTI added or changed since the last complete run.
+    if author_matcher:
+        search_key = compute_config_hash(
+            {"search": search_key, "author_profile": author_matcher.key}
+        )
     entry_from = None
     if update and workspace and not osti_ids:
         entry_from = workspace.get_update_since("osti", search_key)
@@ -530,12 +540,19 @@ def fetch_osti(
     limited = not osti_ids and trim_search_results(records, max_results)
     stats["articles_found"] = len(records)
 
+    if author_matcher:
+        rows = author_matcher.select(
+            (AuthorPaper.from_osti(r) for r in records), workspace, save=True
+        )
+        stats["author_matches"] = rows
+        records = [r for r, row in zip(records, rows, strict=True) if row["accepted"]]
+
     if verbose:
         logger.info("Found %d OSTI records with full text", len(records))
 
     if not records:
         # A search that found nothing is complete
-        if workspace and not osti_ids:
+        if workspace and not osti_ids and not limited:
             workspace.update_source_record(
                 "osti", 0, config_hash=search_key, searched_at=searched_at
             )
@@ -548,6 +565,7 @@ def fetch_osti(
         "date_from": date_from,
         "date_to": date_to,
         "entry_from": entry_from,
+        **({"author_profile": author_matcher.key} if author_matcher else {}),
         "osti_ids": osti_ids,
         "max_results": max_results,
         **({"keep_pdfs": True} if keep_pdfs else {}),

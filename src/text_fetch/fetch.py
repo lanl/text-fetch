@@ -438,6 +438,8 @@ def _expansion_source_stats(result: dict[str, Any]) -> dict[str, Any]:
         key: result.get(f"seeds_{key}", 0) + result.get(f"expanded_{key}", 0)
         for key in _FETCH_COUNTS
     }
+    if "author_matches" in result.get("seed_stats", {}):
+        stats["author_matches"] = result["seed_stats"]["author_matches"]
     for group in ("seeds", "expanded"):
         for key in ("fetched", "valid"):
             stats[f"{group}_{key}"] = result.get(f"{group}_{key}", 0)
@@ -458,6 +460,7 @@ def _fetch_from_source(
     update: bool = False,
 ) -> dict[str, Any]:
     """Fetch from a single source."""
+    matcher = config.author_matcher(source)
     if source == "pmc":
         from .pmc import fetch_pmc
 
@@ -481,6 +484,7 @@ def _fetch_from_source(
 
         return fetch_europepmc(
             query=config.to_europepmc_query(),
+            author_matcher=matcher,
             output_dir=output_dir,
             workspace=workspace,
             max_results=config.result_limit(source),
@@ -561,6 +565,7 @@ def _fetch_from_source(
             resume=resume,
             update=update,
             keep_pdfs=config.source_options.get("osti", SourceOptions()).keep_pdfs,
+            author_matcher=matcher,
             **config.to_osti_params(),
         )
 
@@ -654,6 +659,9 @@ def _handle_europepmc_expansion(
         # The seed search's limit
         "max_results": config.result_limit("europepmc"),
     }
+    matcher = config.author_matcher("europepmc")
+    if matcher:
+        expansion_config["author_profile"] = matcher.key
     if seed_pmcids is not None:
         expansion_config["seed_pmcids"] = seed_pmcids
     search_key = compute_config_hash({"query": base_query, **expansion_config})
@@ -683,6 +691,7 @@ def _handle_europepmc_expansion(
             verbose=verbose,
             progress_callback=progress_callback,
             retry_pmcids=retry_pmcids,
+            workspace=workspace,
         )
         # Saved before downloading, so an interrupted fetch can resume it
         plan.save(plan_dir)
@@ -697,6 +706,9 @@ def _handle_europepmc_expansion(
         result["expansion_plan"] = plan
         result["plan_saved"] = str(plan_path)
         return result
+
+    if matcher and workspace and "author_matches" in plan.stats:
+        workspace.remember_planned_author_matches(matcher, plan.stats["author_matches"])
 
     fetch_stats = _fetch_plan_papers(
         plan=plan,
@@ -742,6 +754,8 @@ def _build_expansion_plan(
     verbose: bool,
     progress_callback: Callable[[str, str, int, int], None] | None,
     retry_pmcids: list[str] | None = None,
+    *,
+    workspace: Workspace | None = None,
 ) -> ExpansionPlan:
     """Search for the seed papers, expand them, and list what to fetch.
 
@@ -826,6 +840,16 @@ def _build_expansion_plan(
         recovered, _ = client._lookup_ids(outstanding, "PMCID")
         seeds.extend(recovered.values())
         missing_retries.difference_update(recovered)
+
+    author_stats: dict[str, Any] = {}
+    if matcher := config.author_matcher("europepmc"):
+        from .authors import AuthorPaper
+
+        rows = matcher.select(
+            (AuthorPaper.from_epmc(s) for s in seeds), workspace, save=False
+        )
+        author_stats["author_matches"] = rows
+        seeds = [s for s, row in zip(seeds, rows, strict=True) if row["accepted"]]
 
     # Filter to papers with PMCIDs (downloadable)
     seeds_with_pmcid = [s for s in seeds if s.pmcid]
@@ -916,6 +940,7 @@ def _build_expansion_plan(
         expanded_pmcids=resolution.pmcids,
         expansion_config=expansion_config,
         stats={
+            **author_stats,
             "search_limited": search_limited,
             "retried_seeds": retry_pmcids,
             "retry_seeds": sorted(
@@ -1026,6 +1051,11 @@ def _plan_preview(plan: ExpansionPlan) -> dict[str, Any]:
     layers = stats.get("layers")
     return {
         "seed_stats": {
+            **(
+                {"author_matches": stats["author_matches"]}
+                if "author_matches" in stats
+                else {}
+            ),
             "query": plan.query,
             "articles_found": _count(stats.get("seeds_found")),
             # The search's hit count and first papers, for a dry run's

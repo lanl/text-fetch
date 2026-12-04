@@ -17,9 +17,11 @@ __all__ = [
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from .authors import AuthorMatcher, AuthorPolicy, normalize_orcid
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +157,7 @@ class DateRange:
         date_pattern = r"^\d{4}/\d{2}/\d{2}$"
         if not re.match(date_pattern, self.start):
             errors.append(
-                f"Invalid start date format: {self.start} " "(expected YYYY/MM/DD)"
+                f"Invalid start date format: {self.start} (expected YYYY/MM/DD)"
             )
         if not re.match(date_pattern, self.end):
             errors.append(f"Invalid end date format: {self.end} (expected YYYY/MM/DD)")
@@ -222,6 +224,26 @@ class SearchConfig:
     # Additional groups of alternative terms, combined with AND across groups.
     keyword_groups: list[list[str]] | dict[str, list[str]] = field(default_factory=list)
 
+    orcid: str | None = None
+    author_disambiguation: AuthorPolicy | None = None
+
+    def author_matcher(self, source: str) -> AuthorMatcher | None:
+        """Return a matcher only where source metadata supports identity evidence."""
+        if self.author_disambiguation is None:
+            if self.orcid and source not in {"pmc", "europepmc"}:
+                raise SearchConfigError(f"ORCID search is unavailable for {source}")
+            return None
+        if source not in {"pmc", "europepmc", "osti"}:
+            raise SearchConfigError(
+                f"Author disambiguation is unavailable for {source}"
+            )
+        name = self.author
+        if source == "osti":
+            name = self.source_options.get(source, SourceOptions()).author or name
+        if not name or not isinstance(name, str) or not name.strip():
+            raise SearchConfigError("author_disambiguation requires an author name")
+        return AuthorMatcher(name, self.orcid, self.author_disambiguation)
+
     @classmethod
     def from_json(cls, path: str | Path) -> SearchConfig:
         """Load and validate config from JSON file.
@@ -287,7 +309,19 @@ class SearchConfig:
                 "keyword_groups must contain groups of nonempty keyword strings"
             )
 
+        try:
+            orcid = normalize_orcid(data["orcid"]) if "orcid" in data else None
+            policy = (
+                AuthorPolicy.parse(data["author_disambiguation"])
+                if "author_disambiguation" in data
+                else None
+            )
+        except ValueError as exc:
+            raise SearchConfigError(str(exc)) from exc
+
         return cls(
+            orcid=orcid,
+            author_disambiguation=policy,
             name=data.get("name"),
             description=data.get("description"),
             author=data.get("author"),
@@ -319,6 +353,10 @@ class SearchConfig:
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         result: dict[str, Any] = {}
+        if self.orcid:
+            result["orcid"] = self.orcid
+        if self.author_disambiguation is not None:
+            result["author_disambiguation"] = asdict(self.author_disambiguation)
         if self.name:
             result["name"] = self.name
         if self.description:
@@ -399,7 +437,7 @@ class SearchConfig:
         has_author = bool(self.author)
         has_keywords = bool(self.all_keywords)
 
-        if not has_author and not has_keywords:
+        if not has_author and not has_keywords and not self.orcid:
             errors.append(
                 "Config must specify at least one of: author, keywords, keyword_groups, "
                 "virus_keywords, disease_keywords, vaccine_keywords"
@@ -410,6 +448,15 @@ class SearchConfig:
             errors.extend(self.date_range.validate())
 
         return errors
+
+    def _pubmed_author_terms(self) -> list[str]:
+        terms = [f"{self.author}[au]"] if self.author else []
+        if self.orcid:
+            clause = f'"{normalize_orcid(self.orcid)}"[auid]'
+            if self.author_disambiguation and terms:
+                return [f"({terms[0]} OR {clause})"]
+            terms.append(clause)
+        return terms
 
     def to_pubmed_query(self) -> str:
         """Convert config to PubMed query syntax.
@@ -429,11 +476,7 @@ class SearchConfig:
         if errors:
             raise SearchConfigError(f"Invalid config: {'; '.join(errors)}")
 
-        parts = []
-
-        # Author search
-        if self.author:
-            parts.append(f"{self.author}[au]")
+        parts = self._pubmed_author_terms()
 
         # Keyword searches (combine all keyword categories with OR)
         all_kw = self.all_keywords
@@ -471,11 +514,7 @@ class SearchConfig:
         if errors:
             raise SearchConfigError(f"Invalid config: {'; '.join(errors)}")
 
-        parts = []
-
-        # Author search
-        if self.author:
-            parts.append(f"{self.author}[au]")
+        parts = self._pubmed_author_terms()
 
         # Group keywords by category
         for cat_keywords in self._all_keyword_groups:
@@ -563,6 +602,12 @@ class SearchConfig:
             'AUTH:"hlavacek ws" AND "modeling" AND OPEN_ACCESS:Y AND HAS_FT:Y'
         """
         parts = self._europepmc_terms()
+        if self.orcid:
+            clause = f'AUTHORID:"{normalize_orcid(self.orcid)}"'
+            if self.author_disambiguation and self.author:
+                parts[0] = f"({parts[0]} OR {clause})"
+            else:
+                parts.append(clause)
 
         # Date range
         if self.date_range:
