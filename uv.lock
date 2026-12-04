@@ -2200,6 +2200,10 @@ ocr-macos = [
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'" },
     { name = "pypdfium2" },
 ]
+rank = [
+    { name = "torch" },
+    { name = "transformers" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2229,13 +2233,15 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.4" },
     { name = "safetensors", marker = "extra == 'docling'", specifier = ">=0.4.0" },
     { name = "torch", marker = "extra == 'docling'", specifier = ">=2.5.0" },
+    { name = "torch", marker = "extra == 'rank'", specifier = ">=2.6.0" },
     { name = "transformers", marker = "extra == 'docling'", specifier = ">=4.49.0,<5" },
+    { name = "transformers", marker = "extra == 'rank'", specifier = ">=4.49.0,<5" },
     { name = "types-lxml", marker = "extra == 'dev'", specifier = ">=2024.4.14" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "types-requests", marker = "extra == 'dev'", specifier = ">=2.31.0" },
     { name = "unidecode", specifier = ">=1.3.0" },
 ]
-provides-extras = ["ocr", "ocr-macos", "docling", "docling-macos", "dev"]
+provides-extras = ["rank", "ocr", "ocr-macos", "docling", "docling-macos", "dev"]
 
 [[package]]
 name = "tokenizers"

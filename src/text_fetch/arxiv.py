@@ -192,6 +192,28 @@ class ArxivClient:
             "sortOrder": "descending",
         }
 
+        return self._request_feed(params)
+
+    def get_by_ids(self, ids: list[str]) -> list[ArxivArticle]:
+        """Resolve exact versioned or unversioned arXiv IDs, in bounded batches."""
+        found = []
+        for start in range(0, len(ids), 50):
+            batch = ids[start : start + 50]
+            articles, _, _ = self._request_feed(
+                {"id_list": ",".join(batch), "max_results": len(batch)}
+            )
+            by_id = {a.arxiv_id: a for a in articles}
+            by_base = {a.id_for_url: a for a in articles}
+            for identifier in batch:
+                article = by_id.get(identifier) or by_base.get(identifier)
+                if article is None:
+                    raise ValueError(f"arXiv did not return requested ID {identifier}")
+                found.append(article)
+        return found
+
+    def _request_feed(
+        self, params: dict[str, str | int]
+    ) -> tuple[list[ArxivArticle], int, int | None]:
         for attempt in range(self.MAX_RETRIES + 1):
             self.limiter.wait()
             resp = self.session.get(self.BASE_URL, params=params, timeout=30)
@@ -328,7 +350,7 @@ class ArxivClient:
             updated=updated,
             doi=doi,
         )
-        article.pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=article.id_for_url)
+        article.pdf_url = self.PDF_URL_TEMPLATE.format(arxiv_id=article.arxiv_id)
         return article
 
     def download_pdf(self, article: ArxivArticle) -> bytes | None:
@@ -367,6 +389,8 @@ def fetch_arxiv(
     progress_callback: Any = None,
     resume: bool = False,
     update: bool = False,
+    *,
+    arxiv_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fetch arXiv articles and convert to JATS.
 
@@ -377,6 +401,7 @@ def fetch_arxiv(
     4. Validate and save
 
     Args:
+        arxiv_ids: Exact arXiv identifiers to fetch without a search.
         config: SearchConfig instance (optional if query provided).
         query: Raw arXiv query (optional if config provided).
         output_dir: Output directory (used if workspace is None).
@@ -401,7 +426,9 @@ def fetch_arxiv(
     from .pmc import JATSValidator, ValidationStatus, save_preprint_article
 
     # Validate inputs
-    if config is None and query is None:
+    if arxiv_ids is not None and (config is not None or query is not None):
+        raise ValueError("arxiv_ids cannot be combined with a search")
+    if config is None and query is None and arxiv_ids is None:
         raise ValueError("Either config or query must be provided")
 
     # Build query
@@ -419,7 +446,7 @@ def fetch_arxiv(
     # Handle update mode - add date filter to query
     effective_query = str(arxiv_query) if arxiv_query else ""
     search_key = compute_config_hash({"query": effective_query})
-    if update and workspace:
+    if update and workspace and arxiv_ids is None:
         last_fetch = workspace.get_update_since("arxiv", search_key)
         if last_fetch:
             # The API answers an open range, [YYYYMMDD TO *], with HTTP 500.
@@ -475,11 +502,16 @@ def fetch_arxiv(
     # Search arXiv. The next update starts from when this search runs.
     searched_at = datetime.now(UTC).isoformat()
     try:
-        articles = arxiv_client.search(
-            effective_query,
-            max_results=max_results + 1 if workspace and max_results else max_results,
-            strict_records=workspace is not None,
-        )
+        if arxiv_ids is None:
+            articles = arxiv_client.search(
+                effective_query,
+                max_results=max_results + 1
+                if workspace and max_results
+                else max_results,
+                strict_records=workspace is not None,
+            )
+        else:
+            articles = arxiv_client.get_by_ids(arxiv_ids[: max_results or None])
     except (requests.RequestException, ET.ParseError) as e:
         stats["errors"] = 1
         stats["search_error"] = f"arXiv search failed: {e}"
@@ -496,17 +528,20 @@ def fetch_arxiv(
 
     if not articles:
         # Update workspace source record even if no results
-        if workspace:
+        if workspace and arxiv_ids is None:
             workspace.update_source_record(
                 "arxiv", 0, config_hash=search_key, searched_at=searched_at
             )
         return stats
 
     # Build config for checkpoint
-    fetch_config = {
+    fetch_config: dict[str, Any] = {
         "query": effective_query,
         "max_results": max_results,
     }
+
+    if arxiv_ids is not None:
+        fetch_config["arxiv_ids"] = arxiv_ids
 
     # Load or create checkpoint
     checkpoint: FetchCheckpoint | None = None
@@ -623,7 +658,7 @@ def fetch_arxiv(
         logger.info("Fetch complete, checkpoint cleared")
 
     # Update workspace source record only if no errors
-    if workspace and stats["errors"] == 0 and not limited:
+    if workspace and arxiv_ids is None and stats["errors"] == 0 and not limited:
         workspace.update_source_record(
             "arxiv",
             stats["valid"] + stats["incomplete"],

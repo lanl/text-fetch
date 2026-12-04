@@ -344,7 +344,7 @@ class BiorxivClient:
         """
         articles = []
         for doi in dois:
-            article = self.get_by_doi(doi)
+            article = self._latest_by_doi(self.normalize_doi(doi).casefold())
             if article:
                 articles.append(article)
         return articles

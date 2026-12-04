@@ -17,6 +17,7 @@ import contextlib
 import logging
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from io import StringIO
 from typing import Any
 
@@ -409,6 +410,27 @@ class NCBIClient:
                 f"PubMed returned {len(selected)} of {target} requested PMIDs"
             )
         return list(selected), total
+
+    def pubmed_records(self, pmids: list[str]) -> Iterator[ET.Element]:
+        """Retrieve PubMed bibliographic XML, including abstracts, in request order."""
+        for start in range(0, len(pmids), 100):
+            batch = pmids[start : start + 100]
+            body = self._request_xml(
+                "efetch.fcgi", {"db": "pubmed", "id": ",".join(batch), "retmode": "xml"}
+            )
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise NCBIRequestError("Invalid PubMed metadata XML") from exc
+            records = {
+                record.findtext("MedlineCitation/PMID")
+                or record.findtext("BookDocument/PMID"): record
+                for record in root
+            }
+            for pmid in batch:
+                if pmid not in records:
+                    raise NCBIRequestError(f"PubMed metadata missing for PMID {pmid}")
+                yield records[pmid]
 
     def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, str | None]]:
         """Title, date, DOI and PMCID of PubMed records, via ESummary.

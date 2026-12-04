@@ -713,6 +713,48 @@ output/
 
 **Deduplication priority:** PMC > Europe PMC > bioRxiv > medRxiv > arXiv > ChemRxiv > OSTI.GOV
 
+### Choose papers before downloading
+
+A candidate export searches metadata for all configured sources and writes one JSON
+object per paper. Search broadly, rank or edit the list, then fetch the rows you
+choose.
+
+```sh
+text-fetch fetch --config-file search.json --out ./output --dry-run \
+  --candidates candidates.jsonl --candidate-limit 5000 --max-papers 50 --json
+
+# Optionally install text-fetch[rank] and cache the model once with
+# hf download allenai/specter2_base. HF_HOME may point to a LitKit cache.
+text-fetch fetch --from-candidates candidates.jsonl --out ./output --dry-run \
+  --candidates ranked.jsonl --rank-by "How do electrodes degrade during cycling?" --offline
+head -n 50 ranked.jsonl > chosen.jsonl
+text-fetch fetch --from-candidates chosen.jsonl --workspace ./papers --out ./output
+```
+
+`--candidate-limit` bounds the metadata pool per source (default 5,000).
+The dry run reports any source that returned another record beyond that limit.
+Each row gives its source and fetch ID, PMCID, PMID, DOI, title, abstract, year,
+journal, publication types and open-access status where supplied. Rows without
+an abstract have an empty string. Europe PMC rows lacking a PMCID can be
+inspected, but must be removed before download.
+
+Add `--rank-by "topic"` during discovery to order the pool by cosine similarity
+of SPECTER2 embeddings of the topic and each paper's title and abstract. The
+ranker uses local weights and records the score, model ID and snapshot revision.
+For a Europe PMC expansion, `--max-papers` limits the seed search.
+`--rank-by-seed-links` orders by the number of distinct seeds that cite or are
+cited by a candidate in the requested directions. Each expanded row includes
+this count and the hop depth. Seeds and expanded papers share the candidate pool.
+
+On a search export, the `selected` flag marks rows within the configured
+per-source download limits in ranked order; `--max-expansion` sets the separate
+budget for expanded papers. To take those rows, run
+`jq -c 'select(.selected)' candidates.jsonl > chosen.jsonl`. Re-ranking a saved
+file preserves its existing flags, so select your own prefix or edit its rows.
+`--from-candidates` fetches every distinct source/ID pair **in the input file**.
+An empty list downloads zero papers. A workspace search record retains the
+input path, SHA-256 digest and selected identifiers.
+
 ### PDF Processing
 
 Process local PDFs via GROBID (see [Setting up GROBID](#setting-up-grobid)) and

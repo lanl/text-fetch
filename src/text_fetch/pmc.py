@@ -490,6 +490,8 @@ def fetch_pmc(
     resume: bool = False,
     update: bool = False,
     max_results: int | None = None,
+    *,
+    pmids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fetch PMC articles via PubMed search.
 
@@ -502,6 +504,7 @@ def fetch_pmc(
     6. Update manifest
 
     Args:
+        pmids: Exact PubMed identifiers to fetch without searching.
         config: SearchConfig instance (optional if query provided).
         query: Raw PubMed query string (optional if config provided).
         email: Email for NCBI API (required).
@@ -548,7 +551,9 @@ def fetch_pmc(
     # Validate inputs
     if not email:
         raise ValueError("Email is required for NCBI API access")
-    if config is None and query is None:
+    if pmids is not None and (config is not None or query is not None):
+        raise ValueError("pmids cannot be combined with a search")
+    if config is None and query is None and pmids is None:
         raise ValueError("Either config or query must be provided")
 
     # Build query string
@@ -568,6 +573,7 @@ def fetch_pmc(
     # Update mode repeats the whole search and skips the papers already in
     # the workspace. A date filter would miss full text released late.
     effective_query = str(pubmed_query) if pubmed_query else ""
+    explicit_pmids = pmids is not None
     search_key = compute_config_hash({"query": effective_query})
     skip_saved = update and workspace is not None
     if skip_saved and verbose:
@@ -603,9 +609,16 @@ def fetch_pmc(
             logger.info("Searching PubMed...")
         searched_at = datetime.now(UTC).isoformat()
         try:
-            pmids, stats["pmids_matched"] = client.search_pubmed(
-                effective_query, max_results
-            )
+            if pmids is None:
+                pmids, stats["pmids_matched"] = client.search_pubmed(
+                    effective_query, max_results
+                )
+            else:
+                if any(not uid.isascii() or not uid.isdecimal() for uid in pmids):
+                    raise ValueError("Expected numeric PubMed identifiers")
+                pmids = list(dict.fromkeys(pmids))
+                stats["pmids_matched"] = len(pmids)
+                pmids = pmids[: max_results or None]
         except NCBIError as exc:
             stats["errors"] = 1
             stats["search_error"] = f"PubMed search failed: {exc}"
@@ -629,7 +642,7 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace and complete_search:
+            if workspace and complete_search and not explicit_pmids:
                 workspace.update_source_record(
                     "pmc", 0, config_hash=search_key, searched_at=searched_at
                 )
@@ -653,7 +666,7 @@ def fetch_pmc(
                 write_manifest(
                     output_path, manifest, metadata={"query": effective_query}
                 )
-            if workspace and complete_search:
+            if workspace and complete_search and not explicit_pmids:
                 workspace.update_source_record(
                     "pmc", 0, config_hash=search_key, searched_at=searched_at
                 )
@@ -663,6 +676,8 @@ def fetch_pmc(
         fetch_config: dict[str, Any] = {
             "query": effective_query,
         }
+        if explicit_pmids:
+            fetch_config["pmids"] = pmids
         if max_results:
             fetch_config["max_results"] = max_results
 
@@ -721,6 +736,8 @@ def fetch_pmc(
                     xml_content = client.fetch_pmc_xml(pmcid, raise_on_invalid=True)
 
                     if xml_content is None:
+                        if explicit_pmids:
+                            stats["unavailable"] = stats.get("unavailable", 0) + 1
                         has_unavailable_full_text = True
                         stats["skipped"] += 1
                         checkpoint.mark_failed(pmcid, "Full text unavailable")
@@ -808,6 +825,7 @@ def fetch_pmc(
     if (
         workspace
         and complete_search
+        and not explicit_pmids
         and stats["errors"] == 0
         and not has_unavailable_full_text
     ):
