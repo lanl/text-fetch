@@ -1247,6 +1247,14 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.</p>
         """
         monkeypatch.setattr("time.sleep", lambda _s: None)
         requests_mock.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+            json={
+                "result": {
+                    uid: {"pubtype": ["Journal Article"]} for uid in ["111", "333"]
+                }
+            },
+        )
+        requests_mock.get(
             "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
             json={"esearchresult": {"count": "3", "idlist": ["111", "222", "333"]}},
         )

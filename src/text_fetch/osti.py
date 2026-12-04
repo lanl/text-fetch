@@ -36,6 +36,7 @@ from .checkpoint import (
     trim_search_results,
 )
 from .common import RateLimiter, error_code, staged_file
+from .publication_types import NO_TYPE_FILTERS, TypeSelection
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -388,6 +389,7 @@ def fetch_osti(
     resume: bool = False,
     update: bool = False,
     keep_pdfs: bool = False,
+    types: TypeSelection = NO_TYPE_FILTERS,
     author_matcher: AuthorMatcher | None = None,
 ) -> dict[str, Any]:
     """Fetch OSTI.GOV records with full text and convert their PDFs to JATS.
@@ -456,6 +458,7 @@ def fetch_osti(
             "query": query,
             "author": author,
             "product_types": sorted(product_types or []),
+            **types.to_dict(),
             "date_from": date_from,
             "date_to": date_to,
             **({"keep_pdfs": True} if keep_pdfs else {}),
@@ -526,7 +529,7 @@ def fetch_osti(
                     # In a workspace, one more than the limit tells whether
                     # the search was cut, which keeps the update date
                     max_results=(max_results + 1 if workspace else max_results)
-                    if max_results
+                    if max_results and not types
                     else None,
                 )
             )
@@ -537,6 +540,10 @@ def fetch_osti(
             logger.error(stats["search_error"])
             return stats
 
+    if types:
+        records, stats["type_filters_removed"] = types.select(
+            records, lambda r: [r.product_type]
+        )
     limited = not osti_ids and trim_search_results(records, max_results)
     stats["articles_found"] = len(records)
 
@@ -562,6 +569,7 @@ def fetch_osti(
         "query": query,
         "author": author,
         "product_types": product_types,
+        **types.to_dict(),
         "date_from": date_from,
         "date_to": date_to,
         "entry_from": entry_from,
@@ -674,6 +682,9 @@ def fetch_osti(
                     validator=validator,
                     workspace=workspace,
                     search_id=search_id,
+                    publication_types=[record.product_type]
+                    if record.product_type
+                    else [],
                 )
                 if result.duplicate_skipped:
                     stats["duplicates_skipped"] += 1

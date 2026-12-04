@@ -33,6 +33,7 @@ from ._common import (
     show_previews,
     source_result,
 )
+from ._publication_types import selected_types, type_options
 
 if TYPE_CHECKING:
     from click._termui_impl import ProgressBar
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 @click.command(name="fetch")
 @agent_command
+@type_options
 @orcid_option
 @click.option(
     "--expansion-date-from",
@@ -201,6 +203,9 @@ def unified_fetch_cmd(
     sources: str | None,
     no_dedupe: bool,
     max_results: int | None,
+    include_types: tuple[str, ...],
+    exclude_types: tuple[str, ...],
+    prefer_types: tuple[str, ...],
     resume: bool,
     update: bool,
     expand_references: bool,
@@ -291,6 +296,9 @@ def unified_fetch_cmd(
         forbidden = (
             "config_file",
             "orcid",
+            "include_types",
+            "exclude_types",
+            "prefer_types",
             "from_tarball",
             "from_plan",
             "date_from",
@@ -310,9 +318,14 @@ def unified_fetch_cmd(
         )
         conflicts = [name for name in forbidden if given(ctx, name)]
         if conflicts:
+            flags = {
+                p.name: p.opts[0]
+                for p in ctx.command.params
+                if isinstance(p, click.Option)
+            }
             raise click.UsageError(
                 "--from-candidates already selects exact papers; remove "
-                + ", ".join("--" + name.replace("_", "-") for name in conflicts)
+                + ", ".join(flags[name] for name in conflicts)
             )
         if given(ctx, "candidate_limit"):
             raise click.UsageError("--candidate-limit only limits source discovery")
@@ -346,6 +359,10 @@ def unified_fetch_cmd(
 
     # Handle --from-plan mode (different validation)
     if from_plan:
+        if include_types or exclude_types or prefer_types:
+            raise click.UsageError(
+                "A saved plan already fixes the selection of publication types"
+            )
         if orcid:
             raise click.UsageError("--orcid cannot be combined with --from-plan")
         if any((date_from, date_to, expansion_date_from, expansion_date_to)):
@@ -422,6 +439,7 @@ def unified_fetch_cmd(
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
 
+    selected_types(include_types, exclude_types, prefer_types, search_config)
     if orcid:
         search_config.orcid = orcid
     search_config.date_range = search_dates(
@@ -501,6 +519,7 @@ def unified_fetch_cmd(
             ):
                 existing_ws = Workspace.load(workspace)
             expansion_counts: dict[str, int] = {}
+            type_counts: dict[str, dict[str, int]] = {}
             rows, capped = discover(
                 search_config,
                 candidate_limit,
@@ -508,6 +527,7 @@ def unified_fetch_cmd(
                 resolved_api_key,
                 existing_ws,
                 expansion_counts=expansion_counts,
+                type_counts=type_counts,
             )
             candidate_result = export_candidates(
                 candidates, rows, rank_by, rank_by_seed_links, search_config
@@ -523,6 +543,8 @@ def unified_fetch_cmd(
         candidate_result.update(
             {"candidate_limit_per_source": candidate_limit, "truncated_sources": capped}
         )
+        if type_counts:
+            candidate_result["type_filters_removed"] = type_counts
         if expands and search_config.expansion_date_range:
             candidate_result["expansion"] = {
                 "date_range": search_config.expansion_date_range.to_dict(),

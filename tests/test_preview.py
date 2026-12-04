@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 import requests
-
 from text_fetch.arxiv import ArxivClient
 from text_fetch.chemrxiv import ChemrxivClient
 from text_fetch.ncbi import NCBIClient, NCBIRequestError
@@ -48,7 +47,13 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_rate_limit) ->
 def _check_shape(preview: dict) -> None:
     assert set(preview) == _KEYS
     for paper in preview["samples"]:
-        assert set(paper) == _SAMPLE_KEYS
+        keys = _SAMPLE_KEYS
+        if (
+            preview["source"] in ("pmc", "europepmc", "osti")
+            and preview["query"] is not None
+        ):
+            keys = keys | {"publication_types", "source_types", "retracted"}
+        assert set(paper) == keys
     assert not list(Path.cwd().iterdir()), "a preview wrote files"
 
 
@@ -56,6 +61,7 @@ def _esummary(pmids: list[str]) -> dict:
     docs = {
         pmid: {
             "title": f"Paper {pmid}",
+            "pubtype": [],
             "sortpubdate": "2024/01/02 00:00",
             "articleids": [
                 {"idtype": "doi", "value": f"10.1/{pmid}"},
@@ -85,6 +91,9 @@ class TestPreviewPmc:
         assert preview["truncated"] is True
         assert preview["samples"][0] == {
             "id": "PMC11",
+            "source_types": {"pmc": []},
+            "publication_types": [],
+            "retracted": False,
             "title": "Paper 11",
             "doi": "10.1/11",
             "pmcid": "PMC11",
@@ -122,7 +131,7 @@ class TestPreviewPmc:
 
 
 class TestPreviewEuropepmc:
-    def test_hit_count_and_lite_samples(self, requests_mock) -> None:
+    def test_hit_count_and_core_samples(self, requests_mock) -> None:
         search = requests_mock.get(
             _EPMC,
             json={
@@ -150,7 +159,7 @@ class TestPreviewEuropepmc:
         assert preview["truncated"] is True
         assert preview["samples"][0]["pmcid"] == "PMC1"
         assert preview["samples"][0]["date"] == "2024-05-06"
-        assert search.last_request.qs["resulttype"] == ["lite"]
+        assert search.last_request.qs["resulttype"] == ["core"]
         assert search.call_count == 1
 
     def test_pmcid_list_is_previewed_without_a_request(self, requests_mock) -> None:

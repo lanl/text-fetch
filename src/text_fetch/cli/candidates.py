@@ -39,6 +39,15 @@ def export_candidates(
             row.model_revision = None
         rows.sort(key=lambda row: row.seed_links, reverse=True)
     if config is not None:
+        if config.prefer_types:
+            from ..publication_types import normalized_type
+
+            preferred = set(config.type_selection.prefer)
+            rows.sort(
+                key=lambda row: not preferred.intersection(
+                    normalized_type(t) for t in row.publication_types
+                )
+            )
         apply_budgets(rows, config)
     write_candidates(path, rows)
     click.echo(f"Wrote {len(rows)} candidates to {path}")

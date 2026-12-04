@@ -270,6 +270,11 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
         "references_found": stats.get("references_found", 0),
         "citations_found": stats.get("citations_found", 0),
         "unique_expanded": stats.get("total_unique", 0),
+        **(
+            {"type_filters_removed": stats["type_filters_removed"]}
+            if stats.get("type_filters_removed")
+            else {}
+        ),
         "truncated_by_max": truncated_by_max,
         **(
             {

@@ -644,6 +644,39 @@ my-corpus/
 └── manifest.json          # Standard manifest
 ```
 
+### Publication types
+
+Use `include_types`, `exclude_types` and `prefer_types` in a unified search config,
+or repeat `--include-type`, `--exclude-type` and `--prefer-type` on `fetch`,
+`pmc fetch` or `europepmc fetch`. For example:
+
+```sh
+text-fetch pmc fetch --query optics --exclude-type review --exclude-type editorial \
+  --prefer-type meta-analysis --max-papers 50 --email researcher@example.org \
+  --out ./optics --dry-run --json
+```
+
+The search keeps records matching any included type, applies exclusions in the
+listed order, and puts records matching any preferred type first. Source order
+breaks ties. PubMed and Europe PMC search the indexed publication-type field.
+For example, `erratum` searches for “Published Erratum” and `retracted` searches
+for “Retracted Publication”. A dry-run source's `type_filters_removed` gives
+the number removed by the combined inclusion and then by each exclusion,
+before the paper limit. OSTI uses its product types. arXiv, bioRxiv, medRxiv
+and ChemRxiv records are classified as preprints.
+
+The `articles` object in `.text-fetch/workspace.json` maps each saved article's
+relative path to its normalized `publication_types`, original labels grouped
+by source in `source_types`, and a `retracted` flag. Publisher JATS contributes
+the article type and recognized section headings such as “Perspective”.
+Search-time filters use the labels available from the source before download.
+`retraction` identifies a notice, and `retracted` identifies the affected paper.
+A false flag means the available labels contain no retraction designation.
+PMC and Europe PMC searches show these labels for sampled papers. Their
+`--update` runs refresh the metadata for saved PMC articles, including those
+outside the current date window or excluded by the new search. Plain explicit
+ID previews use no network and provide identifiers only.
+
 ### Unified Multi-Source Fetch
 
 Fetch articles from multiple sources with a single JSON config file:
@@ -779,7 +812,8 @@ text-fetch fetch --from-candidates chosen.jsonl --workspace ./papers --out ./out
 `--candidate-limit` bounds the metadata pool per source (default 5,000).
 The dry run reports any source that returned another record beyond that limit.
 Each row gives its source and fetch ID, PMCID, PMID, DOI, title, abstract, year,
-journal, publication types and open-access status where supplied. Rows without
+journal and open-access status where supplied. Each row keeps source labels in
+`publication_types`, common labels in `normalized_types`, and a `retracted` flag. Rows without
 an abstract have an empty string. Europe PMC rows lacking a PMCID can be
 inspected, but must be removed before download.
 
@@ -790,6 +824,10 @@ For a Europe PMC expansion, `--max-papers` limits the seed search.
 `--rank-by-seed-links` orders by the number of distinct seeds that cite or are
 cited by a candidate in the requested directions. Each expanded row includes
 this count and the hop depth. Seeds and expanded papers share the candidate pool.
+During discovery `prefer_types` places matching papers ahead of other eligible
+papers. Topic or link scores order papers within each group. PubMed and Europe PMC
+apply type filters before the inspection cap. For other sources the exported
+counts describe the inspected pool.
 
 On a search export, the `selected` flag marks rows within the configured
 per-source download limits in ranked order; `--max-expansion` sets the separate

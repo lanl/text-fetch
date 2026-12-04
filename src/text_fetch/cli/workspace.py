@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from ..config import get_grobid_url, get_ncbi_api_key, get_ncbi_email
+from ..publication_types import TypeSelection
 from ._agent import (
     agent_command,
     confirm,
@@ -622,6 +623,7 @@ def _run_source_update(
                 config=SearchConfig.from_dict(
                     {
                         "max_results_per_source": search_config.get("max_results") or 0,
+                        **TypeSelection.from_dict(search_config).to_dict(),
                         "expansion_date_range": search_config.get(
                             "expansion_date_range"
                         ),
@@ -645,6 +647,7 @@ def _run_source_update(
             return _expansion_source_stats(result)
 
         return fetch_europepmc(
+            types=TypeSelection.from_dict(search_config),
             query=search_config.get("query"),
             author=search_config.get("author"),
             keywords=search_config.get("keywords"),
@@ -770,6 +773,9 @@ def _run_source_update(
 
         return fetch_pmc(
             config=pmc_config,
+            types=pmc_config.type_selection
+            if pmc_config
+            else TypeSelection.from_dict(search_config),
             query=search_config.get("query"),
             email=email,
             api_key=api_key,

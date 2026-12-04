@@ -22,6 +22,7 @@ from .europepmc import (
     expand_papers,
 )
 from .preview import SOURCES, preprint_dates
+from .publication_types import ordered_items, pubmed_labels, ranked_page, type_metadata
 
 if TYPE_CHECKING:
     from .query import SearchConfig
@@ -82,10 +83,7 @@ def _pubmed_candidate(record: ET.Element) -> Candidate:
         abstract="\n".join(
             words(e) for e in record.findall(f"{article}/Abstract/AbstractText")
         ),
-        publication_types=[
-            words(e)
-            for e in record.findall(f"{article}/PublicationTypeList/PublicationType")
-        ],
+        publication_types=pubmed_labels(record),
         journal=record.findtext(f"{article}/Journal/Title")
         or record.findtext(f"{base}/Book/BookTitle"),
         year=int(year[0]) if year else None,
@@ -179,17 +177,29 @@ def _europepmc_rows(
     matcher: AuthorMatcher | None,
     workspace: Workspace | None,
     expansion_counts: dict[str, int] | None,
+    type_counts: dict[str, int] | None,
 ) -> Iterator[Candidate]:
     client = EuropePMCClient()
     expand = config.expand_references or config.expand_citations
     seed_limit = (
         min(limit, config.result_limit("europepmc") or limit) if expand else limit
     )
-    seeds = list(
-        client.iter_search(
-            config.to_europepmc_query(), max_results=seed_limit, raise_on_error=True
-        )
+    types = config.type_selection
+    steps = types.steps("europepmc", config.to_europepmc_query(filter_types=False))
+    filtered = steps[-1][1]
+    seeds = ordered_items(
+        types.tiers("europepmc", filtered),
+        seed_limit,
+        lambda term, cap: client.iter_search(
+            term, max_results=cap, raise_on_error=True
+        ),
     )
+    if type_counts is not None and len(steps) > 1:
+
+        def count(term: str) -> int:
+            return client.search(term, page_size=1, raise_on_error=True)[2]
+
+        type_counts.update(types.counts(steps, count, count(filtered)))
     seed_rows = [_europepmc_candidate(seed) for seed in seeds]
     if matcher:
         _match_authors(
@@ -212,8 +222,14 @@ def _europepmc_rows(
             config.expansion_depth,
             limit - len(seeds),
             collect_seed_links=True,
+            types=types,
             expansion_date_range=config.expansion_date_range,
         )
+        if type_counts is not None:
+            for name, removed in result.expansion_stats.get(
+                "type_filters_removed", {}
+            ).items():
+                type_counts["expansion:" + name] = removed
         if expansion_counts is not None and config.expansion_date_range:
             for key in ("excluded_by_date", "unknown_publication_date"):
                 expansion_counts[key] = result.expansion_stats.get(key, 0)
@@ -230,6 +246,7 @@ def _source_rows(
     api_key: str | None,
     workspace: Workspace | None,
     expansion_counts: dict[str, int] | None,
+    type_counts: dict[str, int] | None,
 ) -> Iterator[Candidate]:
     matcher = config.author_matcher(source)
     if source == "pmc":
@@ -238,7 +255,17 @@ def _source_rows(
         if not email:
             raise ValueError("PMC candidate discovery requires an NCBI email")
         with NCBIClient(email=email, api_key=api_key) as client:
-            ids, _ = client.search_pubmed(config.to_pubmed_query(), max_results=limit)
+            types = config.type_selection
+            steps = types.steps("pmc", config.to_pubmed_query(filter_types=False))
+
+            def count(term: str) -> int:
+                return int(client.esearch(term, max_results=0)["count"])
+
+            ids, total = ranked_page(
+                types.tiers("pmc", steps[-1][1]), limit, client.search_pubmed, count
+            )
+            if type_counts is not None:
+                type_counts.update(types.counts(steps, count, total))
             if matcher:
                 records = list(client.pubmed_records(ids))
                 rows = [_pubmed_candidate(record) for record in records]
@@ -254,7 +281,9 @@ def _source_rows(
                 for record in client.pubmed_records(ids):
                     yield _pubmed_candidate(record)
     elif source == "europepmc":
-        yield from _europepmc_rows(config, limit, matcher, workspace, expansion_counts)
+        yield from _europepmc_rows(
+            config, limit, matcher, workspace, expansion_counts, type_counts
+        )
     elif source == "arxiv":
         from .arxiv import ArxivClient
 
@@ -317,11 +346,10 @@ def _source_rows(
 
         params = {**config.to_osti_params(), "max_results": limit}
         rows = []
-        people = []
+        people = {}
         for item in OstiClient().iter_search(**params):
             if matcher:
-                people.append(AuthorPaper.from_osti(item))
-
+                people[item.osti_id] = AuthorPaper.from_osti(item)
             rows.append(
                 Candidate(
                     source,
@@ -338,7 +366,14 @@ def _source_rows(
                 )
             )
         if matcher:
-            _match_authors(rows, iter(people), matcher, workspace, limit)
+            # A record excluded by type or beyond the inspection cap cannot
+            # provide evidence for an author decision on eligible records.
+            eligible, _ = config.type_selection.select(
+                rows[: limit - 1], lambda row: row.publication_types
+            )
+            _match_authors(
+                eligible, (people[r.id] for r in eligible), matcher, workspace, limit
+            )
         yield from rows
     else:
         raise ValueError(f"Unknown candidate source: {source}")
@@ -352,23 +387,40 @@ def discover(
     workspace: Workspace | None = None,
     *,
     expansion_counts: dict[str, int] | None = None,
+    type_counts: dict[str, dict[str, int]] | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Enumerate up to limit source records per source, independently of download budgets."""
     rows = []
     capped = []
     for source in dict.fromkeys(config.sources or ["pmc"]):
         seen = set()
+        inspected: list[Candidate] = []
+        removed: dict[str, int] = {}
         for n, row in enumerate(
             _source_rows(
-                source, config, limit + 1, email, api_key, workspace, expansion_counts
+                source,
+                config,
+                limit + 1,
+                email,
+                api_key,
+                workspace,
+                expansion_counts,
+                removed if type_counts is not None else None,
             )
         ):
             if n == limit:
                 capped.append(source)
                 break
             if row.id not in seen:
-                rows.append(row)
+                inspected.append(row)
                 seen.add(row.id)
+        if source not in ("pmc", "europepmc") and config.type_selection:
+            inspected, removed = config.type_selection.select(
+                inspected, lambda row: row.publication_types
+            )
+        if type_counts is not None and removed:
+            type_counts[source] = removed
+        rows.extend(inspected)
     return rows, capped
 
 
@@ -435,7 +487,18 @@ def write_candidates(path: Path, rows: list[Candidate]) -> None:
     """Publish a complete UTF-8 JSONL file only after every row was serialized."""
     with staged_file(path) as staged, staged.open("w", encoding="utf-8") as output:
         for row in rows:
-            output.write(json.dumps(asdict(row), ensure_ascii=False) + "\n")
+            metadata = type_metadata({row.source: row.publication_types})
+            output.write(
+                json.dumps(
+                    {
+                        **asdict(row),
+                        "normalized_types": metadata["publication_types"],
+                        "retracted": metadata["retracted"],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
 
 
 def read_candidates(path: Path) -> tuple[list[Candidate], str]:
@@ -469,6 +532,10 @@ def read_candidates(path: Path) -> tuple[list[Candidate], str]:
                     or row.seed_links < 0
                 ):
                     raise ValueError("expected a nonnegative seed_links count")
+                if not isinstance(row.publication_types, list) or any(
+                    not isinstance(label, str) for label in row.publication_types
+                ):
+                    raise ValueError("expected a list of publication type names")
                 if not isinstance(row.selected, bool):
                     raise ValueError("expected a boolean selected flag")
                 key = (row.source, row.id)

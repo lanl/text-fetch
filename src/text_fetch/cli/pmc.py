@@ -27,6 +27,7 @@ from ._common import (
     preview_first,
     search_dates,
 )
+from ._publication_types import selected_types, type_options
 
 if TYPE_CHECKING:
     pass
@@ -44,6 +45,7 @@ def pmc(ctx: click.Context) -> None:
 
 @pmc.command(name="fetch")
 @agent_command
+@type_options
 @orcid_option
 @click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
 @click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
@@ -101,6 +103,9 @@ def pmc_fetch(
     date_to: str | None,
     query: str | None,
     max_results: int | None,
+    include_types: tuple[str, ...],
+    exclude_types: tuple[str, ...],
+    prefer_types: tuple[str, ...],
     out: str,
     workspace: str | None,
     email: str | None,
@@ -186,6 +191,7 @@ def pmc_fetch(
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid search config: {e}") from e
 
+    types = selected_types(include_types, exclude_types, prefer_types, search_config)
     if orcid:
         if search_config is not None:
             search_config.orcid = orcid
@@ -205,9 +211,11 @@ def pmc_fetch(
 
     # Show query that will be used
     pubmed_query: str = (
-        search_config.to_pubmed_query() if search_config else (query or "")
+        search_config.to_pubmed_query(filter_types=False)
+        if search_config
+        else (query or "")
     )
-    click.echo(f"Query: {pubmed_query}")
+    click.echo(f"Query: {types.steps('pmc', pubmed_query)[-1][1]}")
 
     # The option overrides the config's limit; 0 means no limit
     limit = max_results
@@ -239,6 +247,7 @@ def pmc_fetch(
                 )
             return preview_pmc(
                 pubmed_query,
+                types=types,
                 email=resolved_email,
                 api_key=resolved_api_key,
                 max_results=limit,
@@ -285,6 +294,7 @@ def pmc_fetch(
         # Run the fetch
         stats = fetch_pmc(
             config=search_config,
+            types=types,
             query=query,
             email=resolved_email,
             api_key=resolved_api_key,
@@ -310,6 +320,7 @@ def pmc_fetch(
         cmd = " ".join(sys.argv)
         ws_search_config: dict[str, Any] = {
             "source": "pmc",
+            **types.to_dict(),
             "query": query,
             "config_file": config_file,
             "max_results": max_results,

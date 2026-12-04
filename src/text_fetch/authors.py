@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unidecode import unidecode
 
 from .checkpoint import compute_config_hash
+from .publication_types import pubmed_labels, type_metadata
 
 if TYPE_CHECKING:
     from xml.etree.ElementTree import Element
@@ -112,6 +113,7 @@ class AuthorPaper:
     title: str
     abstract: str
     authors: list[Author]
+    publication_types: list[str] = field(default_factory=list)
 
     @classmethod
     def from_pubmed(cls, node: Element) -> AuthorPaper:
@@ -145,6 +147,7 @@ class AuthorPaper:
                 for a in article.findall("./Abstract/AbstractText")
             ),
             authors,
+            pubmed_labels(node),
         )
 
     @classmethod
@@ -156,7 +159,13 @@ class AuthorPaper:
             if article.pmcid
             else f"epmc:{article.source}:{article.id}"
         )
-        return cls(identifier, article.title, article.abstract, article.author_details)
+        return cls(
+            identifier,
+            article.title,
+            article.abstract,
+            article.author_details,
+            article.publication_types,
+        )
 
     @classmethod
     def from_osti(cls, record: OstiRecord) -> AuthorPaper:
@@ -165,6 +174,7 @@ class AuthorPaper:
             record.title,
             record.abstract,
             record.author_details,
+            [record.product_type] if record.product_type else [],
         )
 
 
@@ -354,9 +364,16 @@ class AuthorMatcher:
         self, papers: Iterable[AuthorPaper], workspace: Workspace | None, *, save: bool
     ) -> list[dict[str, Any]]:
         items = list(papers)
-        if workspace is None:
-            return self.decide(items, {})
-        key = self.key
-        if save:
-            return workspace.record_author_decisions(key, self, items)
-        return self.decide(items, workspace.get_author_decisions(key))
+        if workspace is not None and save:
+            decisions = workspace.record_author_decisions(self.key, self, items)
+        else:
+            history = (
+                workspace.get_author_decisions(self.key)
+                if workspace is not None
+                else {}
+            )
+            decisions = self.decide(items, history)
+        return [
+            row | type_metadata({self.source: paper.publication_types})
+            for paper, row in zip(items, decisions, strict=True)
+        ]
