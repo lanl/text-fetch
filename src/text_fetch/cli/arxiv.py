@@ -132,7 +132,7 @@ def arxiv_fetch(
     import logging
     import sys
 
-    from ..arxiv import fetch_arxiv
+    from ..arxiv import fetch_arxiv, search_query
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
 
@@ -169,8 +169,9 @@ def arxiv_fetch(
             search_config = SearchConfig.from_json(config_file)
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
-    elif categories:
-        search_config = SearchConfig(arxiv_categories=list(categories))
+    if categories:
+        search_config = search_config or SearchConfig()
+        search_config.arxiv_categories = list(categories)
 
     if date_from or date_to:
         dates = search_dates(
@@ -183,7 +184,7 @@ def arxiv_fetch(
             query = f"({query}) AND {clause}" if query else clause
 
     # Show query
-    arxiv_query: str | None = search_config.to_arxiv_query() if search_config else query
+    arxiv_query = search_query(search_config, query)
     click.echo(f"Query: {arxiv_query}")
 
     caps = {"max_results": max_results or None}
