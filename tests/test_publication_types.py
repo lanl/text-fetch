@@ -559,3 +559,96 @@ def test_invalid_candidate_labels_report_input_line(tmp_path, invalid):
         ValueError, match="line 1: expected a list of publication type names"
     ):
         read_candidates(file)
+
+
+def test_type_and_date_filters_preserve_distinct_seed_links(
+    requests_mock, no_rate_limit
+):
+    from text_fetch.europepmc import EuropePMCClient, expand_papers
+    from text_fetch.query import DateRange
+
+    client = EuropePMCClient()
+    seeds = [
+        client._parse_article({"id": n, "source": "MED", "pmcid": "PMC" + n})
+        for n in ["91", "92"]
+    ]
+    refs = [
+        [
+            {"id": "1", "source": "MED", "year": "2015"},
+            {"id": "2", "source": "MED", "year": "2020"},
+            {"id": "3", "source": "MED", "year": "2020"},
+        ],
+        [{"id": "PMC3", "source": "PMC", "year": "2020"}],
+    ]
+    for seed, links in zip(seeds, refs, strict=True):
+        requests_mock.get(
+            EUROPE.removesuffix("/search") + f"/MED/{seed.id}/references",
+            json={"hitCount": len(links), "referenceList": {"reference": links}},
+        )
+    payload = [
+        {
+            "id": n,
+            "pmid": n,
+            "pmcid": "PMC" + n,
+            "source": "MED",
+            "pubTypeList": {"pubType": [label]},
+        }
+        for n, label in [("2", "Review"), ("3", "Editorial")]
+    ]
+    requests_mock.get(EUROPE, json={"hitCount": 2, "resultList": {"result": payload}})
+    result = expand_papers(
+        client,
+        seeds,
+        expand_references=True,
+        max_expansion=1,
+        collect_seed_links=True,
+        types=TypeSelection(exclude=("review",)),
+        expansion_date_range=DateRange(start="2020/01/01", end="2020/12/31"),
+    )
+    assert [(r["pmcid"], r["seed_links"]) for r in result.all_papers] == [("PMC3", 2)]
+    assert result.expansion_stats["type_filters_removed"] == {"exclude:review": 1}
+    assert result.expansion_stats["excluded_by_date"] == 1
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [{}, {"pubTypeList": {"pubType": []}}, {"pubTypeList": {"pubType": [123]}}],
+)
+def test_epmc_update_retains_previous_labels_until_metadata_is_available(
+    tmp_path, requests_mock, no_rate_limit, partial
+):
+    ws = Workspace.init(tmp_path / "ws")
+    ws.add_file(
+        JATS,
+        None,
+        "europepmc",
+        "s",
+        False,
+        "PMC8.xml",
+        publication_types=["Retracted Publication"],
+    )
+    fields = dict(partial)
+
+    def search(request, context):
+        query = parse_qs(urlsplit(request.url).query)["query"][0]
+        records = [{"id": "8", "pmcid": "PMC8", **fields}] if "PMCID:" in query else []
+        return {"hitCount": len(records), "resultList": {"result": records}}
+
+    requests_mock.get(EUROPE, json=search)
+    params = dict(query="optics", email="a@b.org", workspace=ws, update=True)
+    result = fetch_europepmc(**params)
+    assert result["errors"] == 1 and "incomplete" in result["search_error"]
+    saved = Workspace.load(ws.path)
+    assert saved.get_last_fetch_date("europepmc") is None
+    metadata = saved.manifest.articles["incomplete/PMC8.xml"]
+    assert metadata["retracted"] and metadata["source_types"]["europepmc"] == [
+        "Retracted Publication"
+    ]
+    fields.update(pubType="Journal Article; Editorial")
+    finished = fetch_europepmc(**params)
+    assert finished["errors"] == 0
+    saved = Workspace.load(ws.path)
+    assert saved.get_last_fetch_date("europepmc")
+    metadata = saved.manifest.articles["incomplete/PMC8.xml"]
+    assert metadata["source_types"]["europepmc"] == ["Journal Article", "Editorial"]
+    assert not metadata["retracted"]

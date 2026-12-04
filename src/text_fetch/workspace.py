@@ -1476,25 +1476,28 @@ class Workspace:
         return articles
 
     @_workspace_write
-    def refresh_types(self, name: str, source: str, labels: list[str]) -> None:
-        """Update source evidence for an existing article without replacing its XML."""
+    def refresh_types(self, name: str, source: str, labels: list[str] | None) -> bool:
+        """Return False if incomplete source evidence would erase known labels."""
         from .publication_types import jats_labels, type_metadata
 
         path = self._article_path(name)
         if not _is_regular_file(path):
-            return
+            return True
         old = self.manifest.articles.get(name, {})
         evidence = dict(old.get("source_types", {}))
         if evidence and not ({"pmc", "europepmc"} & evidence.keys()):
-            return
+            return True
+        if labels is None and evidence.get(source):
+            return False
         if "jats" not in evidence:
             evidence["jats"] = jats_labels(path.read_text(encoding="utf-8"))
-        evidence[source] = labels
+        evidence[source] = labels or []
         info = type_metadata(evidence)
         if old != info:
             self._pending_articles[name] = self.manifest.articles[name] = info
             self.manifest.updated = datetime.now(UTC).isoformat()
             self._save_article_change()
+        return True
 
     def _author_decision_path(self, key: str) -> Path:
         if len(key) != 16 or any(ch not in "0123456789abcdef" for ch in key):

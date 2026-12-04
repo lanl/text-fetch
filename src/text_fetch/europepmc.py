@@ -472,6 +472,17 @@ class EuropePMCClient:
             with contextlib.suppress(ValueError):
                 pmcid = normalize_pmcid(pmcid)
 
+        type_list = item.get("pubTypeList")
+        labels = type_list.get("pubType") if isinstance(type_list, dict) else None
+        if isinstance(labels, list) and all(isinstance(label, str) for label in labels):
+            publication_types = [label for label in labels if label.strip()]
+        else:
+            publication_types = []
+        if not publication_types and isinstance(item.get("pubType"), str):
+            publication_types = [
+                label.strip() for label in item["pubType"].split(";") if label.strip()
+            ]
+
         return EuropePMCArticle(
             id=article_id,
             source=source,
@@ -486,8 +497,7 @@ class EuropePMCClient:
             abstract=item.get("abstractText", ""),
             journal=item.get("journalTitle")
             or (item.get("journalInfo") or {}).get("journal", {}).get("title", ""),
-            publication_types=(item.get("pubTypeList") or {}).get("pubType", [])
-            or [t.strip() for t in (item.get("pubType") or "").split(";") if t.strip()],
+            publication_types=publication_types,
             pub_year=pub_year,
             first_publication_date=pub_date,
             is_open_access=item.get("isOpenAccess") == "Y",
@@ -618,15 +628,17 @@ class EuropePMCClient:
         """Recheck stored papers even when a date or type filter excludes them."""
         paths = workspace.saved_pmc_articles()
         found, failed = self._lookup_ids(list(paths), "PMCID")
+        incomplete = set(failed)
         with workspace.batch_articles():
-            for pmcid, article in found.items():
-                for name in paths[pmcid]:
-                    workspace.refresh_types(
-                        name, "europepmc", article.publication_types
-                    )
-        if failed:
+            for pmcid, names in paths.items():
+                article = found.get(pmcid)
+                labels = article.publication_types if article else []
+                for name in names:
+                    if not workspace.refresh_types(name, "europepmc", labels or None):
+                        incomplete.add(pmcid)
+        if incomplete:
             raise requests.RequestException(
-                f"Publication-type refresh failed for {len(failed)} papers"
+                f"Publication-type refresh incomplete for {len(incomplete)} papers"
             )
 
     def get_by_doi(self, doi: str) -> EuropePMCArticle | None:
@@ -1055,8 +1067,9 @@ def _type_expansion_layer(
         record = records.get(identifier or "")
         if record:
             paper["publication_types"] = record.publication_types
-            if record.pmcid:
-                paper["pmcid"] = record.pmcid
+            for key in ("pmcid", "pmid", "doi"):
+                if value := getattr(record, key):
+                    paper[key] = value
         elif source == "PPR":
             paper["publication_types"] = ["Preprint"]
         keys = _get_identity_keys(paper)
@@ -1498,9 +1511,12 @@ def expand_papers(
     if collect_seed_links:
         for papers in expanded_papers.values():
             for item in papers:
-                item["seed_links"] = max(
-                    (len(seed_links.get(key, ())) for key in _get_identity_keys(item)),
-                    default=0,
+                item["seed_links"] = len(
+                    {
+                        seed
+                        for key in _get_identity_keys(item)
+                        for seed in seed_links.get(key, ())
+                    }
                 )
 
     # Build layers summary
