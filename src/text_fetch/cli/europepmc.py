@@ -259,7 +259,7 @@ def europepmc_fetch(
 
     from ..common import normalize_pmcid
     from ..config import get_ncbi_api_key, get_setting, load_config
-    from ..europepmc import EuropePMCClient, fetch_europepmc
+    from ..europepmc import fetch_europepmc
     from ..fetch import _handle_europepmc_expansion
     from ..preview import preview_europepmc
     from ..query import SearchConfig
@@ -268,19 +268,10 @@ def europepmc_fetch(
     require_online(offline)
     types = selected_types(include_types, exclude_types, prefer_types)
 
-    if orcid:
-        if pmcid:
-            raise click.UsageError(
-                "--orcid cannot be combined with an explicit --pmcid list"
-            )
-        native = query or EuropePMCClient.build_query(
-            author=author,
-            keywords=list(keyword),
-            date_from=date_from,
-            date_to=date_to,
-            open_access_only=not include_non_oa,
+    if orcid and pmcid:
+        raise click.UsageError(
+            "--orcid cannot be combined with an explicit --pmcid list"
         )
-        query = f'({native}) AND AUTHORID:"{orcid}"'
 
     # Validate update flag
     if update and not workspace:
@@ -338,16 +329,13 @@ def europepmc_fetch(
             else ("--max-results",),
         )
 
-    # The expansion's seed search
-    seed_query = "" if seed_ids else query
-    if seed_query is None:
-        seed_query = EuropePMCClient.build_query(
-            author=author,
-            keywords=list(keyword),
-            date_from=date_from,
-            date_to=date_to,
-            open_access_only=not include_non_oa,
+    seed_query = (
+        ""
+        if seed_ids
+        else _search_query(
+            query, author, list(keyword), date_from, date_to, include_non_oa, orcid
         )
+    )
 
     # Load or create workspace if specified. A dry run without expansion
     # loads it only to fetch.
@@ -451,16 +439,7 @@ def europepmc_fetch(
             else:
                 try:
                     preview = preview_europepmc(
-                        None
-                        if seed_ids
-                        else _search_query(
-                            query,
-                            author,
-                            list(keyword),
-                            date_from,
-                            date_to,
-                            include_non_oa,
-                        ),
+                        None if seed_ids else seed_query,
                         pmcids=seed_ids,
                         types=types,
                         max_results=max_results,
@@ -527,7 +506,7 @@ def europepmc_fetch(
         else:
             stats = fetch_europepmc(
                 types=types,
-                query=query,
+                query=seed_query if not seed_ids else query,
                 author=author,
                 keywords=list(keyword) if keyword else None,
                 date_from=date_from,
@@ -573,7 +552,7 @@ def europepmc_fetch(
         search_config = {
             "source": "europepmc",
             **types.to_dict(),
-            "query": query,
+            "query": seed_query if (query or orcid) and not seed_ids else query,
             "author": author,
             "keywords": list(keyword) if keyword else None,
             "date_from": date_from,
@@ -675,20 +654,26 @@ def _search_query(
     date_from: str | None,
     date_to: str | None,
     include_non_oa: bool,
+    orcid: str | None = None,
 ) -> str:
-    """The query ``fetch_europepmc`` searches, without an update's filter."""
+    """Compose the seed query once for preview, expansion, download and replay."""
     from ..europepmc import EuropePMCClient
 
-    if query is not None:
-        return query
-    return EuropePMCClient.build_query(
-        author=author,
-        keywords=keywords or None,
-        date_from=date_from,
-        date_to=date_to,
-        open_access_only=not include_non_oa,
-        has_full_text=True,
-    )
+    dates = search_dates(date_from, date_to)
+    if query is None:
+        query = EuropePMCClient.build_query(
+            author=author,
+            keywords=keywords,
+            date_from=date_from,
+            date_to=date_to,
+            open_access_only=not include_non_oa,
+            has_full_text=True,
+        )
+    elif dates:
+        query = f"({query}) AND FIRST_PDATE:[{date_from or '*'} TO {date_to or '*'}]"
+    if orcid:
+        query = f'({query}) AND AUTHORID:"{orcid}"'
+    return query
 
 
 def _format_duration(seconds: float) -> str:

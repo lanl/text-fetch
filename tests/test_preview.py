@@ -48,7 +48,10 @@ def _check_shape(preview: dict) -> None:
     assert set(preview) == _KEYS
     for paper in preview["samples"]:
         keys = _SAMPLE_KEYS
-        if preview["source"] in ("pmc", "europepmc") and preview["query"] is not None:
+        if (
+            preview["source"] in ("pmc", "europepmc", "osti")
+            and preview["query"] is not None
+        ):
             keys = keys | {"publication_types", "source_types", "retracted"}
         assert set(paper) == keys
     assert not list(Path.cwd().iterdir()), "a preview wrote files"
