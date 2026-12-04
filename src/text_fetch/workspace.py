@@ -1548,6 +1548,12 @@ class Workspace:
         if self.incomplete_dir.exists():
             shutil.rmtree(self.incomplete_dir)
 
+        originals = self.path / "pdfs" / "osti"
+        if not originals.parent.is_symlink() and not originals.is_symlink() and originals.is_dir():
+            for pdf in originals.glob("*.pdf"):
+                if pdf.stem.isascii() and pdf.stem.isdecimal() and (pdf.is_symlink() or pdf.is_file()):
+                    pdf.unlink()
+
         # Recreate directories
         self.valid_dir.mkdir()
         self.incomplete_dir.mkdir()

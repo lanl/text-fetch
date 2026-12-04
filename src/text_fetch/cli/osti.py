@@ -56,6 +56,11 @@ def osti(ctx: click.Context) -> None:
     help="OSTI ID or OSTI.GOV record URL (repeatable)",
 )
 @max_results_option(100, "records")
+@click.option(
+    "--keep-pdfs",
+    is_flag=True,
+    help="Save original PDFs under pdfs/osti/ in the output or workspace.",
+)
 @click.option("--out", required=True, help="Output directory")
 @click.option(
     "--workspace",
@@ -97,6 +102,7 @@ def osti_fetch(
     date_to: str | None,
     osti_id: tuple[str, ...],
     max_results: int,
+    keep_pdfs: bool,
     out: str,
     workspace: str | None,
     grobid_url: str | None,
@@ -229,6 +235,7 @@ def osti_fetch(
             max_results=max_results,
             verbose=verbose,
             progress_callback=progress_callback,
+            keep_pdfs=keep_pdfs,
             resume=resume,
             update=update,
         )
@@ -245,6 +252,7 @@ def osti_fetch(
 
     search_config = {
         "source": "osti",
+        **({"keep_pdfs": True} if keep_pdfs else {}),
         "query": query,
         "author": author,
         "product_types": list(product_type) or None,
@@ -260,6 +268,8 @@ def osti_fetch(
     click.echo("Fetch complete!")
     click.echo(f"  Records found: {stats['articles_found']:,}")
     click.echo(f"  PDFs downloaded: {stats['pdfs_downloaded']:,}")
+    if keep_pdfs:
+        click.echo(f"  Original PDFs saved: {stats['pdfs_kept']:,}")
     click.echo(f"  Converted: {stats['converted']:,}")
     click.echo(f"    Valid: {stats['valid']:,}")
     click.echo(f"    Incomplete: {stats['incomplete']:,}")

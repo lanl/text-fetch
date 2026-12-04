@@ -742,6 +742,7 @@ def _run_source_update(
 
         return fetch_osti(
             query=search_config.get("query"),
+            keep_pdfs=search_config.get("keep_pdfs", False),
             author=search_config.get("author"),
             product_types=search_config.get("product_types"),
             date_from=search_config.get("date_from"),
@@ -799,7 +800,7 @@ def _run_source_update(
 def workspace_clear(path: str, keep_history: bool, force: bool) -> dict[str, Any]:
     """Clear workspace contents.
 
-    Removes all JATS files and resets the DOI index. Also forgets each
+    Removes all JATS files and retained OSTI originals, and resets the DOI index. Also forgets each
     source's last fetch date and any unfinished fetch (its checkpoints and
     expansion plan), so a later --update or --resume fetches everything
     again. Optionally keeps search history with --keep-history.

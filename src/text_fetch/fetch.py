@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from . import __version__
 from .checkpoint import compute_config_hash
 from .common import normalize_pmcid, staged_file
-from .query import SearchConfig
+from .query import SearchConfig, SourceOptions
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -560,6 +560,7 @@ def _fetch_from_source(
             progress_callback=_wrap_callback(progress_callback, source),
             resume=resume,
             update=update,
+            keep_pdfs=config.source_options.get("osti", SourceOptions()).keep_pdfs,
             **config.to_osti_params(),
         )
 

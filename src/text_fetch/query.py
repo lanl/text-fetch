@@ -95,11 +95,14 @@ class SourceOptions:
     # "hlavacek ws" form PubMed and Europe PMC use.
     author: str | None = None
 
+    keep_pdfs: bool = False
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SourceOptions:
         """Create SourceOptions from dictionary."""
         return cls(
             categories=data.get("categories", []),
+            keep_pdfs=_flag(data.get("keep_pdfs", False), "keep_pdfs"),
             extra_keywords=data.get("extra_keywords", []),
             max_results=(
                 _result_limit(data["max_results"], "max_results")
@@ -112,6 +115,8 @@ class SourceOptions:
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         result: dict[str, Any] = {}
+        if self.keep_pdfs:
+            result["keep_pdfs"] = True
         if self.categories:
             result["categories"] = self.categories
         if self.extra_keywords:
