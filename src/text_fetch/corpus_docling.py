@@ -854,16 +854,17 @@ def _check_repeated_scan_line(doctags: str, image: Any) -> str:
             return doctags
         # Ink from adjacent real lines can touch and look like one band.
         # At least one claimed row must be entirely blank, and two boxes
-        # entirely spanned by ink are evidence for two printed rows.
+        # mostly spanned by ink are evidence for two printed rows, even
+        # when rounding the coordinates adds a few white edge pixels.
         supports = []
         for _, top, _, bottom in boxes:
             region = rows[
                 top * gray.height // 500 : (bottom * gray.height + 499) // 500
             ]
-            supports.append((any(region), all(region)))
+            supports.append((any(region), 5 * sum(region) >= 4 * len(region)))
         if (
             all(has_ink for has_ink, _ in supports)
-            or sum(full for _, full in supports) > 1
+            or sum(mostly_ink for _, mostly_ink in supports) > 1
         ):
             return doctags
         # Two separately positioned labels can share a baseline.

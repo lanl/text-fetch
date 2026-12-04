@@ -811,8 +811,9 @@ def test_config_command_displays_pdf_section(
         ([50], [(47, 105), (113, 155), (163, 205), (213, 255)], 1),
         ([20, 56], [(60, 122), (180, 253)], 2),
         ([20, 34], [(71, 121), (121, 172)], 2),
+        ([20, 34], [(71, 121), (121, 172), (220, 270)], 3),
     ],
-    ids=["single", "two-lines", "touching-lines"],
+    ids=["single", "two-lines", "touching-lines", "touching-lines-with-phantom"],
 )
 def test_repeated_granite_rows_require_raster_evidence(tops, boxes, expected):
     Image = pytest.importorskip("PIL.Image")
@@ -870,23 +871,8 @@ def test_issue_79_calibration_scan():
         model_id = "regression"
 
         def convert_image(self, img):
-            return (
-                "<doctag>"
-                + "".join(
-                    f"<text><loc_6><loc_{top}><loc_493><loc_{end}>{sentence}</text>"
-                    for top, end in [
-                        (47, 105),
-                        (113, 155),
-                        (163, 205),
-                        (213, 255),
-                        (263, 305),
-                        (313, 355),
-                        (363, 405),
-                        (413, 455),
-                    ]
-                )
-                + "</doctag>"
-            )
+            # Unedited output from the CPU Transformers backend on this PDF.
+            return source.with_suffix(".doctags").read_text(encoding="utf-8")
 
     source = Path(__file__).parent / "fixtures" / "docling" / "calibration.pdf"
     result = extract_pdf_with_docling(source, Path(source.name), converter=Converter())
