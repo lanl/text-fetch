@@ -115,7 +115,7 @@ Run `text-fetch fetch --config-file author.json --email you@example.org --out re
 
 A matching ORCID scores 5. Among name matches, an affiliation substring scores 2, a shared coauthor scores 2, and a matching topic phrase in the title or abstract scores 1. The search also uses ORCID-confirmed papers as examples, matching their affiliations, coauthors, and titles with at least three substantive words in common. A conflicting ORCID on every matching name scores 0. The default threshold is 2. Write coauthors as surname and initials.
 
-Fetch with `--workspace ./corpus` to save decisions and confirmed examples in `.text-fetch/author-decisions/`. With the same policy, `--update` retains earlier decisions and scores new candidates with the saved evidence. `workspace update` replays the policy even after the original config file moves. During citation expansion the author policy selects the seeds.
+Fetch with `--workspace ./corpus` to save decisions and confirmed examples in `.text-fetch/author-decisions/`. Each source keeps its own evidence and decisions because source records can differ for the same PMID. Explicit overrides apply to all matching IDs. With the same policy, `--update` retains earlier decisions and scores new candidates with the saved evidence. `workspace update` replays the policy even after the original config file moves. During citation expansion the author policy selects the seeds.
 
 ## Getting Help
 

@@ -111,7 +111,7 @@ def test_matched_authors_conflicts_and_overrides():
         accept=["pmid:4"],
         reject=["pmid:1"],
     )
-    matcher = AuthorMatcher("wang j", ORCID, policy)
+    matcher = AuthorMatcher("wang j", ORCID, policy, "pmc")
     papers = [
         AuthorPaper("pmid:1", "", "", [Author("Wang", "Jane", ORCID)]),
         AuthorPaper(
@@ -267,3 +267,83 @@ def test_pmc_disambiguation_filters_before_full_text(tmp_path, monkeypatch):
     assert preview["selected"] == 1 and ids == []
     invoke(*args)
     assert ids == ["2"]
+
+
+def test_conflicting_namesake_cannot_supply_affiliation():
+    matcher = AuthorMatcher(
+        "wang j", ORCID, AuthorPolicy(affiliations=["Example Lab"]), "pmc"
+    )
+    namesakes = [
+        Author("Wang", "Jane"),
+        Author("Wang", "John", OTHER, ("Example Lab",)),
+    ]
+    (row,) = matcher.decide([AuthorPaper("pmid:1", "Measurements", "", namesakes)], {})
+    assert row["score"] == 0 and row["accepted"] is False
+    assert "affiliations" not in row["evidence"]
+
+
+def test_multisource_preview_and_fetch_with_different_author_metadata(
+    tmp_path, requests_mock, no_rate_limit
+):
+    config = tmp_path / "search.json"
+    config.write_text(
+        json.dumps(
+            {
+                "sources": ["pmc", "europepmc"],
+                "author": "wang j",
+                "orcid": ORCID,
+                "author_disambiguation": {"reject": ["pmid:2"]},
+                "max_results_per_source": 10,
+            }
+        )
+    )
+    corpus = tmp_path / "corpus"
+    requests_mock.get(
+        NCBIClient.BASE_URL + "/esearch.fcgi",
+        json={"esearchresult": {"idlist": ["1", "2"], "count": "2"}},
+    )
+    records = [epmc_paper(1, "Jane", anchor=True), epmc_paper(2, "Jane", anchor=True)]
+    requests_mock.get(
+        EuropePMCClient.BASE_URL.rstrip("/") + "/search",
+        json={"hitCount": 2, "resultList": {"result": records}},
+    )
+    downloads = []
+
+    def efetch(request, context):
+        if request.qs["db"] == ["pubmed"]:
+            # The same publications lack the author identifier in this source.
+            return (
+                "<PubmedArticleSet>"
+                + "".join(
+                    f"<PubmedArticle><MedlineCitation><PMID>{n}</PMID><Article><AuthorList><Author><LastName>Wang</LastName><Initials>J</Initials></Author></AuthorList></Article></MedlineCitation></PubmedArticle>"
+                    for n in (1, 2)
+                )
+                + "</PubmedArticleSet>"
+            )
+        downloads.extend(request.qs["id"])
+        return '<article><front><article-meta><article-id pub-id-type="pmc">1</article-id></article-meta></front><body><p>Measurements.</p></body></article>'
+
+    requests_mock.get(NCBIClient.BASE_URL + "/efetch.fcgi", text=efetch)
+    args = [
+        "fetch",
+        "--config-file",
+        config,
+        "--email",
+        "a@example.com",
+        "--out",
+        tmp_path,
+        "--workspace",
+        corpus,
+    ]
+    preview = invoke(*args, "--dry-run")["sources"]
+    assert downloads == []
+    fetch = invoke(*args)["sources"]
+    for source, expected in [("pmc", [False, False]), ("europepmc", [True, False])]:
+        assert preview[source]["author_matches"] == fetch[source]["author_matches"]
+        assert [r["accepted"] for r in fetch[source]["author_matches"]] == expected
+    assert len(downloads) == 1
+    replay = invoke(*args, "--update", "--dry-run")["sources"]
+    assert replay["pmc"]["author_matches"] == preview["pmc"]["author_matches"]
+    assert (
+        replay["europepmc"]["author_matches"] == preview["europepmc"]["author_matches"]
+    )

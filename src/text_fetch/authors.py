@@ -213,6 +213,7 @@ class AuthorMatcher:
     name: str
     orcid: str | None
     policy: AuthorPolicy
+    source: str
 
     @property
     def key(self) -> str:
@@ -264,23 +265,23 @@ class AuthorMatcher:
                 continue
             names = [a for a in paper.authors if self._named(a)]
             confirmed = any(self.orcid and a.orcid == self.orcid for a in paper.authors)
-            conflict = (
-                self.orcid
-                and names
-                and all(a.orcid and a.orcid != self.orcid for a in names)
-            )
+            eligible = [
+                a
+                for a in names
+                if not self.orcid or not a.orcid or a.orcid == self.orcid
+            ]
             evidence: dict[str, Any] = {}
             score = 0
             if confirmed:
                 score, evidence["orcid"] = 5, self.orcid
-            elif conflict:
+            elif names and not eligible:
                 evidence["conflicting_orcids"] = sorted({a.orcid for a in names})
-            elif names:
+            elif eligible:
                 evidence["name"] = self.name
                 found_aff = sorted(
                     {
                         s
-                        for a in names
+                        for a in eligible
                         for s in a.affiliations
                         if any(term in s.casefold() for term in affiliations)
                     }

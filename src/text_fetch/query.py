@@ -242,7 +242,12 @@ class SearchConfig:
             name = self.source_options.get(source, SourceOptions()).author or name
         if not name or not isinstance(name, str) or not name.strip():
             raise SearchConfigError("author_disambiguation requires an author name")
-        return AuthorMatcher(name, self.orcid, self.author_disambiguation)
+        return AuthorMatcher(
+            name,
+            normalize_orcid(self.orcid) if self.orcid else None,
+            self.author_disambiguation,
+            source,
+        )
 
     @classmethod
     def from_json(cls, path: str | Path) -> SearchConfig:
