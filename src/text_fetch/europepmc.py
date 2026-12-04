@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import requests
 
+from .authors import Author, AuthorMatcher, AuthorPaper, epmc_author
 from .common import RateLimiter, error_code, normalize_pmcid
 
 if TYPE_CHECKING:
@@ -79,6 +80,7 @@ class EuropePMCArticle:
     first_publication_date: datetime | None
     is_open_access: bool
     has_full_text: bool
+    author_details: list[Author] = field(default_factory=list)
 
     @property
     def id_for_filename(self) -> str:
@@ -475,6 +477,9 @@ class EuropePMCClient:
             doi=item.get("doi"),
             title=item.get("title", ""),
             authors=authors,
+            author_details=[
+                epmc_author(a) for a in (item.get("authorList") or {}).get("author", [])
+            ],
             abstract=item.get("abstractText", ""),
             journal=item.get("journalTitle", ""),
             pub_year=pub_year,
@@ -1445,6 +1450,7 @@ def fetch_europepmc(
     set_update_date: bool = True,
     *,
     checkpoint_pmcids: list[str] | None = None,
+    author_matcher: AuthorMatcher | None = None,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1540,7 +1546,12 @@ def fetch_europepmc(
             open_access_only=open_access_only,
             has_full_text=True,
         )
-    search_key = compute_config_hash({"query": query})
+    search_key = compute_config_hash(
+        {
+            "query": query,
+            **({"author_profile": author_matcher.key} if author_matcher else {}),
+        }
+    )
     update_since = None
     if update and workspace and pmcids is None:
         update_since = workspace.get_update_since("europepmc", search_key)
@@ -1579,6 +1590,7 @@ def fetch_europepmc(
     # Build config for checkpoint
     fetch_config = {
         "query": query,
+        **({"author_profile": author_matcher.key} if author_matcher else {}),
         "author": author,
         "keywords": keywords,
         "date_from": date_from,
@@ -1664,6 +1676,13 @@ def fetch_europepmc(
         limited = trim_search_results(articles, max_results)
         set_update_date = set_update_date and not limited
         stats["articles_found"] = len(articles)
+
+    if author_matcher:
+        rows = author_matcher.select(
+            (AuthorPaper.from_epmc(a) for a in articles), workspace, save=True
+        )
+        stats["author_matches"] = rows
+        articles = [a for a, row in zip(articles, rows, strict=True) if row["accepted"]]
 
     if verbose:
         logger.info("Found %d articles", len(articles))

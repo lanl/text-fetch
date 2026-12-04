@@ -22,6 +22,7 @@ from ._agent import (
 from ._common import (
     fetch_result,
     handle_tarball_creation,
+    orcid_option,
     output_location,
     preview_first,
 )
@@ -42,6 +43,7 @@ def pmc(ctx: click.Context) -> None:
 
 @pmc.command(name="fetch")
 @agent_command
+@orcid_option
 @click.option("--config-file", type=click.Path(exists=True), help="JSON search config")
 @click.option("--query", help="Raw PubMed query string")
 @max_results_option(None, "PubMed matches")
@@ -91,6 +93,7 @@ def pmc(ctx: click.Context) -> None:
 def pmc_fetch(
     ctx: click.Context,
     config_file: str | None,
+    orcid: str | None,
     query: str | None,
     max_results: int | None,
     out: str,
@@ -140,7 +143,7 @@ def pmc_fetch(
 
     require_online(offline)
 
-    if not config_file and not query:
+    if not config_file and not query and not orcid:
         raise click.UsageError("Either --config-file or --query is required")
 
     # Validate update flag
@@ -178,6 +181,13 @@ def pmc_fetch(
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid search config: {e}") from e
 
+    if orcid:
+        if search_config is not None:
+            search_config.orcid = orcid
+        else:
+            clause = f'"{orcid}"[auid]'
+            query = f"({query}) AND {clause}" if query else clause
+
     # Show query that will be used
     pubmed_query: str = (
         search_config.to_pubmed_query() if search_config else (query or "")
@@ -194,17 +204,35 @@ def pmc_fetch(
         uncapped = ["pmc"] if not limit and not given(ctx, "max_results") else []
         require_cap(ctx, uncapped)
     else:
-        from ..preview import preview_pmc
+        from ..preview import preview_author_matches, preview_pmc
 
-        ended = preview_first(
-            ctx,
-            "pmc",
-            lambda: preview_pmc(
+        def preview() -> dict[str, Any]:
+            if search_config and (matcher := search_config.author_matcher("pmc")):
+                ws_preview = (
+                    Workspace.load(workspace)
+                    if workspace and (Path(workspace) / Workspace.META_DIR).is_dir()
+                    else None
+                )
+                return preview_author_matches(
+                    "pmc",
+                    search_config,
+                    matcher,
+                    email=resolved_email,
+                    api_key=resolved_api_key,
+                    workspace=ws_preview,
+                    max_results=limit,
+                )
+            return preview_pmc(
                 pubmed_query,
                 email=resolved_email,
                 api_key=resolved_api_key,
                 max_results=limit,
-            ),
+            )
+
+        ended = preview_first(
+            ctx,
+            "pmc",
+            preview,
             yes=yes,
             caps=caps,
             output=output_location(out, workspace),
@@ -220,7 +248,6 @@ def pmc_fetch(
         ws = Workspace.load_or_init(ws_path)
         if verbose:
             click.echo(f"Using workspace: {ws_path}")
-
 
     # Progress callback for click progress bar
     progress_bar = None
@@ -317,7 +344,7 @@ def pmc_fetch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
     return fetch_result("pmc", stats, caps, output_location(out, ws), tarball_info)
 
@@ -400,7 +427,9 @@ def pmc_sync(
         require_online(offline)
         if download:
             # A script or agent must ask for the whole corpus by name
-            uncapped = ["pmc-oa"] if not max_files and not given(ctx, "max_files") else []
+            uncapped = (
+                ["pmc-oa"] if not max_files and not given(ctx, "max_files") else []
+            )
             require_cap(ctx, uncapped, options=("--max-files",))
 
     if verbose:
@@ -480,9 +509,7 @@ def pmc_sync(
         all_entries = client.get_all_entries()
 
         if not all_entries:
-            raise command_error(
-                "network_error", "Could not fetch file lists from PMC"
-            )
+            raise command_error("network_error", "Could not fetch file lists from PMC")
 
         # Calculate what needs to be downloaded (always incremental if we have
         # files)

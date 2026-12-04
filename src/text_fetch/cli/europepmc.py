@@ -27,6 +27,7 @@ from ._common import (
     dry_run_result,
     expansion_preview,
     handle_tarball_creation,
+    orcid_option,
     output_location,
     preview_error,
     show_previews,
@@ -64,6 +65,7 @@ def europepmc(ctx: click.Context) -> None:
 
 @europepmc.command(name="fetch")
 @agent_command
+@orcid_option
 @click.option("--query", help="Raw Lucene query string")
 @click.option("--author", help="Author name")
 @click.option("--keyword", multiple=True, help="Keywords to search")
@@ -161,6 +163,7 @@ def europepmc(ctx: click.Context) -> None:
 def europepmc_fetch(
     ctx: click.Context,
     query: str | None,
+    orcid: str | None,
     author: str | None,
     keyword: tuple[str, ...],
     date_from: str | None,
@@ -248,6 +251,20 @@ def europepmc_fetch(
     from ..workspace import Workspace
 
     require_online(offline)
+
+    if orcid:
+        if pmcid:
+            raise click.UsageError(
+                "--orcid cannot be combined with an explicit --pmcid list"
+            )
+        native = query or EuropePMCClient.build_query(
+            author=author,
+            keywords=list(keyword),
+            date_from=date_from,
+            date_to=date_to,
+            open_access_only=not include_non_oa,
+        )
+        query = f'({native}) AND AUTHORID:"{orcid}"'
 
     # Validate update flag
     if update and not workspace:

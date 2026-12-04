@@ -158,6 +158,24 @@ def scalar_details(stats: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def orcid_option(function: Callable) -> Callable:
+    """Accept the standard iD and URL forms on each supported search command."""
+    from ..authors import normalize_orcid
+
+    def validate(
+        ctx: click.Context, param: click.Parameter, value: str | None
+    ) -> str | None:
+        try:
+            return normalize_orcid(value) if value is not None else None
+        except ValueError as exc:
+            raise click.BadParameter(str(exc)) from exc
+
+    decorated: Callable = click.option(
+        "--orcid", callback=validate, help="Search by the author's ORCID iD."
+    )(function)
+    return decorated
+
+
 def source_result(
     source: str, stats: dict[str, Any], max_results: int | None
 ) -> dict[str, Any]:
@@ -185,6 +203,15 @@ def source_result(
         "max_results": cap,
         "truncated": truncated,
     }
+    if "author_matches" in stats:
+        rows = stats["author_matches"]
+        result["author_matches"] = rows
+        result["selected"] = sum(row["accepted"] for row in rows)
+        result["truncated"] = (
+            len(rows) < matched
+            if matched is not None
+            else bool(cap and len(rows) >= cap)
+        )
     for key in _COUNTS:
         result[key] = stats.get(key, 0)
     if "fetched" not in stats:
@@ -234,9 +261,7 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def output_location(
-    out: str, ws: Workspace | str | None
-) -> dict[str, str | None]:
+def output_location(out: str, ws: Workspace | str | None) -> dict[str, str | None]:
     """Where a fetch command saves papers: a workspace, or its path."""
     if ws is None:
         return {"dir": str(out), "workspace": None}
@@ -261,6 +286,10 @@ def expansion_preview(
             preview = preview_europepmc(seed_stats["query"], max_results=max_results)
         else:
             preview = preview_europepmc(pmcids=list(plan.seed_pmcids) if plan else [])
+    if "author_matches" in seed_stats:
+        rows = seed_stats["author_matches"]
+        preview["author_matches"] = rows
+        preview["selected"] = sum(row["accepted"] for row in rows)
     preview["expansion"] = expansion_summary(expansion)
     return preview
 
