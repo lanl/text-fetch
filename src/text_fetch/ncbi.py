@@ -410,7 +410,7 @@ class NCBIClient:
             )
         return list(selected), total
 
-    def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, str | None]]:
+    def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, Any]]:
         """Title, date, DOI and PMCID of PubMed records, via ESummary.
 
         Records are returned in the order given; a PMID ESummary doesn't
@@ -433,7 +433,7 @@ class NCBIClient:
         def text(value: Any) -> str | None:
             return value.strip() or None if isinstance(value, str) else None
 
-        records: list[dict[str, str | None]] = []
+        records: list[dict[str, Any]] = []
         for pmid in pmids:
             doc = result.get(pmid)
             if not isinstance(doc, dict):
@@ -452,12 +452,29 @@ class NCBIClient:
                 {
                     "pmid": pmid,
                     "title": text(doc.get("title")),
+                    "publication_types": doc.get("pubtype") or [],
                     "date": text(doc.get("sortpubdate")) or text(doc.get("pubdate")),
                     "doi": text(ids.get("doi")),
                     "pmcid": pmcid,
                 }
             )
         return records
+
+    def pmids_for_pmcids(self, pmcids: list[str]) -> dict[str, str]:
+        """Resolve saved PMC IDs to PubMed IDs for refreshing their metadata."""
+        from itertools import batched
+
+        pmids = {}
+        for batch in batched(pmcids, 100):
+            data = self._request(
+                "",
+                {"ids": ",".join(batch), "idtype": "pmcid", "format": "json"},
+                base_url=self.ID_CONVERTER_URL.rstrip("/"),
+            )
+            for record in data["records"]:
+                if record.get("pmcid") in batch and record.get("pmid"):
+                    pmids[record["pmcid"]] = str(record["pmid"])
+        return pmids
 
     def esearch_ids(
         self,

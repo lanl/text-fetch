@@ -222,6 +222,11 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
         "references_found": stats.get("references_found", 0),
         "citations_found": stats.get("citations_found", 0),
         "unique_expanded": stats.get("total_unique", 0),
+        **(
+            {"type_filters_removed": stats["type_filters_removed"]}
+            if stats.get("type_filters_removed")
+            else {}
+        ),
         "truncated_by_max": truncated_by_max,
         "truncated": truncated,
         "downloadable": downloadable,
@@ -234,9 +239,7 @@ def expansion_summary(expansion: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def output_location(
-    out: str, ws: Workspace | str | None
-) -> dict[str, str | None]:
+def output_location(out: str, ws: Workspace | str | None) -> dict[str, str | None]:
     """Where a fetch command saves papers: a workspace, or its path."""
     if ws is None:
         return {"dir": str(out), "workspace": None}

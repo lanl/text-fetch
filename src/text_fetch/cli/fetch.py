@@ -31,6 +31,7 @@ from ._common import (
     show_previews,
     source_result,
 )
+from ._publication_types import selected_types, type_options
 
 if TYPE_CHECKING:
     from click._termui_impl import ProgressBar
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 @click.command(name="fetch")
 @agent_command
+@type_options
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
@@ -154,6 +156,9 @@ def unified_fetch_cmd(
     sources: str | None,
     no_dedupe: bool,
     max_results: int | None,
+    include_types: tuple[str, ...],
+    exclude_types: tuple[str, ...],
+    prefer_types: tuple[str, ...],
     resume: bool,
     update: bool,
     expand_references: bool,
@@ -232,6 +237,10 @@ def unified_fetch_cmd(
 
     # Handle --from-plan mode (different validation)
     if from_plan:
+        if include_types or exclude_types or prefer_types:
+            raise click.UsageError(
+                "A saved plan already fixes the selection of publication types"
+            )
         if dry_run:
             raise click.UsageError(
                 "--dry-run can't be used with --from-plan. The plan is shown "
@@ -301,6 +310,8 @@ def unified_fetch_cmd(
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
 
+    selected_types(include_types, exclude_types, prefer_types, search_config)
+
     # Override sources if specified
     if sources:
         search_config.sources = [s.strip() for s in sources.split(",")]
@@ -353,7 +364,11 @@ def unified_fetch_cmd(
         uncapped = []
         if not given(ctx, "max_results"):
             uncapped += [s for s, cap in caps["max_results"].items() if cap is None]
-        if expands and caps["max_expansion"] is None and not given(ctx, "max_expansion"):
+        if (
+            expands
+            and caps["max_expansion"] is None
+            and not given(ctx, "max_expansion")
+        ):
             uncapped.append("expansion")
         require_cap(ctx, uncapped, options=("--max-results", "--max-expansion"))
 
@@ -651,7 +666,9 @@ def unified_fetch_cmd(
         "tarball": None,
     }
     failed_sources = [
-        s for s, st in source_results.items() if st.get("search_error") or st.get("error")
+        s
+        for s, st in source_results.items()
+        if st.get("search_error") or st.get("error")
     ]
     failed_message = f"Sources failed: {', '.join(failed_sources)}"
 
@@ -696,9 +713,7 @@ def unified_fetch_cmd(
     return result
 
 
-def _caps(
-    config: SearchConfig, sources: list[str], expands: bool
-) -> dict[str, Any]:
+def _caps(config: SearchConfig, sources: list[str], expands: bool) -> dict[str, Any]:
     """The caps a fetch runs with, None meaning no cap."""
     return {
         "max_results": {s: config.result_limit(s) or None for s in sources},

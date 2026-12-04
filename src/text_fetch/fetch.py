@@ -458,6 +458,17 @@ def _fetch_from_source(
     update: bool = False,
 ) -> dict[str, Any]:
     """Fetch from a single source."""
+    if source in ("arxiv", "chemrxiv", "biorxiv", "medrxiv") and config.type_selection:
+        kept, _ = config.type_selection.select(["Preprint"], lambda label: [label])
+        if not kept:
+            return {
+                "source": source,
+                "articles_found": 0,
+                "fetched": 0,
+                "valid": 0,
+                "incomplete": 0,
+                "errors": 0,
+            }
     if source == "pmc":
         from .pmc import fetch_pmc
 
@@ -480,7 +491,8 @@ def _fetch_from_source(
         _require_ncbi_email(email)
 
         return fetch_europepmc(
-            query=config.to_europepmc_query(),
+            query=config.to_europepmc_query(filter_types=False),
+            types=config.type_selection,
             output_dir=output_dir,
             workspace=workspace,
             max_results=config.result_limit(source),
@@ -561,6 +573,7 @@ def _fetch_from_source(
             resume=resume,
             update=update,
             keep_pdfs=config.source_options.get("osti", SourceOptions()).keep_pdfs,
+            types=config.type_selection,
             **config.to_osti_params(),
         )
 
@@ -645,7 +658,11 @@ def _handle_europepmc_expansion(
 
     from .europepmc import filter_full_text_since
 
-    base_query = seed_query if seed_query is not None else config.to_europepmc_query()
+    base_query = (
+        seed_query
+        if seed_query is not None
+        else config.to_europepmc_query(filter_types=False)
+    )
     expansion_config: dict[str, Any] = {
         "expand_references": expand_references,
         "expand_citations": expand_citations,
@@ -653,6 +670,7 @@ def _handle_europepmc_expansion(
         "max_expansion": max_expansion,
         # The seed search's limit
         "max_results": config.result_limit("europepmc"),
+        **config.type_selection.to_dict(),
     }
     if seed_pmcids is not None:
         expansion_config["seed_pmcids"] = seed_pmcids
@@ -698,6 +716,10 @@ def _handle_europepmc_expansion(
         result["plan_saved"] = str(plan_path)
         return result
 
+    if update and workspace:
+        from .europepmc import EuropePMCClient
+
+        EuropePMCClient().refresh_workspace_types(workspace)
     fetch_stats = _fetch_plan_papers(
         plan=plan,
         output_dir=output_dir,
@@ -769,6 +791,8 @@ def _build_expansion_plan(
 
     requested_pmcids = expansion_config.get("seed_pmcids")
     missing_seed_pmcids = 0
+    types = config.type_selection
+    type_counts: dict[str, int] = {}
     if requested_pmcids is not None:
         found, failed = client._lookup_ids(requested_pmcids, "PMCID")
         if failed:
@@ -777,7 +801,26 @@ def _build_expansion_plan(
             )
         seeds = [found[pmcid] for pmcid in requested_pmcids if pmcid in found]
         missing_seed_pmcids = len(requested_pmcids) - len(seeds)
+        if types:
+            seeds, type_counts = types.select(seeds, lambda a: a.publication_types)
         total_from_api = len(seeds)
+    elif types:
+        from .publication_types import ranked_page
+
+        def page(term: str, size: int) -> tuple[list[EuropePMCArticle], int]:
+            # The paginated walk raises on incomplete pages. Fetch the hit count
+            # separately so the preview can report matches beyond a seed cap.
+            hits = list(client.iter_search(term, max_results=size, raise_on_error=True))
+            return hits, count(term) if size and len(hits) >= size else len(hits)
+
+        def count(term: str) -> int:
+            return client.search(term, page_size=1, raise_on_error=True)[2]
+
+        steps = types.steps("europepmc", query)
+        seeds, total_from_api = ranked_page(
+            types.tiers("europepmc", steps[-1][1]), max_results or 0, page, count
+        )
+        type_counts = types.counts(steps, count, total_from_api)
     else:
         seeds = []
         cursor = "*"
@@ -906,6 +949,24 @@ def _build_expansion_plan(
             resolution.lookup_failed,
         )
 
+    if types and resolution.pmcids:
+        found, failed = client._lookup_ids(resolution.pmcids, "PMCID")
+        if failed:
+            raise requests.RequestException(
+                "Could not check publication types of expanded papers"
+            )
+        chosen, removed = types.select(
+            (found[k] for k in resolution.pmcids if k in found),
+            lambda a: a.publication_types,
+        )
+        resolution.pmcids = [a.pmcid for a in chosen if a.pmcid]
+        for direction, ids in resolution.by_direction.items():
+            selected_ids = set(ids)
+            resolution.by_direction[direction] = [
+                id_ for id_ in resolution.pmcids if id_ in selected_ids
+            ]
+        expansion_result.expansion_stats["type_filters_removed"] = removed
+
     return ExpansionPlan(
         created_at=created_at,
         text_fetch_version=__version__,
@@ -923,7 +984,11 @@ def _build_expansion_plan(
                 | resolution.retry_seeds
                 | set(expansion_result.id_issues.get("retry_seeds", []))
             ),
+            "seed_query": types.steps("europepmc", query)[-1][1]
+            if requested_pmcids is None
+            else query,
             "seeds_matched": total_from_api,
+            "type_filters_removed": type_counts,
             "seed_samples": [europepmc_sample(s) for s in seeds[:SAMPLE_SIZE]],
             "seeds_found": len(seeds),
             "seeds_with_pmcid": len(seeds_with_pmcid),
@@ -1026,12 +1091,13 @@ def _plan_preview(plan: ExpansionPlan) -> dict[str, Any]:
     layers = stats.get("layers")
     return {
         "seed_stats": {
-            "query": plan.query,
+            "query": stats.get("seed_query", plan.query),
             "articles_found": _count(stats.get("seeds_found")),
             # The search's hit count and first papers, for a dry run's
             # preview (plans saved by text-fetch 0.3.4 and earlier lack them)
             "matched": stats.get("seeds_matched"),
             "samples": stats.get("seed_samples"),
+            "type_filters_removed": stats.get("type_filters_removed", {}),
             "with_pmcid": seeds_with_pmcid,
             "invalid_pmcid": _count(stats.get("invalid_seed_pmcids")),
             "missing_pmcid": _count(stats.get("missing_seed_pmcids")),

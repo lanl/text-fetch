@@ -887,6 +887,7 @@ def _fetch_preprints(
                     if jats:
                         stats["jats_direct"] += 1
 
+                publisher_jats = bool(jats)
                 # Fall back to PDF→GROBID
                 if jats is None and xslt_path:
                     if grobid_client is None:
@@ -912,6 +913,7 @@ def _fetch_preprints(
 
                 result = save_preprint_article(
                     jats,
+                    publisher_jats=publisher_jats,
                     source=server,
                     identifier=article.doi,
                     doi=article.doi,

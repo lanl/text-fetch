@@ -146,9 +146,12 @@ class WorkspaceManifest:
     statistics: dict[str, int] = field(default_factory=dict)
     source_records: dict[str, SourceFetchRecord] = field(default_factory=dict)
 
+    articles: dict[str, dict[str, Any]] = field(default_factory=dict)
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         return {
+            "articles": self.articles,
             "version": self.version,
             "created": self.created,
             "updated": self.updated,
@@ -171,6 +174,7 @@ class WorkspaceManifest:
             name=data.get("name", ""),
             statistics=data.get("statistics", {}),
             source_records=source_records,
+            articles=data.get("articles", {}),
         )
 
 
@@ -491,6 +495,7 @@ class Workspace:
         self._pending_path = self.meta_dir / "pending-articles.json"
         self._publication_path = self.meta_dir / "publishing-article.json"
         self._pending_dois: dict[str, dict[str, Any] | None] = {}
+        self._pending_articles: dict[str, dict[str, Any] | None] = {}
         self._pending_count = 0
         self._batch_depth = 0
         self._versions: tuple | None = None
@@ -535,6 +540,11 @@ class Workspace:
                 and all(
                     record is None or isinstance(record, dict)
                     for record in pending["dois"].values()
+                )
+                and isinstance(pending.get("articles", {}), dict)
+                and all(
+                    record is None or isinstance(record, dict)
+                    for record in pending.get("articles", {}).values()
                 )
                 and isinstance(pending.get("statistics"), dict)
                 and all(isinstance(n, int) for n in pending["statistics"].values())
@@ -763,6 +773,12 @@ class Workspace:
                 continue
 
             self._pending_dois = pending.get("dois", {})
+            self._pending_articles = pending.get("articles", {})
+            for path, metadata in self._pending_articles.items():
+                if metadata is None:
+                    manifest.articles.pop(path, None)
+                else:
+                    manifest.articles[path] = metadata
             self._pending_count = pending.get("count", 0)
             if pending:
                 for doi, record in self._pending_dois.items():
@@ -799,6 +815,7 @@ class Workspace:
             self._save_manifest()
             self._pending_path.unlink(missing_ok=True)
             self._pending_dois = {}
+            self._pending_articles = {}
             self._pending_count = 0
 
     def _save_article_change(
@@ -814,6 +831,7 @@ class Workspace:
         pending = {
             "count": self._pending_count,
             "dois": self._pending_dois,
+            "articles": self._pending_articles,
             "statistics": self.manifest.statistics,
             "updated": self.manifest.updated,
         }
@@ -1128,6 +1146,10 @@ class Workspace:
             normalize("NFC", path.relative_to(self.path).as_posix()).casefold()
             for path in paths
         }
+        for replaced in paths:
+            name = replaced.relative_to(self.path).as_posix()
+            self.manifest.articles.pop(name, None)
+            self._pending_articles[name] = None
         index = self.doi_index._index
         removed = []
         for key, record in index.items():
@@ -1288,6 +1310,8 @@ class Workspace:
         is_valid: bool,
         filename: str | None = None,
         *,
+        publication_types: list[str] | None = None,
+        publisher_jats: bool | None = None,
         pdf_sha1: str | None = None,
         plan: DOIPlan | None = None,
     ) -> Path | None:
@@ -1300,6 +1324,9 @@ class Workspace:
             search_id: ID of the search that fetched this file.
             is_valid: True if file passes validation.
             filename: Optional filename (auto-generated if not provided).
+            publication_types: Source-provided publication type labels.
+            publisher_jats: Read publisher-provided article type and subject headings.
+                Defaults to true for PMC and Europe PMC.
             pdf_sha1: Full input digest when updating the extraction of a local PDF.
             plan: For a `pdf batch` run, its plan: the article may take its DOI
                 from another of the batch's articles, and DOIs the replaced
@@ -1394,6 +1421,18 @@ class Workspace:
                 entry["pdf_sha1"] = pdf_sha1
             self._pending_dois[key] = self.doi_index._index[key] = entry
 
+        from .publication_types import jats_labels, type_metadata
+
+        labels = list(publication_types or [])
+        if not labels and source in ("arxiv", "biorxiv", "medrxiv", "chemrxiv"):
+            labels = ["Preprint"]
+        evidence = {source: labels}
+        if publisher_jats is None:
+            publisher_jats = source in ("pmc", "europepmc")
+        if publisher_jats:
+            evidence["jats"] = jats_labels(jats_content)
+        info = type_metadata(evidence)
+        self._pending_articles[rel_path] = self.manifest.articles[rel_path] = info
         stats = self.manifest.statistics
         if not target_exists:
             count = "total_valid" if is_valid else "total_incomplete"
@@ -1412,6 +1451,47 @@ class Workspace:
 
         logger.debug("Added file to workspace: %s", target_path)
         return target_path
+
+    def saved_pmc_articles(self) -> dict[str, list[str]]:
+        """Index saved PMC IDs by their actual paths, including older workspaces."""
+        from .common import normalize_pmcid
+
+        articles: dict[str, list[str]] = {}
+        metadata = self.manifest.articles
+        for folder in (self.valid_dir, self.incomplete_dir):
+            for path in folder.glob("*.xml"):
+                if not path.stem.upper().startswith("PMC") or not _is_regular_file(
+                    path
+                ):
+                    continue
+                name = path.relative_to(self.path).as_posix()
+                evidence = metadata.get(name, {}).get("source_types", {})
+                if evidence and not ({"pmc", "europepmc"} & evidence.keys()):
+                    continue
+                with suppress(ValueError):
+                    articles.setdefault(normalize_pmcid(path.stem), []).append(name)
+        return articles
+
+    @_workspace_write
+    def refresh_types(self, name: str, source: str, labels: list[str]) -> None:
+        """Update source evidence for an existing article without replacing its XML."""
+        from .publication_types import jats_labels, type_metadata
+
+        path = self._article_path(name)
+        if not _is_regular_file(path):
+            return
+        old = self.manifest.articles.get(name, {})
+        evidence = dict(old.get("source_types", {}))
+        if evidence and not ({"pmc", "europepmc"} & evidence.keys()):
+            return
+        if "jats" not in evidence:
+            evidence["jats"] = jats_labels(path.read_text(encoding="utf-8"))
+        evidence[source] = labels
+        info = type_metadata(evidence)
+        if old != info:
+            self._pending_articles[name] = self.manifest.articles[name] = info
+            self.manifest.updated = datetime.now(UTC).isoformat()
+            self._save_article_change()
 
     @_workspace_write
     def record_search(
@@ -1549,9 +1629,17 @@ class Workspace:
             shutil.rmtree(self.incomplete_dir)
 
         originals = self.path / "pdfs" / "osti"
-        if not originals.parent.is_symlink() and not originals.is_symlink() and originals.is_dir():
+        if (
+            not originals.parent.is_symlink()
+            and not originals.is_symlink()
+            and originals.is_dir()
+        ):
             for pdf in originals.glob("*.pdf"):
-                if pdf.stem.isascii() and pdf.stem.isdecimal() and (pdf.is_symlink() or pdf.is_file()):
+                if (
+                    pdf.stem.isascii()
+                    and pdf.stem.isdecimal()
+                    and (pdf.is_symlink() or pdf.is_file())
+                ):
                     pdf.unlink()
 
         # Recreate directories
@@ -1570,6 +1658,7 @@ class Workspace:
         (self.path / _PLAN_FILENAME).unlink(missing_ok=True)
         # The update dates describe the files just removed
         self.manifest.source_records = {}
+        self.manifest.articles = {}
 
         if not keep_history:
             # Clear search history

@@ -416,6 +416,10 @@ class TestUnifiedFetchCommand:
                 }
             },
         )
+        requests_mock.get(
+            f"{NCBIClient.BASE_URL}/esummary.fcgi",
+            json={"result": {"1": {"pubtype": ["Journal Article"]}}},
+        )
         lookup = requests_mock.get(
             NCBIClient.ID_CONVERTER_URL,
             json={"records": [{"requested-id": "1", "pmid": 1, "pmcid": "PMC101"}]},

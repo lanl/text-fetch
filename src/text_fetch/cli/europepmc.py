@@ -32,6 +32,7 @@ from ._common import (
     show_previews,
     source_result,
 )
+from ._publication_types import selected_types, type_options
 
 if TYPE_CHECKING:
     from ..fetch import ExpansionPlan
@@ -64,6 +65,7 @@ def europepmc(ctx: click.Context) -> None:
 
 @europepmc.command(name="fetch")
 @agent_command
+@type_options
 @click.option("--query", help="Raw Lucene query string")
 @click.option("--author", help="Author name")
 @click.option("--keyword", multiple=True, help="Keywords to search")
@@ -167,6 +169,9 @@ def europepmc_fetch(
     date_to: str | None,
     pmcid: tuple[str, ...],
     max_results: int | None,
+    include_types: tuple[str, ...],
+    exclude_types: tuple[str, ...],
+    prefer_types: tuple[str, ...],
     include_non_oa: bool,
     out: str,
     workspace: str | None,
@@ -248,6 +253,7 @@ def europepmc_fetch(
     from ..workspace import Workspace
 
     require_online(offline)
+    types = selected_types(include_types, exclude_types, prefer_types)
 
     # Validate update flag
     if update and not workspace:
@@ -368,7 +374,9 @@ def europepmc_fetch(
             dry: bool, expansion_plan: ExpansionPlan | None = None
         ) -> dict[str, Any]:
             return _handle_europepmc_expansion(
-                config=SearchConfig(max_results_per_source=max_results or 0),
+                config=SearchConfig.from_dict(
+                    {"max_results_per_source": max_results or 0, **types.to_dict()}
+                ),
                 seed_query=seed_query,
                 seed_pmcids=seed_ids,
                 output_dir=Path(out),
@@ -415,6 +423,7 @@ def europepmc_fetch(
                             include_non_oa,
                         ),
                         pmcids=seed_ids,
+                        types=types,
                         max_results=max_results,
                     )
                     if update:
@@ -472,6 +481,7 @@ def europepmc_fetch(
             )
         else:
             stats = fetch_europepmc(
+                types=types,
                 query=query,
                 author=author,
                 keywords=list(keyword) if keyword else None,
@@ -517,6 +527,7 @@ def europepmc_fetch(
         cmd = " ".join(sys.argv)
         search_config = {
             "source": "europepmc",
+            **types.to_dict(),
             "query": query,
             "author": author,
             "keywords": list(keyword) if keyword else None,

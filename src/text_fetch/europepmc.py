@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import requests
 
 from .common import RateLimiter, error_code, normalize_pmcid
+from .publication_types import NO_TYPE_FILTERS, TypeSelection
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -79,6 +80,7 @@ class EuropePMCArticle:
     first_publication_date: datetime | None
     is_open_access: bool
     has_full_text: bool
+    publication_types: list[str] = field(default_factory=list)
 
     @property
     def id_for_filename(self) -> str:
@@ -481,6 +483,8 @@ class EuropePMCClient:
             first_publication_date=pub_date,
             is_open_access=item.get("isOpenAccess") == "Y",
             has_full_text=has_full_text,
+            publication_types=(item.get("pubTypeList") or {}).get("pubType", [])
+            or [v.strip() for v in (item.get("pubType") or "").split(";") if v.strip()],
         )
 
     def get_full_text_xml(self, pmcid: str) -> str | None:
@@ -602,6 +606,21 @@ class EuropePMCClient:
                 failed.extend(key for key in batch if key not in found)
 
         return found, failed
+
+    def refresh_workspace_types(self, workspace: Workspace) -> None:
+        """Recheck stored papers even when a date or type filter excludes them."""
+        paths = workspace.saved_pmc_articles()
+        found, failed = self._lookup_ids(list(paths), "PMCID")
+        with workspace.batch_articles():
+            for pmcid, article in found.items():
+                for name in paths[pmcid]:
+                    workspace.refresh_types(
+                        name, "europepmc", article.publication_types
+                    )
+        if failed:
+            raise requests.RequestException(
+                f"Publication-type refresh failed for {len(failed)} papers"
+            )
 
     def get_by_doi(self, doi: str) -> EuropePMCArticle | None:
         """Fetch article metadata by DOI.
@@ -1445,6 +1464,7 @@ def fetch_europepmc(
     set_update_date: bool = True,
     *,
     checkpoint_pmcids: list[str] | None = None,
+    types: TypeSelection = NO_TYPE_FILTERS,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1540,7 +1560,9 @@ def fetch_europepmc(
             open_access_only=open_access_only,
             has_full_text=True,
         )
-    search_key = compute_config_hash({"query": query})
+    if pmcids is None:
+        query = types.steps("europepmc", query or "")[-1][1]
+    search_key = compute_config_hash({"query": query, **types.to_dict()})
     update_since = None
     if update and workspace and pmcids is None:
         update_since = workspace.get_update_since("europepmc", search_key)
@@ -1584,6 +1606,7 @@ def fetch_europepmc(
         "date_from": date_from,
         "date_to": date_to,
         "pmcids": checkpoint_pmcids if checkpoint_pmcids is not None else pmcids,
+        **types.to_dict(),
         "max_results": max_results,
         "open_access_only": open_access_only,
     }
@@ -1608,6 +1631,15 @@ def fetch_europepmc(
                     )
 
     client = EuropePMCClient()
+
+    if update and workspace and not keep_checkpoint:
+        try:
+            client.refresh_workspace_types(workspace)
+        except requests.RequestException as exc:
+            stats.update(
+                errors=1, search_error=str(exc), search_error_code=error_code(exc)
+            )
+            return stats
 
     # Get articles either by search or by PMCIDs. An empty list means
     # "fetch nothing", not "search everything": with no search terms the
@@ -1637,6 +1669,12 @@ def fetch_europepmc(
                 if pmcid not in failed_ids:
                     logger.error("PMCID not found in Europe PMC: %s", pmcid)
                 stats["errors"] += 1
+        if types:
+            articles, stats["type_filters_removed"] = types.select(
+                articles, lambda a: a.publication_types
+            )
+            if max_results:
+                articles = articles[:max_results]
         stats["articles_found"] = len(articles) + stats["skipped"]
     else:
         # Execute the filtered query used by the checkpoint.
@@ -1646,15 +1684,17 @@ def fetch_europepmc(
             logger.info("Query: %s", query)
 
         try:
-            articles = list(
-                client.iter_search(
-                    query,
-                    max_results=max_results + 1
-                    if workspace and max_results
-                    else max_results,
-                    raise_on_error=True,
+            articles = []
+            limit = max_results + 1 if workspace and max_results else max_results
+            for term in types.tiers("europepmc", query):
+                tier_limit = limit - len(articles) if limit else limit
+                articles.extend(
+                    client.iter_search(
+                        term, max_results=tier_limit, raise_on_error=True
+                    )
                 )
-            )
+                if limit and len(articles) >= limit:
+                    break
         except requests.RequestException as exc:
             stats["errors"] = 1
             stats["search_error"] = f"Europe PMC search failed: {exc}"
@@ -1787,6 +1827,7 @@ def fetch_europepmc(
                         search_id=search_id or "",
                         is_valid=is_valid,
                         filename=f"{article_pmcid}.xml",
+                        publication_types=article.publication_types,
                     )
                     if saved is None:
                         stats["duplicates_skipped"] += 1

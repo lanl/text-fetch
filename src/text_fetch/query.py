@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .publication_types import TypeSelection
+
 logger = logging.getLogger(__name__)
 
 # Type alias for supported source names
@@ -222,6 +224,15 @@ class SearchConfig:
     # Additional groups of alternative terms, combined with AND across groups.
     keyword_groups: list[list[str]] | dict[str, list[str]] = field(default_factory=list)
 
+    include_types: list[str] = field(default_factory=list)
+    exclude_types: list[str] = field(default_factory=list)
+    prefer_types: list[str] = field(default_factory=list)
+
+    @property
+    def type_selection(self) -> TypeSelection:
+        """Publication-type filters and preferences used by metadata searches."""
+        return TypeSelection.from_dict(vars(self))
+
     @classmethod
     def from_json(cls, path: str | Path) -> SearchConfig:
         """Load and validate config from JSON file.
@@ -287,7 +298,13 @@ class SearchConfig:
                 "keyword_groups must contain groups of nonempty keyword strings"
             )
 
+        try:
+            selection = TypeSelection.from_dict(data)
+        except ValueError as exc:
+            raise SearchConfigError(str(exc)) from exc
+
         return cls(
+            **selection.to_dict(),
             name=data.get("name"),
             description=data.get("description"),
             author=data.get("author"),
@@ -318,7 +335,7 @@ class SearchConfig:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = dict(self.type_selection.to_dict())
         if self.name:
             result["name"] = self.name
         if self.description:
@@ -411,7 +428,7 @@ class SearchConfig:
 
         return errors
 
-    def to_pubmed_query(self) -> str:
+    def to_pubmed_query(self, *, filter_types: bool = True) -> str:
         """Convert config to PubMed query syntax.
 
         Returns:
@@ -449,9 +466,10 @@ class SearchConfig:
         if self.date_range:
             parts.append(self.date_range.to_pubmed_filter())
 
-        return " AND ".join(parts)
+        query = " AND ".join(parts)
+        return self.type_selection.steps("pmc", query)[-1][1] if filter_types else query
 
-    def to_pubmed_query_by_category(self) -> str:
+    def to_pubmed_query_by_category(self, *, filter_types: bool = True) -> str:
         """Convert config to PubMed query with category grouping.
 
         This variant groups keywords by category with AND between categories.
@@ -490,7 +508,8 @@ class SearchConfig:
         if self.date_range:
             parts.append(self.date_range.to_pubmed_filter())
 
-        return " AND ".join(parts)
+        query = " AND ".join(parts)
+        return self.type_selection.steps("pmc", query)[-1][1] if filter_types else query
 
     def to_arxiv_query(self) -> str:
         """Convert config to arXiv query syntax.
@@ -545,7 +564,7 @@ class SearchConfig:
                 parts.append(terms[0] if len(terms) == 1 else f"({' OR '.join(terms)})")
         return parts
 
-    def to_europepmc_query(self) -> str:
+    def to_europepmc_query(self, *, filter_types: bool = True) -> str:
         """Convert config to Europe PMC Lucene query syntax.
 
         For multi-category searches (virus_keywords, disease_keywords, etc.),
@@ -580,7 +599,12 @@ class SearchConfig:
         # Full text required
         parts.append("HAS_FT:Y")
 
-        return " AND ".join(parts) if parts else "*"
+        query = " AND ".join(parts) if parts else "*"
+        return (
+            self.type_selection.steps("europepmc", query)[-1][1]
+            if filter_types
+            else query
+        )
 
     def result_limit(self, source: str) -> int:
         """Return the search limit for this source, with zero meaning unlimited."""

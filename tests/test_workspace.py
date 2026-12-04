@@ -1105,6 +1105,7 @@ class TestWorkspaceUpdateCLI:
         assert sorted(epmc.queries) == [
             "(alpha) AND FT_CDATE:[2025-06-03 TO *]",
             "(beta) AND FT_CDATE:[2025-06-13 TO *]",
+            "PMCID:(PMC1)",
         ]
         assert epmc.downloads == ["PMC1"]
 
@@ -1126,7 +1127,11 @@ class TestWorkspaceUpdateCLI:
 
         second = fetch_europepmc(**options, max_results=2)
         assert second["articles_found"] == 2
-        assert epmc.queries == ["(x) AND FT_CDATE:[2025-05-25 TO *]"] * 2
+        assert epmc.queries == [
+            "(x) AND FT_CDATE:[2025-05-25 TO *]",
+            "PMCID:(PMC1)",
+            "(x) AND FT_CDATE:[2025-05-25 TO *]",
+        ]
         assert epmc.downloads == ["PMC1", "PMC2"]
         assert ws.get_last_fetch_date("europepmc") > "2025-06-01"
 
