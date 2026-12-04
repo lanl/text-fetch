@@ -17,9 +17,14 @@ __all__ = [
 
 import json
 import logging
-from dataclasses import dataclass, field
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
+
+from .authors import AuthorMatcher, AuthorPolicy, normalize_orcid
+from .publication_types import TypeSelection
 
 logger = logging.getLogger(__name__)
 
@@ -130,36 +135,58 @@ class SourceOptions:
 
 @dataclass
 class DateRange:
-    """Date range for PubMed searches."""
+    """Inclusive dates in the search config's YYYY/MM/DD notation."""
 
-    start: str  # YYYY/MM/DD format
-    end: str  # YYYY/MM/DD format
-
-    def to_pubmed_filter(self) -> str:
-        """Convert to PubMed date filter syntax.
-
-        Returns:
-            PubMed date filter like "2020/01/01:2024/12/31[dp]"
-        """
-        return f"{self.start}:{self.end}[dp]"
+    start: str = ""
+    end: str = ""
 
     def validate(self) -> list[str]:
-        """Validate date range format.
-
-        Returns:
-            List of validation errors (empty if valid).
-        """
         errors = []
-        import re
-
-        date_pattern = r"^\d{4}/\d{2}/\d{2}$"
-        if not re.match(date_pattern, self.start):
-            errors.append(
-                f"Invalid start date format: {self.start} " "(expected YYYY/MM/DD)"
-            )
-        if not re.match(date_pattern, self.end):
-            errors.append(f"Invalid end date format: {self.end} (expected YYYY/MM/DD)")
+        for name, value in (("start", self.start), ("end", self.end)):
+            if value == "":
+                continue
+            try:
+                if not isinstance(value, str) or not re.fullmatch(
+                    r"[0-9]{4}/[0-9]{2}/[0-9]{2}", value
+                ):
+                    raise ValueError
+                date.fromisoformat(value.replace("/", "-"))
+            except ValueError:
+                errors.append(f"Invalid {name} date: {value!r} (expected YYYY/MM/DD)")
+        if not errors and self.start and self.end and self.start > self.end:
+            errors.append("The start date is later than the end date")
+        if not self.start and not self.end:
+            errors.append("Specify a start date or end date")
         return errors
+
+    @classmethod
+    def from_dict(cls, value: Any, name: str) -> DateRange | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict) or set(value) - {"start", "end"}:
+            raise SearchConfigError(f"{name} must be an object with start or end dates")
+        bounds = {
+            key: bound.replace("-", "/")
+            if isinstance(bound, str)
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", bound)
+            else bound
+            for key, bound in value.items()
+        }
+        dates = cls(**bounds)
+        if errors := dates.validate():
+            raise SearchConfigError(f"{name}: {', '.join(errors)}")
+        return dates
+
+    def to_dict(self) -> dict[str, str]:
+        return {k: v for k, v in (("start", self.start), ("end", self.end)) if v}
+
+    def to_pubmed_filter(self) -> str:
+        return f"{self.start or '1000/01/01'}:{self.end or '3000/12/31'}[dp]"
+
+    def to_arxiv_filter(self) -> str:
+        start = (self.start or "1000/01/01").replace("/", "")
+        end = (self.end or "3000/12/31").replace("/", "")
+        return f"submittedDate:[{start}0000 TO {end}2359]"
 
 
 @dataclass
@@ -222,6 +249,42 @@ class SearchConfig:
     # Additional groups of alternative terms, combined with AND across groups.
     keyword_groups: list[list[str]] | dict[str, list[str]] = field(default_factory=list)
 
+    include_types: list[str] = field(default_factory=list)
+    exclude_types: list[str] = field(default_factory=list)
+    prefer_types: list[str] = field(default_factory=list)
+
+    expansion_date_range: DateRange | None = None
+
+    orcid: str | None = None
+    author_disambiguation: AuthorPolicy | None = None
+
+    def author_matcher(self, source: str) -> AuthorMatcher | None:
+        """Return a matcher only where source metadata supports identity evidence."""
+        if self.author_disambiguation is None:
+            if self.orcid and source not in {"pmc", "europepmc"}:
+                raise SearchConfigError(f"ORCID search is unavailable for {source}")
+            return None
+        if source not in {"pmc", "europepmc", "osti"}:
+            raise SearchConfigError(
+                f"Author disambiguation is unavailable for {source}"
+            )
+        name = self.author
+        if source == "osti":
+            name = self.source_options.get(source, SourceOptions()).author or name
+        if not name or not isinstance(name, str) or not name.strip():
+            raise SearchConfigError("author_disambiguation requires an author name")
+        return AuthorMatcher(
+            name,
+            normalize_orcid(self.orcid) if self.orcid else None,
+            self.author_disambiguation,
+            source,
+        )
+
+    @property
+    def type_selection(self) -> TypeSelection:
+        """Publication-type filters and preferences used by metadata searches."""
+        return TypeSelection.from_dict(vars(self))
+
     @classmethod
     def from_json(cls, path: str | Path) -> SearchConfig:
         """Load and validate config from JSON file.
@@ -258,12 +321,10 @@ class SearchConfig:
         Returns:
             SearchConfig instance.
         """
-        # Parse date_range if present
-        date_range = None
-        if "date_range" in data:
-            dr = data["date_range"]
-            if isinstance(dr, dict) and "start" in dr and "end" in dr:
-                date_range = DateRange(start=dr["start"], end=dr["end"])
+        date_range = DateRange.from_dict(data.get("date_range"), "date_range")
+        expansion_dates = DateRange.from_dict(
+            data.get("expansion_date_range"), "expansion_date_range"
+        )
 
         # Parse source_options
         source_options: dict[str, SourceOptions] = {}
@@ -287,7 +348,21 @@ class SearchConfig:
                 "keyword_groups must contain groups of nonempty keyword strings"
             )
 
+        try:
+            selection = TypeSelection.from_dict(data)
+            orcid = normalize_orcid(data["orcid"]) if "orcid" in data else None
+            policy = (
+                AuthorPolicy.parse(data["author_disambiguation"])
+                if "author_disambiguation" in data
+                else None
+            )
+        except ValueError as exc:
+            raise SearchConfigError(str(exc)) from exc
+
         return cls(
+            **selection.to_dict(),
+            orcid=orcid,
+            author_disambiguation=policy,
             name=data.get("name"),
             description=data.get("description"),
             author=data.get("author"),
@@ -297,6 +372,7 @@ class SearchConfig:
             disease_keywords=data.get("disease_keywords", []),
             vaccine_keywords=data.get("vaccine_keywords", []),
             date_range=date_range,
+            expansion_date_range=expansion_dates,
             arxiv_categories=data.get("arxiv_categories", []),
             sources=data.get("sources", []),
             source_options=source_options,
@@ -318,7 +394,11 @@ class SearchConfig:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = dict(self.type_selection.to_dict())
+        if self.orcid:
+            result["orcid"] = self.orcid
+        if self.author_disambiguation is not None:
+            result["author_disambiguation"] = asdict(self.author_disambiguation)
         if self.name:
             result["name"] = self.name
         if self.description:
@@ -336,10 +416,9 @@ class SearchConfig:
         if self.vaccine_keywords:
             result["vaccine_keywords"] = self.vaccine_keywords
         if self.date_range:
-            result["date_range"] = {
-                "start": self.date_range.start,
-                "end": self.date_range.end,
-            }
+            result["date_range"] = self.date_range.to_dict()
+        if self.expansion_date_range:
+            result["expansion_date_range"] = self.expansion_date_range.to_dict()
         if self.arxiv_categories:
             result["arxiv_categories"] = self.arxiv_categories
         if self.sources:
@@ -399,7 +478,7 @@ class SearchConfig:
         has_author = bool(self.author)
         has_keywords = bool(self.all_keywords)
 
-        if not has_author and not has_keywords:
+        if not (has_author or has_keywords or self.orcid or self.date_range):
             errors.append(
                 "Config must specify at least one of: author, keywords, keyword_groups, "
                 "virus_keywords, disease_keywords, vaccine_keywords"
@@ -411,7 +490,16 @@ class SearchConfig:
 
         return errors
 
-    def to_pubmed_query(self) -> str:
+    def _pubmed_author_terms(self) -> list[str]:
+        terms = [f"{self.author}[au]"] if self.author else []
+        if self.orcid:
+            clause = f'"{normalize_orcid(self.orcid)}"[auid]'
+            if self.author_disambiguation and terms:
+                return [f"({terms[0]} OR {clause})"]
+            terms.append(clause)
+        return terms
+
+    def to_pubmed_query(self, *, filter_types: bool = True) -> str:
         """Convert config to PubMed query syntax.
 
         Returns:
@@ -429,11 +517,7 @@ class SearchConfig:
         if errors:
             raise SearchConfigError(f"Invalid config: {'; '.join(errors)}")
 
-        parts = []
-
-        # Author search
-        if self.author:
-            parts.append(f"{self.author}[au]")
+        parts = self._pubmed_author_terms()
 
         # Keyword searches (combine all keyword categories with OR)
         all_kw = self.all_keywords
@@ -449,9 +533,10 @@ class SearchConfig:
         if self.date_range:
             parts.append(self.date_range.to_pubmed_filter())
 
-        return " AND ".join(parts)
+        query = " AND ".join(parts)
+        return self.type_selection.steps("pmc", query)[-1][1] if filter_types else query
 
-    def to_pubmed_query_by_category(self) -> str:
+    def to_pubmed_query_by_category(self, *, filter_types: bool = True) -> str:
         """Convert config to PubMed query with category grouping.
 
         This variant groups keywords by category with AND between categories.
@@ -471,11 +556,7 @@ class SearchConfig:
         if errors:
             raise SearchConfigError(f"Invalid config: {'; '.join(errors)}")
 
-        parts = []
-
-        # Author search
-        if self.author:
-            parts.append(f"{self.author}[au]")
+        parts = self._pubmed_author_terms()
 
         # Group keywords by category
         for cat_keywords in self._all_keyword_groups:
@@ -490,7 +571,8 @@ class SearchConfig:
         if self.date_range:
             parts.append(self.date_range.to_pubmed_filter())
 
-        return " AND ".join(parts)
+        query = " AND ".join(parts)
+        return self.type_selection.steps("pmc", query)[-1][1] if filter_types else query
 
     def to_arxiv_query(self) -> str:
         """Convert config to arXiv query syntax.
@@ -513,17 +595,28 @@ class SearchConfig:
         has_keywords = bool(self.all_keywords)
         has_categories = bool(self.arxiv_categories)
 
-        if not has_author and not has_keywords and not has_categories:
+        if (
+            not has_author
+            and not has_keywords
+            and not has_categories
+            and not self.date_range
+        ):
             raise SearchConfigError(
                 "Config must specify at least one of: author, keywords, "
                 "or arxiv_categories for arXiv search"
             )
 
-        return build_query(
+        query = build_query(
             author=self.author,
             all_keywords=self.all_keywords if self.all_keywords else None,
             categories=self.arxiv_categories if self.arxiv_categories else None,
         )
+        if self.date_range:
+            if errors := self.date_range.validate():
+                raise SearchConfigError(", ".join(errors))
+            clause = self.date_range.to_arxiv_filter()
+            return f"({query}) AND {clause}" if query else clause
+        return query
 
     def _europepmc_terms(
         self,
@@ -545,7 +638,7 @@ class SearchConfig:
                 parts.append(terms[0] if len(terms) == 1 else f"({' OR '.join(terms)})")
         return parts
 
-    def to_europepmc_query(self) -> str:
+    def to_europepmc_query(self, *, filter_types: bool = True) -> str:
         """Convert config to Europe PMC Lucene query syntax.
 
         For multi-category searches (virus_keywords, disease_keywords, etc.),
@@ -563,6 +656,12 @@ class SearchConfig:
             'AUTH:"hlavacek ws" AND "modeling" AND OPEN_ACCESS:Y AND HAS_FT:Y'
         """
         parts = self._europepmc_terms()
+        if self.orcid:
+            clause = f'AUTHORID:"{normalize_orcid(self.orcid)}"'
+            if self.author_disambiguation and self.author:
+                parts[0] = f"({parts[0]} OR {clause})"
+            else:
+                parts.append(clause)
 
         # Date range
         if self.date_range:
@@ -580,7 +679,12 @@ class SearchConfig:
         # Full text required
         parts.append("HAS_FT:Y")
 
-        return " AND ".join(parts) if parts else "*"
+        query = " AND ".join(parts) if parts else "*"
+        return (
+            self.type_selection.steps("europepmc", query)[-1][1]
+            if filter_types
+            else query
+        )
 
     def result_limit(self, source: str) -> int:
         """Return the search limit for this source, with zero meaning unlimited."""
@@ -687,7 +791,7 @@ class SearchConfig:
             return None
         date_str = self.date_range.start if which == "start" else self.date_range.end
         # Convert YYYY/MM/DD to YYYY-MM-DD if needed
-        return date_str.replace("/", "-")
+        return date_str.replace("/", "-") or None
 
     def __str__(self) -> str:
         """Return human-readable description."""

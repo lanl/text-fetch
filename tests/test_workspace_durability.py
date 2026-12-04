@@ -306,6 +306,10 @@ def test_competing_batches_save_unique_articles_once(tmp_path: Path) -> None:
 def _serve_pmc_articles(requests_mock, monkeypatch, ids: list[str]) -> None:
     monkeypatch.setattr(RateLimiter, "wait", lambda self: None)
     requests_mock.get(
+        f"{NCBIClient.BASE_URL}/esummary.fcgi",
+        json={"result": {uid: {"pubtype": ["Journal Article"]} for uid in ids}},
+    )
+    requests_mock.get(
         f"{NCBIClient.BASE_URL}/esearch.fcgi",
         json={"esearchresult": {"count": str(len(ids)), "idlist": ids}},
     )

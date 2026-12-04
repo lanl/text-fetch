@@ -26,24 +26,65 @@ from ._common import (
     dry_run_result,
     expansion_preview,
     handle_tarball_creation,
+    orcid_option,
     output_location,
     preview_error,
+    search_dates,
     show_previews,
     source_result,
 )
+from ._publication_types import selected_types, type_options
 
 if TYPE_CHECKING:
     from click._termui_impl import ProgressBar
 
     from ..query import SearchConfig
+    from ..workspace import Workspace
 
 
 @click.command(name="fetch")
 @agent_command
+@type_options
+@orcid_option
+@click.option(
+    "--expansion-date-from",
+    help="Earliest publication date for linked papers (YYYY-MM-DD)",
+)
+@click.option(
+    "--expansion-date-to", help="Latest publication date for linked papers (YYYY-MM-DD)"
+)
+@click.option("--date-from", help="Earliest search date (YYYY-MM-DD)")
+@click.option("--date-to", help="Latest search date (YYYY-MM-DD)")
 @click.option(
     "--config-file",
     type=click.Path(exists=True),
     help="JSON search configuration file",
+)
+@click.option(
+    "--candidates",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Write metadata-only JSONL on a dry run.",
+)
+@click.option(
+    "--candidate-limit",
+    type=click.IntRange(min=1),
+    default=5000,
+    show_default=True,
+    help="Maximum search records to inspect per source for candidate export.",
+)
+@click.option(
+    "--rank-by",
+    help="Rank exported candidates by title and abstract similarity to this topic.",
+)
+@click.option(
+    "--rank-by-seed-links",
+    is_flag=True,
+    help="Order exported candidates by distinct direct seed links.",
+)
+@click.option(
+    "--from-candidates",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="Fetch just the source and ID pairs in a selected JSONL file.",
 )
 @click.option(
     "--from-tarball",
@@ -145,6 +186,14 @@ if TYPE_CHECKING:
 def unified_fetch_cmd(
     ctx: click.Context,
     config_file: str | None,
+    candidates: Path | None,
+    candidate_limit: int,
+    rank_by: str | None,
+    rank_by_seed_links: bool,
+    from_candidates: Path | None,
+    orcid: str | None,
+    date_from: str | None,
+    date_to: str | None,
     from_tarball: str | None,
     out: str,
     workspace: str | None,
@@ -154,12 +203,17 @@ def unified_fetch_cmd(
     sources: str | None,
     no_dedupe: bool,
     max_results: int | None,
+    include_types: tuple[str, ...],
+    exclude_types: tuple[str, ...],
+    prefer_types: tuple[str, ...],
     resume: bool,
     update: bool,
     expand_references: bool,
     expand_citations: bool,
     expand: bool,
     no_expand: bool,
+    expansion_date_from: str | None,
+    expansion_date_to: str | None,
     expansion_depth: int | None,
     max_expansion: int | None,
     dry_run: bool,
@@ -228,10 +282,93 @@ def unified_fetch_cmd(
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
 
+    if candidates and not dry_run:
+        raise click.UsageError("--candidates requires --dry-run")
+    if (
+        rank_by is not None or rank_by_seed_links or given(ctx, "candidate_limit")
+    ) and not candidates:
+        raise click.UsageError(
+            "--rank-by, --rank-by-seed-links and --candidate-limit require --candidates"
+        )
+    if rank_by is not None and rank_by_seed_links:
+        raise click.UsageError("Choose either --rank-by or --rank-by-seed-links")
+    if from_candidates:
+        forbidden = (
+            "config_file",
+            "orcid",
+            "include_types",
+            "exclude_types",
+            "prefer_types",
+            "from_tarball",
+            "from_plan",
+            "date_from",
+            "date_to",
+            "expansion_date_from",
+            "expansion_date_to",
+            "sources",
+            "max_results",
+            "expand",
+            "no_expand",
+            "expand_references",
+            "expand_citations",
+            "expansion_depth",
+            "max_expansion",
+            "update",
+            "no_dedupe",
+        )
+        conflicts = [name for name in forbidden if given(ctx, name)]
+        if conflicts:
+            flags = {
+                p.name: p.opts[0]
+                for p in ctx.command.params
+                if isinstance(p, click.Option)
+            }
+            raise click.UsageError(
+                "--from-candidates already selects exact papers; remove "
+                + ", ".join(flags[name] for name in conflicts)
+            )
+        if given(ctx, "candidate_limit"):
+            raise click.UsageError("--candidate-limit only limits source discovery")
+        if not dry_run:
+            require_online(offline)
+        from .candidates import from_candidates_file
+
+        return from_candidates_file(
+            ctx,
+            from_candidates,
+            candidates,
+            dry_run,
+            rank_by,
+            rank_by_seed_links,
+            Path(out),
+            workspace,
+            email,
+            api_key,
+            grobid_url,
+            resume,
+            tarball,
+            tarball_only,
+            tarball_name,
+            verbose,
+        )
     require_online(offline)
+    if candidates and (from_plan or update):
+        raise click.UsageError(
+            "--candidates exports a search; remove --from-plan and --update"
+        )
 
     # Handle --from-plan mode (different validation)
     if from_plan:
+        if include_types or exclude_types or prefer_types:
+            raise click.UsageError(
+                "A saved plan already fixes the selection of publication types"
+            )
+        if orcid:
+            raise click.UsageError("--orcid cannot be combined with --from-plan")
+        if any((date_from, date_to, expansion_date_from, expansion_date_to)):
+            raise click.UsageError(
+                "Dates must be supplied when creating the expansion plan"
+            )
         if dry_run:
             raise click.UsageError(
                 "--dry-run can't be used with --from-plan. The plan is shown "
@@ -255,7 +392,7 @@ def unified_fetch_cmd(
         )
 
     # Validate options for normal mode
-    if not config_file and not from_tarball:
+    if not config_file and not from_tarball and not orcid:
         raise click.UsageError(
             "Either --config-file, --from-tarball, or --from-plan is required"
         )
@@ -293,13 +430,24 @@ def unified_fetch_cmd(
             raise click.ClickException(f"Invalid config in tarball: {e}") from e
         if verbose:
             click.echo(f"Loaded config from tarball: {from_tarball}")
+    elif config_file is None:
+        search_config = SearchConfig(orcid=orcid)
+        config_source = "ORCID"
     else:
-        # config_file is not None here (validated above)
-        assert config_file is not None
         try:
             search_config = SearchConfig.from_json(config_file)
         except SearchConfigError as e:
             raise click.UsageError(f"Invalid config: {e}") from e
+
+    selected_types(include_types, exclude_types, prefer_types, search_config)
+    if orcid:
+        search_config.orcid = orcid
+    search_config.date_range = search_dates(
+        date_from, date_to, search_config.date_range
+    )
+    search_config.expansion_date_range = search_dates(
+        expansion_date_from, expansion_date_to, search_config.expansion_date_range
+    )
 
     # Override sources if specified
     if sources:
@@ -340,6 +488,73 @@ def unified_fetch_cmd(
     has_expansion = do_expand_refs or do_expand_cites
     expands = has_expansion and "europepmc" in effective_sources
 
+    if (expansion_date_from or expansion_date_to) and not expands:
+        raise click.UsageError(
+            "Expansion dates require a Europe PMC citation or reference expansion"
+        )
+
+    try:
+        for source in effective_sources:
+            search_config.author_matcher(source)
+    except SearchConfigError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    if candidates:
+        from ..candidates import discover
+        from .candidates import export_candidates
+
+        if (
+            config_source
+            and candidates.resolve() == Path(from_tarball or config_source).resolve()
+        ):
+            raise click.UsageError(
+                "--candidates must name a different file from the search input"
+            )
+        try:
+            existing_ws = None
+            if (
+                search_config.author_disambiguation
+                and workspace
+                and (Path(workspace) / Workspace.META_DIR).is_dir()
+            ):
+                existing_ws = Workspace.load(workspace)
+            expansion_counts: dict[str, int] = {}
+            type_counts: dict[str, dict[str, int]] = {}
+            rows, capped = discover(
+                search_config,
+                candidate_limit,
+                resolved_email,
+                resolved_api_key,
+                existing_ws,
+                expansion_counts=expansion_counts,
+                type_counts=type_counts,
+            )
+            candidate_result = export_candidates(
+                candidates, rows, rank_by, rank_by_seed_links, search_config
+            )
+        except (
+            requests.RequestException,
+            NCBIError,
+            ElementTree.ParseError,
+            OSError,
+            ValueError,
+        ) as exc:
+            raise click.ClickException(str(exc)) from exc
+        candidate_result.update(
+            {"candidate_limit_per_source": candidate_limit, "truncated_sources": capped}
+        )
+        if type_counts:
+            candidate_result["type_filters_removed"] = type_counts
+        if expands and search_config.expansion_date_range:
+            candidate_result["expansion"] = {
+                "date_range": search_config.expansion_date_range.to_dict(),
+                "excluded_by_date": expansion_counts.get("excluded_by_date", 0),
+                "unknown_publication_date": expansion_counts.get(
+                    "unknown_publication_date", 0
+                ),
+            }
+        return candidate_result
+
     # PMC and Europe PMC both download full text from NCBI
     if {"pmc", "europepmc"} & set(effective_sources) and not resolved_email:
         raise click.UsageError(
@@ -353,7 +568,11 @@ def unified_fetch_cmd(
         uncapped = []
         if not given(ctx, "max_results"):
             uncapped += [s for s, cap in caps["max_results"].items() if cap is None]
-        if expands and caps["max_expansion"] is None and not given(ctx, "max_expansion"):
+        if (
+            expands
+            and caps["max_expansion"] is None
+            and not given(ctx, "max_expansion")
+        ):
             uncapped.append("expansion")
         require_cap(ctx, uncapped, options=("--max-results", "--max-expansion"))
 
@@ -390,8 +609,7 @@ def unified_fetch_cmd(
         if do_expand_cites:
             exp_dirs.append("citations")
         click.echo(
-            f"Expansion: {' + '.join(exp_dirs)} "
-            f"(depth {search_config.expansion_depth})"
+            f"Expansion: {' + '.join(exp_dirs)} (depth {search_config.expansion_depth})"
         )
         max_exp_display = search_config.max_expansion or "all"
         click.echo(f"Max expansion: {max_exp_display}")
@@ -500,7 +718,15 @@ def unified_fetch_cmd(
                     )
                 else:
                     previews[source] = _preview_source(
-                        source, search_config, resolved_email, resolved_api_key
+                        source,
+                        search_config,
+                        resolved_email,
+                        resolved_api_key,
+                        **(
+                            {"workspace": ws}
+                            if ws and search_config.author_disambiguation
+                            else {}
+                        ),
                     )
                     if update:
                         previews[source]["notes"].append(UPDATE_NOTE)
@@ -651,7 +877,9 @@ def unified_fetch_cmd(
         "tarball": None,
     }
     failed_sources = [
-        s for s, st in source_results.items() if st.get("search_error") or st.get("error")
+        s
+        for s, st in source_results.items()
+        if st.get("search_error") or st.get("error")
     ]
     failed_message = f"Sources failed: {', '.join(failed_sources)}"
 
@@ -696,9 +924,7 @@ def unified_fetch_cmd(
     return result
 
 
-def _caps(
-    config: SearchConfig, sources: list[str], expands: bool
-) -> dict[str, Any]:
+def _caps(config: SearchConfig, sources: list[str], expands: bool) -> dict[str, Any]:
     """The caps a fetch runs with, None meaning no cap."""
     return {
         "max_results": {s: config.result_limit(s) or None for s in sources},
@@ -707,11 +933,18 @@ def _caps(
 
 
 def _preview_source(
-    source: str, config: SearchConfig, email: str | None, api_key: str | None
+    source: str,
+    config: SearchConfig,
+    email: str | None,
+    api_key: str | None,
+    *,
+    workspace: Workspace | None = None,
 ) -> dict[str, Any]:
     from ..preview import preview_source
 
-    return preview_source(source, config, email=email, api_key=api_key)
+    return preview_source(
+        source, config, email=email, api_key=api_key, workspace=workspace
+    )
 
 
 def _display_dry_run_report(
@@ -807,9 +1040,7 @@ def _display_dry_run_report(
     already_listed = pmcid_lookup.get("already_listed", 0)
     if already_listed > 0:
         click.echo(f"  Same PMCID as a seed or another paper: {already_listed:,}")
-    click.echo(
-        "  Without a PMCID (skipped): " f"{pmcid_lookup.get('without_pmcid', 0):,}"
-    )
+    click.echo(f"  Without a PMCID (skipped): {pmcid_lookup.get('without_pmcid', 0):,}")
     pmid_lookup_failed = pmcid_lookup.get("lookup_failed", 0)
     if pmid_lookup_failed > 0:
         click.echo(

@@ -32,8 +32,10 @@ def biorxiv(ctx: click.Context) -> None:
 
 @biorxiv.command(name="fetch")
 @agent_command
-@click.option("--start-date", help="Start date (YYYY-MM-DD)")
-@click.option("--end-date", help="End date (YYYY-MM-DD)")
+@click.option(
+    "--date-from", "--start-date", "start_date", help="Start date (YYYY-MM-DD)"
+)
+@click.option("--date-to", "--end-date", "end_date", help="End date (YYYY-MM-DD)")
 @click.option("--days", type=int, help="Recent N days (alternative to date range)")
 @click.option("--category", help="bioRxiv category filter (use underscore for spaces)")
 @click.option("--doi", multiple=True, help="Specific DOIs to fetch")
@@ -260,8 +262,6 @@ def biorxiv_fetch(
         )
     elif tarball:
         click.echo(
-            "Note: Use 'text-fetch workspace build' to create tarball " "from workspace"
+            "Note: Use 'text-fetch workspace build' to create tarball from workspace"
         )
-    return fetch_result(
-        "biorxiv", stats, caps, output_location(out, ws), tarball_info
-    )
+    return fetch_result("biorxiv", stats, caps, output_location(out, ws), tarball_info)

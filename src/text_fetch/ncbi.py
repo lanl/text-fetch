@@ -17,6 +17,7 @@ import contextlib
 import logging
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from io import StringIO
 from typing import Any
 
@@ -410,11 +411,40 @@ class NCBIClient:
             )
         return list(selected), total
 
-    def summarize_pubmed(self, pmids: list[str]) -> list[dict[str, str | None]]:
+    def pubmed_records(self, pmids: list[str]) -> Iterator[ET.Element]:
+        """Yield each requested PMID's PubMed metadata in the given order."""
+        for start in range(0, len(pmids), 100):
+            batch = pmids[start : start + 100]
+            body = self._request_xml(
+                "efetch.fcgi",
+                {
+                    "db": "pubmed",
+                    "id": ",".join(batch),
+                    "retmode": "xml",
+                },
+            )
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise NCBIRequestError(f"Invalid PubMed metadata: {exc}") from exc
+            records = {
+                item.findtext("./MedlineCitation/PMID")
+                or item.findtext("./BookDocument/PMID"): item
+                for item in root
+            }
+            for pmid in batch:
+                if pmid not in records:
+                    raise NCBIRequestError(f"PubMed metadata is missing PMID {pmid}")
+                yield records[pmid]
+
+    def summarize_pubmed(
+        self, pmids: list[str], *, require_complete: bool = False
+    ) -> list[dict[str, Any]]:
         """Title, date, DOI and PMCID of PubMed records, via ESummary.
 
         Records are returned in the order given; a PMID ESummary doesn't
-        return is left out.
+        return is left out. With `require_complete`, missing records, record
+        errors and unavailable publication-type fields raise NCBIRequestError.
 
         Raises:
             NCBIRequestError: If the request fails or the response isn't an
@@ -433,11 +463,23 @@ class NCBIClient:
         def text(value: Any) -> str | None:
             return value.strip() or None if isinstance(value, str) else None
 
-        records: list[dict[str, str | None]] = []
+        records: list[dict[str, Any]] = []
         for pmid in pmids:
             doc = result.get(pmid)
-            if not isinstance(doc, dict):
+            if not isinstance(doc, dict) or doc.get("error"):
+                if require_complete:
+                    raise NCBIRequestError(
+                        f"Missing or errored ESummary record for PMID {pmid}"
+                    )
                 continue
+            labels = doc.get("pubtype")
+            if require_complete and (
+                not isinstance(labels, list)
+                or not all(isinstance(v, str) for v in labels)
+            ):
+                raise NCBIRequestError(
+                    f"Missing publication types in ESummary record for PMID {pmid}"
+                )
             ids: dict[str, str] = {}
             for entry in doc.get("articleids") or []:
                 if isinstance(entry, dict) and isinstance(entry.get("value"), str):
@@ -452,12 +494,29 @@ class NCBIClient:
                 {
                     "pmid": pmid,
                     "title": text(doc.get("title")),
+                    "publication_types": doc.get("pubtype") or [],
                     "date": text(doc.get("sortpubdate")) or text(doc.get("pubdate")),
                     "doi": text(ids.get("doi")),
                     "pmcid": pmcid,
                 }
             )
         return records
+
+    def pmids_for_pmcids(self, pmcids: list[str]) -> dict[str, str]:
+        """Resolve saved PMC IDs to PubMed IDs for refreshing their metadata."""
+        from itertools import batched
+
+        pmids = {}
+        for batch in batched(pmcids, 100):
+            data = self._request(
+                "",
+                {"ids": ",".join(batch), "idtype": "pmcid", "format": "json"},
+                base_url=self.ID_CONVERTER_URL.rstrip("/"),
+            )
+            for record in data["records"]:
+                if record.get("pmcid") in batch and record.get("pmid"):
+                    pmids[record["pmcid"]] = str(record["pmid"])
+        return pmids
 
     def esearch_ids(
         self,

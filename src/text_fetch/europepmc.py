@@ -35,7 +35,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import requests
 
+from .authors import Author, AuthorMatcher, AuthorPaper, epmc_author
 from .common import RateLimiter, error_code, normalize_pmcid
+from .publication_types import NO_TYPE_FILTERS, TypeSelection, ordered_items
+from .query import DateRange
 
 if TYPE_CHECKING:
     from .workspace import Workspace
@@ -79,6 +82,8 @@ class EuropePMCArticle:
     first_publication_date: datetime | None
     is_open_access: bool
     has_full_text: bool
+    author_details: list[Author] = field(default_factory=list)
+    publication_types: list[str] = field(default_factory=list)
 
     @property
     def id_for_filename(self) -> str:
@@ -475,8 +480,14 @@ class EuropePMCClient:
             doi=item.get("doi"),
             title=item.get("title", ""),
             authors=authors,
+            author_details=[
+                epmc_author(a) for a in (item.get("authorList") or {}).get("author", [])
+            ],
             abstract=item.get("abstractText", ""),
-            journal=item.get("journalTitle", ""),
+            journal=item.get("journalTitle")
+            or (item.get("journalInfo") or {}).get("journal", {}).get("title", ""),
+            publication_types=(item.get("pubTypeList") or {}).get("pubType", [])
+            or [t.strip() for t in (item.get("pubType") or "").split(";") if t.strip()],
             pub_year=pub_year,
             first_publication_date=pub_date,
             is_open_access=item.get("isOpenAccess") == "Y",
@@ -602,6 +613,21 @@ class EuropePMCClient:
                 failed.extend(key for key in batch if key not in found)
 
         return found, failed
+
+    def refresh_workspace_types(self, workspace: Workspace) -> None:
+        """Recheck stored papers even when a date or type filter excludes them."""
+        paths = workspace.saved_pmc_articles()
+        found, failed = self._lookup_ids(list(paths), "PMCID")
+        with workspace.batch_articles():
+            for pmcid, article in found.items():
+                for name in paths[pmcid]:
+                    workspace.refresh_types(
+                        name, "europepmc", article.publication_types
+                    )
+        if failed:
+            raise requests.RequestException(
+                f"Publication-type refresh failed for {len(failed)} papers"
+            )
 
     def get_by_doi(self, doi: str) -> EuropePMCArticle | None:
         """Fetch article metadata by DOI.
@@ -1006,6 +1032,144 @@ def _article_to_dict(article: EuropePMCArticle) -> dict:
 # =============================================================================
 
 
+def _type_expansion_layer(
+    client: EuropePMCClient, papers: list[dict], types: TypeSelection, prior: set[str]
+) -> tuple[list[dict], dict[str, int], int]:
+    """Resolve type evidence before a breadth-first layer spends its budget."""
+    ids = [_get_best_id(paper) for paper in papers]
+    pmcids = [id_ for source, id_ in ids if source == "PMC" and id_]
+    pmids = [
+        id_
+        for source, id_ in ids
+        if source == "MED" and id_ and id_.isascii() and id_.isdecimal()
+    ]
+    pmc, failed_pmc = client._lookup_ids(pmcids, "PMCID")
+    med, failed_med = client._lookup_ids(pmids, "PMID")
+    if failed_pmc or failed_med:
+        raise requests.RequestException(
+            "Could not check publication types for all expansion candidates"
+        )
+    unique = []
+    for paper, (source, identifier) in zip(papers, ids, strict=True):
+        records = {"PMC": pmc, "MED": med}.get(source or "", {})
+        record = records.get(identifier or "")
+        if record:
+            paper["publication_types"] = record.publication_types
+            if record.pmcid:
+                paper["pmcid"] = record.pmcid
+        elif source == "PPR":
+            paper["publication_types"] = ["Preprint"]
+        keys = _get_identity_keys(paper)
+        if not keys.intersection(prior):
+            unique.append(paper)
+        prior.update(keys)
+    chosen, removed = types.select(
+        unique, lambda paper: paper.get("publication_types", [])
+    )
+    return chosen, removed, len(papers) - len(unique)
+
+
+class _ExpansionDates:
+    """Resolve publication dates at the precision needed for an inclusive interval."""
+
+    def __init__(self, dates: DateRange) -> None:
+        if errors := dates.validate():
+            raise ValueError(", ".join(errors))
+        self.start = (dates.start or "0001/01/01").replace("/", "-")
+        self.end = (dates.end or "9999/12/31").replace("/", "-")
+        self.resolved: dict[tuple[str, str], bool | None] = {}
+        self.excluded: list[tuple[set[str], bool]] = []
+        self.eligible_keys: set[str] = set()
+
+    def _classify(self, exact: Any, year: Any) -> bool | None:
+        """True inside, False outside, None when more precision is needed."""
+        if isinstance(exact, str):
+            try:
+                value = datetime.strptime(exact, "%Y-%m-%d").date().isoformat()
+                return self.start <= value <= self.end
+            except ValueError:
+                pass
+        year = str(year)
+        if len(year) != 4 or not year.isascii() or not year.isdecimal():
+            return None
+        first, last = year + "-01-01", year + "-12-31"
+        if first > self.end or last < self.start:
+            return False
+        if self.start <= first and last <= self.end:
+            return True
+        return None
+
+    def filter(
+        self, client: EuropePMCClient, papers: list[dict], seen: set[str]
+    ) -> tuple[list[dict], bool]:
+        """Resolve only missing/ambiguous dates and retain partial lookup successes."""
+        pending: dict[str, set[str]] = {"PMC": set(), "MED": set()}
+        states = []
+        for paper in papers:
+            keys = _get_identity_keys(paper)
+            status = self._classify(
+                paper.get("firstPublicationDate") or paper.get("publicationDate"),
+                paper.get("pubYear") or paper.get("year"),
+            )
+            source, identifier = _get_best_id(paper)
+            native_id = (source, identifier) if source and identifier else None
+            if (
+                keys
+                and not keys & seen
+                and status is None
+                and native_id
+                and native_id[0] in pending
+                and native_id not in self.resolved
+            ):
+                pending[native_id[0]].add(native_id[1])
+            states.append((keys, status, native_id))
+
+        failed = False
+        for source, ids in pending.items():
+            if not ids:
+                continue
+            found, failures = client._lookup_ids(
+                sorted(ids), "PMCID" if source == "PMC" else "PMID"
+            )
+            failed_ids = set(failures)
+            failed |= bool(failed_ids)
+            for identifier in ids - failed_ids:
+                article = found.get(identifier)
+                decision = None
+                if article:
+                    exact = article.first_publication_date
+                    decision = self._classify(
+                        exact.date().isoformat() if exact else None, article.pub_year
+                    )
+                self.resolved[source, identifier] = decision
+
+        kept = []
+        for paper, (keys, status, native_id) in zip(papers, states, strict=True):
+            if not keys or keys & seen:
+                kept.append(paper)
+                continue
+            if status is None and native_id:
+                status = self.resolved.get(native_id)
+            if status:
+                kept.append(paper)
+                self.eligible_keys.update(keys)
+            else:
+                self.excluded.append((keys, status is None))
+        return kept, failed
+
+    def statistics(self) -> dict[str, int]:
+        """Count each discoverable excluded paper once across citation lists."""
+        counted = set(self.eligible_keys)
+        excluded = unknown = 0
+        # Prefer a known out-of-range date over an undated duplicate.
+        for keys, undated in sorted(self.excluded, key=lambda item: item[1]):
+            if not keys & counted:
+                excluded += 1
+                unknown += undated
+            counted.update(keys)
+        return {"excluded_by_date": excluded, "unknown_publication_date": unknown}
+
+
 def expand_papers(
     client: EuropePMCClient,
     seeds: list[EuropePMCArticle],
@@ -1014,6 +1178,10 @@ def expand_papers(
     depth: int = 1,
     max_expansion: int | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    *,
+    types: TypeSelection = NO_TYPE_FILTERS,
+    collect_seed_links: bool = False,
+    expansion_date_range: DateRange | None = None,
 ) -> ExpansionResult:
     """Expand seed papers by following citation relationships.
 
@@ -1027,7 +1195,10 @@ def expand_papers(
         expand_citations: If True, follow citations (papers citing seeds).
         depth: Number of expansion hops (1 = direct only).
         max_expansion: Optional cap on total expanded papers.
+        expansion_date_range: Optional inclusive publication dates for linked papers.
         progress_callback: Optional callback(stage, current, total).
+        collect_seed_links: Count distinct seeds directly linked to each expanded
+            paper, inspecting the remaining seeds even after filling the cap.
 
     Returns:
         ExpansionResult with expanded papers and metadata.
@@ -1035,12 +1206,16 @@ def expand_papers(
     from collections import deque
 
     # Track configuration
-    config = {
+    config: dict[str, Any] = {
         "expand_references": expand_references,
         "expand_citations": expand_citations,
         "depth": depth,
         "max_expansion": max_expansion,
     }
+
+    dates = _ExpansionDates(expansion_date_range) if expansion_date_range else None
+    if expansion_date_range:
+        config["expansion_date_range"] = expansion_date_range.to_dict()
 
     # Initialize tracking
     seen_keys: set[str] = set()
@@ -1092,6 +1267,8 @@ def expand_papers(
 
     # BFS expansion
     expanded_papers: dict[int, list[dict]] = {}
+    # Identifiers for one expanded paper point to the same set of direct seeds.
+    seed_links: dict[str, set[tuple[str, str]]] = {}
     total_refs_found = 0
     total_cites_found = 0
     duplicates_skipped = 0
@@ -1122,7 +1299,39 @@ def expand_papers(
     processed_at_depth: dict[int, int] = {0: 0}
     total_seeds = len(seeds)
 
-    while queue:
+    # Ranking applies within a hop across all seed and link directions. Collect
+    # only that frontier before choosing which papers can be fetched or expanded.
+    pending_layer: list[dict] = []
+    typed_identities = seen_keys.copy() if types else set()
+    filtered_counts: dict[str, int] = {}
+    while queue or pending_layer:
+        if not queue:
+            eligible, removed, duplicates = _type_expansion_layer(
+                client, pending_layer, types, typed_identities
+            )
+            duplicates_skipped += duplicates
+            for group, n in removed.items():
+                filtered_counts[group] = filtered_counts.get(group, 0) + n
+            level = pending_layer[0]["_expansion_depth"]
+            pending_layer.clear()
+            if max_expansion:
+                available = max_expansion - sum(
+                    len(items) for items in expanded_papers.values()
+                )
+                if len(eligible) > available:
+                    max_reached = True
+                    left_out += len(eligible) - available
+                    eligible = eligible[:available]
+            expanded_papers[level].extend(eligible)
+            if level < depth:
+                if (
+                    max_expansion
+                    and sum(map(len, expanded_papers.values())) >= max_expansion
+                ):
+                    max_reached = True
+                    break
+                queue.extend((row, level) for row in eligible if _get_best_id(row)[0])
+            continue
         paper, current_depth = queue.popleft()
 
         # Don't expand beyond max depth
@@ -1131,7 +1340,13 @@ def expand_papers(
 
         # Check max_expansion limit
         total_expanded = sum(len(p) for p in expanded_papers.values())
-        if max_expansion and total_expanded >= max_expansion:
+        count_links = collect_seed_links and current_depth == 0
+        if (
+            not types
+            and max_expansion
+            and total_expanded >= max_expansion
+            and not count_links
+        ):
             max_reached = True
             break
 
@@ -1158,7 +1373,12 @@ def expand_papers(
             # If the other direction filled the budget, fetch at most one row
             # to retain coverage for this seed. The list never gets fetched twice.
             total_so_far = sum(len(p) for p in expanded_papers.values())
-            coverage_only = bool(max_expansion and total_so_far >= max_expansion)
+            coverage_only = bool(
+                not types
+                and max_expansion
+                and total_so_far >= max_expansion
+                and not count_links
+            )
             if coverage_only and current_depth:
                 max_reached = True
                 break
@@ -1186,16 +1406,25 @@ def expand_papers(
 
                 if related:
                     covered.add(direction)
+                received = len(related)
+                if dates:
+                    related, dates_failed = dates.filter(client, related, seen_keys)
+                    if dates_failed:
+                        id_issues["lookup_failed"].append(
+                            f"{source}/{identifier}: publication date"
+                        )
+                        if paper.get("_seed_pmcid"):
+                            id_issues["retry_seeds"].append(paper["_seed_pmcid"])
                 if coverage_only:
-                    if related:
+                    if received:
                         max_reached = True
                         left_out += count_left_out(related)
                     break
 
                 if direction == "citations":
-                    total_cites_found += len(related)
+                    total_cites_found += received
                 else:
-                    total_refs_found += len(related)
+                    total_refs_found += received
 
                 for index, related_paper in enumerate(related):
                     identity_keys = _get_identity_keys(related_paper)
@@ -1206,23 +1435,42 @@ def expand_papers(
                     # means the paper is a seed or was already found; its
                     # other identifiers now name the same paper too
                     if identity_keys & seen_keys:
+                        if count_links:
+                            for key in identity_keys:
+                                if key in seed_links:
+                                    links = seed_links[key]
+                                    links.add((source, identifier))
+                                    for alias in identity_keys:
+                                        seed_links[alias] = links
+                                    break
                         seen_keys |= identity_keys
                         duplicates_skipped += 1
                         continue
 
                     # Check max_expansion
                     total_so_far = sum(len(p) for p in expanded_papers.values())
-                    if max_expansion and total_so_far >= max_expansion:
+                    if not types and max_expansion and total_so_far >= max_expansion:
                         max_reached = True
+                        if count_links:
+                            left_out += count_left_out([related_paper])
+                            continue
                         left_out += count_left_out(related[index:])
                         break
 
                     seen_keys |= identity_keys
 
+                    if count_links:
+                        links = {(source, identifier)}
+                        for key in identity_keys:
+                            seed_links[key] = links
+
                     # Add paper type annotation
                     related_paper["_expansion_type"] = direction
                     related_paper["_expansion_depth"] = next_depth
                     related_paper["_seed_pmcid"] = paper.get("_seed_pmcid")
+                    if types:
+                        pending_layer.append(related_paper)
+                        continue
                     expanded_papers[next_depth].append(related_paper)
 
                     # Queue for further expansion if we have a usable ID
@@ -1246,6 +1494,14 @@ def expand_papers(
             seeds_with_references += "references" in covered
             seeds_with_both += len(covered) == 2
             seeds_with_neither += not covered
+
+    if collect_seed_links:
+        for papers in expanded_papers.values():
+            for item in papers:
+                item["seed_links"] = max(
+                    (len(seed_links.get(key, ())) for key in _get_identity_keys(item)),
+                    default=0,
+                )
 
     # Build layers summary
     layers: list[dict[str, Any]] = [{"depth": 0, "type": "seed", "count": len(seeds)}]
@@ -1286,6 +1542,8 @@ def expand_papers(
             "lookup_failed": len(id_issues["lookup_failed"]),
             "max_reached": max_reached,
             "truncated_by_max": left_out,
+            **({"type_filters_removed": filtered_counts} if filtered_counts else {}),
+            **(dates.statistics() if dates else {}),
         },
         id_issues=id_issues,
         layers=layers,
@@ -1445,6 +1703,8 @@ def fetch_europepmc(
     set_update_date: bool = True,
     *,
     checkpoint_pmcids: list[str] | None = None,
+    types: TypeSelection = NO_TYPE_FILTERS,
+    author_matcher: AuthorMatcher | None = None,
 ) -> dict[str, Any]:
     """Fetch Europe PMC articles and save as JATS.
 
@@ -1540,7 +1800,15 @@ def fetch_europepmc(
             open_access_only=open_access_only,
             has_full_text=True,
         )
-    search_key = compute_config_hash({"query": query})
+    if pmcids is None:
+        query = types.steps("europepmc", query or "")[-1][1]
+    search_key = compute_config_hash(
+        {
+            "query": query,
+            **types.to_dict(),
+            **({"author_profile": author_matcher.key} if author_matcher else {}),
+        }
+    )
     update_since = None
     if update and workspace and pmcids is None:
         update_since = workspace.get_update_since("europepmc", search_key)
@@ -1579,11 +1847,13 @@ def fetch_europepmc(
     # Build config for checkpoint
     fetch_config = {
         "query": query,
+        **({"author_profile": author_matcher.key} if author_matcher else {}),
         "author": author,
         "keywords": keywords,
         "date_from": date_from,
         "date_to": date_to,
         "pmcids": checkpoint_pmcids if checkpoint_pmcids is not None else pmcids,
+        **types.to_dict(),
         "max_results": max_results,
         "open_access_only": open_access_only,
     }
@@ -1609,6 +1879,15 @@ def fetch_europepmc(
 
     client = EuropePMCClient()
 
+    if update and workspace and not keep_checkpoint:
+        try:
+            client.refresh_workspace_types(workspace)
+        except requests.RequestException as exc:
+            stats.update(
+                errors=1, search_error=str(exc), search_error_code=error_code(exc)
+            )
+            return stats
+
     # Get articles either by search or by PMCIDs. An empty list means
     # "fetch nothing", not "search everything": with no search terms the
     # query would match all of Europe PMC's open-access full text.
@@ -1625,12 +1904,12 @@ def fetch_europepmc(
         unique = list(dict.fromkeys(requested))
         duplicate_ids = len(requested) - len(unique)
         stats["ids_matched"] = len(unique)
-        requested = unique[: max_results or None]
+        requested = unique if types else unique[: max_results or None]
         stats["ids_selected"] = len(requested)
 
         # A saved plan already knows these IDs. Skip completed papers before
         # their metadata lookup, including when the metadata service is down.
-        if keep_checkpoint and checkpoint is not None:
+        if keep_checkpoint and checkpoint is not None and not types:
             remaining = [i for i in requested if not checkpoint.should_skip(i)]
             stats["skipped"] = len(requested) - len(remaining)
             requested = remaining
@@ -1644,6 +1923,13 @@ def fetch_europepmc(
                 if pmcid not in failed_ids:
                     logger.error("PMCID not found in Europe PMC: %s", pmcid)
                 stats["errors"] += 1
+        if types:
+            articles, stats["type_filters_removed"] = types.select(
+                articles, lambda a: a.publication_types
+            )
+            stats["ids_matched"] = len(articles)
+            articles = articles[: max_results or None]
+            stats["ids_selected"] = len(articles)
         stats["articles_found"] = len(articles) + stats["skipped"]
     else:
         # Execute the filtered query used by the checkpoint.
@@ -1653,14 +1939,13 @@ def fetch_europepmc(
             logger.info("Query: %s", query)
 
         try:
-            articles = list(
-                client.iter_search(
-                    query,
-                    max_results=max_results + 1
-                    if workspace and max_results
-                    else max_results,
-                    raise_on_error=True,
-                )
+            limit = max_results + 1 if workspace and max_results else max_results
+            articles = ordered_items(
+                types.tiers("europepmc", query),
+                limit,
+                lambda term, cap: client.iter_search(
+                    term, max_results=cap, raise_on_error=True
+                ),
             )
         except requests.RequestException as exc:
             stats["errors"] = 1
@@ -1671,6 +1956,13 @@ def fetch_europepmc(
         limited = trim_search_results(articles, max_results)
         set_update_date = set_update_date and not limited
         stats["articles_found"] = len(articles)
+
+    if author_matcher:
+        rows = author_matcher.select(
+            (AuthorPaper.from_epmc(a) for a in articles), workspace, save=True
+        )
+        stats["author_matches"] = rows
+        articles = [a for a, row in zip(articles, rows, strict=True) if row["accepted"]]
 
     if verbose:
         logger.info("Found %d articles", len(articles))
@@ -1795,6 +2087,7 @@ def fetch_europepmc(
                         search_id=search_id or "",
                         is_valid=is_valid,
                         filename=f"{article_pmcid}.xml",
+                        publication_types=article.publication_types,
                     )
                     if saved is None:
                         stats["duplicates_skipped"] += 1

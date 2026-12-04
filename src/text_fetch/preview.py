@@ -29,8 +29,18 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from .publication_types import (
+    NO_TYPE_FILTERS,
+    TypeSelection,
+    ordered_items,
+    ranked_page,
+    type_metadata,
+)
+
 if TYPE_CHECKING:
+    from .authors import AuthorMatcher
     from .query import SearchConfig
+    from .workspace import Workspace
 
 SAMPLE_SIZE = 10
 
@@ -64,7 +74,7 @@ def _preview(
     query: Any,
     matched: int | None,
     max_results: int | None,
-    samples: list[dict[str, str | None]],
+    samples: list[dict[str, Any]],
     *,
     estimate: bool = False,
     window: int | None = None,
@@ -119,6 +129,7 @@ def preview_pmc(
     api_key: str | None = None,
     max_results: int | None = 0,
     sample_size: int = SAMPLE_SIZE,
+    types: TypeSelection = NO_TYPE_FILTERS,
 ) -> dict[str, Any]:
     """Preview a PubMed search for PMC full text.
 
@@ -128,8 +139,21 @@ def preview_pmc(
     from .ncbi import NCBIClient
 
     with NCBIClient(email=email, api_key=api_key) as client:
-        page = client.esearch(query, max_results=sample_size)
-        records = client.summarize_pubmed(page["idlist"][:sample_size])
+
+        def page(term: str, size: int) -> tuple[list[str], int]:
+            result = client.esearch(term, max_results=size)
+            return result["idlist"][:size], result["count"]
+
+        def count(term: str) -> int:
+            return int(client.esearch(term, max_results=0)["count"])
+
+        steps = types.steps("pmc", query)
+        filtered = steps[-1][1]
+        pmids, total = ranked_page(
+            types.tiers("pmc", filtered), sample_size, page, count
+        )
+        records = client.summarize_pubmed(pmids, require_complete=True)
+        removed = types.counts(steps, count, total)
     samples = [
         sample(
             str(r["pmcid"] or f"PMID{r['pmid']}"),
@@ -139,19 +163,24 @@ def preview_pmc(
             pmid=r["pmid"],
             date=r["date"],
         )
+        | type_metadata({"pmc": r.get("publication_types", [])})
         for r in records
     ]
-    return _preview(
+    preview = _preview(
         "pmc",
-        query,
-        page["count"],
+        filtered,
+        total,
         max_results,
         samples,
         notes=["Only the selected papers with PMC full text are downloaded."],
     )
 
+    if removed:
+        preview["type_filters_removed"] = removed
+    return preview
 
-def europepmc_sample(article: Any) -> dict[str, str | None]:
+
+def europepmc_sample(article: Any) -> dict[str, Any]:
     """A sample paper from a Europe PMC search result."""
     return sample(
         article.id_for_filename,
@@ -160,7 +189,7 @@ def europepmc_sample(article: Any) -> dict[str, str | None]:
         pmcid=article.pmcid,
         pmid=article.pmid,
         date=article.first_publication_date or article.pub_year,
-    )
+    ) | type_metadata({"europepmc": article.publication_types})
 
 
 def preview_expansion_seeds(
@@ -174,7 +203,7 @@ def preview_expansion_seeds(
     samples = seed_stats.get("samples")
     if not isinstance(matched, int) or not isinstance(samples, list):
         return None
-    return _preview(
+    preview = _preview(
         "europepmc",
         seed_stats.get("query"),
         matched,
@@ -183,6 +212,10 @@ def preview_expansion_seeds(
         notes=["Only the selected papers with a PMC ID are downloaded."],
     )
 
+    if seed_stats.get("type_filters_removed"):
+        preview["type_filters_removed"] = seed_stats["type_filters_removed"]
+    return preview
+
 
 def preview_europepmc(
     query: str | None = None,
@@ -190,6 +223,7 @@ def preview_europepmc(
     pmcids: list[str] | None = None,
     max_results: int | None = 0,
     sample_size: int = SAMPLE_SIZE,
+    types: TypeSelection = NO_TYPE_FILTERS,
 ) -> dict[str, Any]:
     """Preview a Europe PMC search, or a list of PMC IDs.
 
@@ -206,43 +240,80 @@ def preview_europepmc(
                 valid.append(normalize_pmcid(pmcid))
             except ValueError:
                 continue
-        return preview_id_list(
-            "europepmc",
-            valid,
-            "pmcid",
-            max_results=max_results,
-            sample_size=sample_size,
+        if not types:
+            return preview_id_list(
+                "europepmc",
+                valid,
+                "pmcid",
+                max_results=max_results,
+                sample_size=sample_size,
+            )
+        import requests
+
+        ids = list(dict.fromkeys(valid))
+        found, failed = EuropePMCClient()._lookup_ids(ids, "PMCID")
+        if failed:
+            raise requests.RequestException(
+                "Could not check publication types for all requested IDs"
+            )
+        articles, removed = types.select(
+            (found[id_] for id_ in ids if id_ in found), lambda a: a.publication_types
         )
+        result = _preview(
+            "europepmc",
+            None,
+            len(articles),
+            max_results,
+            [
+                europepmc_sample(a)
+                for a in articles[: min(sample_size, max_results or sample_size)]
+            ],
+        )
+        result["type_filters_removed"] = removed
+        return result
 
     client = EuropePMCClient()
-    try:
-        articles, _, total = client.search(
-            query or "", page_size=sample_size, result_type="lite", raise_on_error=True
-        )
-    except _PartialSearchPage as exc:
-        articles, _, total = exc.page
+
+    def page(term: str, size: int) -> tuple[list[Any], int]:
+        try:
+            hits, _, hits_total = client.search(
+                term, page_size=size, result_type="core", raise_on_error=True
+            )
+        except _PartialSearchPage as exc:
+            hits, _, hits_total = exc.page
+        return hits[:size], hits_total
+
+    def count(term: str) -> int:
+        return page(term, 1)[1]
+
+    steps = types.steps("europepmc", query or "")
+    filtered = steps[-1][1]
+    articles, total = ranked_page(
+        types.tiers("europepmc", filtered), sample_size, page, count
+    )
+    removed = types.counts(steps, count, total)
     samples = [europepmc_sample(a) for a in articles[:sample_size]]
-    return _preview(
+    preview = _preview(
         "europepmc",
-        query,
+        filtered,
         total,
         max_results,
         samples,
         notes=["Only the selected papers with a PMC ID are downloaded."],
     )
 
+    if removed:
+        preview["type_filters_removed"] = removed
+    return preview
+
 
 def preprint_dates(
     start_date: str | None, end_date: str | None, days: int | None
 ) -> tuple[str, str]:
     """The posting-date interval a bioRxiv or medRxiv listing covers."""
-    from .biorxiv import _recent_dates
+    from .biorxiv import listing_dates
 
-    if start_date and not end_date and not days:
-        end_date = datetime.now().strftime("%Y-%m-%d")
-    if days or not start_date or not end_date:
-        return _recent_dates(days or 30)
-    return start_date, end_date
+    return listing_dates(start_date, end_date, days)
 
 
 def preview_preprints(
@@ -394,6 +465,7 @@ def preview_osti(
     osti_ids: list[str] | None = None,
     max_results: int | None = 100,
     sample_size: int = SAMPLE_SIZE,
+    types: TypeSelection = NO_TYPE_FILTERS,
 ) -> dict[str, Any]:
     """Preview an OSTI.GOV search for records with full text, or a list of IDs.
 
@@ -407,10 +479,18 @@ def preview_osti(
         return preview_id_list("osti", osti_ids)
     client = OstiClient()
     params = client.search_params(query, author, product_types, date_from, date_to)
-    records, total = client._search_page(params, 1, sample_size)
+    if types:
+        records, removed = types.select(
+            client.iter_search(query, author, product_types, date_from, date_to),
+            lambda r: [r.product_type],
+        )
+        total = len(records)
+    else:
+        raw, total = client._search_page(params, 1, sample_size)
+        records = [client.parse_record(row) for row in raw]
+        removed = {}
     samples = []
-    for raw in records[:sample_size]:
-        record = client.parse_record(raw)
+    for record in records[:sample_size]:
         samples.append(
             sample(
                 record.osti_id,
@@ -418,8 +498,104 @@ def preview_osti(
                 doi=record.doi,
                 date=record.publication_date,
             )
+            | type_metadata(
+                {"osti": [record.product_type] if record.product_type else []}
+            )
         )
-    return _preview("osti", params, total, max_results, samples)
+    result = _preview("osti", params, total, max_results, samples)
+    if removed:
+        result["type_filters_removed"] = removed
+    return result
+
+
+def preview_author_matches(
+    source: str,
+    config: SearchConfig,
+    matcher: AuthorMatcher,
+    *,
+    email: str | None = None,
+    api_key: str | None = None,
+    workspace: Workspace | None = None,
+    max_results: int | None = None,
+    sample_size: int = SAMPLE_SIZE,
+) -> dict[str, Any]:
+    """Read metadata up to the request's cap and report every author decision."""
+    from .authors import AuthorPaper
+    from .europepmc import EuropePMCClient
+    from .ncbi import NCBIClient
+    from .osti import OstiClient
+
+    limit = config.result_limit(source) if max_results is None else max_results
+    types = config.type_selection
+    query: Any
+    if source == "pmc":
+        if not email:
+            raise ValueError("NCBI email required for the pmc source")
+        steps = types.steps(source, config.to_pubmed_query(filter_types=False))
+        query = steps[-1][1]
+        with NCBIClient(email=email, api_key=api_key) as client:
+
+            def pubmed_count(term: str) -> int:
+                return int(client.esearch(term, max_results=0)["count"])
+
+            pmids, total = ranked_page(
+                types.tiers(source, query), limit, client.search_pubmed, pubmed_count
+            )
+            removed = types.counts(steps, pubmed_count, total)
+            papers = [AuthorPaper.from_pubmed(n) for n in client.pubmed_records(pmids)]
+    elif source == "europepmc":
+        steps = types.steps(source, config.to_europepmc_query(filter_types=False))
+        query = steps[-1][1]
+        client_epmc = EuropePMCClient()
+
+        def epmc_count(term: str) -> int:
+            return client_epmc.search(
+                term, page_size=1, result_type="lite", raise_on_error=True
+            )[2]
+
+        total = epmc_count(query)
+        removed = types.counts(steps, epmc_count, total)
+        records = ordered_items(
+            types.tiers(source, query),
+            limit or None,
+            lambda term, cap: client_epmc.iter_search(
+                term, max_results=cap, raise_on_error=True
+            ),
+        )
+        papers = [AuthorPaper.from_epmc(a) for a in records]
+    else:
+        params = config.to_osti_params()
+        params.pop("max_results")
+        client_osti = OstiClient()
+        query = client_osti.search_params(**params)
+        osti_records = client_osti.iter_search(
+            **params, max_results=None if types else limit or None
+        )
+        if types:
+            matches, removed = types.select(osti_records, lambda r: [r.product_type])
+            total = len(matches)
+            papers = [AuthorPaper.from_osti(r) for r in matches[: limit or None]]
+        else:
+            _, total = client_osti._search_page(query, 1, 1)
+            removed = {}
+            papers = [AuthorPaper.from_osti(r) for r in osti_records]
+    rows = matcher.select(papers, workspace, save=False)
+    result = _preview(
+        source,
+        query,
+        total,
+        limit,
+        [
+            sample(r["id"], title=r["title"]) | type_metadata(r["source_types"])
+            for r in rows
+            if r["accepted"]
+        ][:sample_size],
+    )
+    if removed:
+        result["type_filters_removed"] = removed
+    result["author_matches"] = rows
+    result["selected"] = sum(r["accepted"] for r in rows)
+    return result
 
 
 def preview_source(
@@ -429,6 +605,7 @@ def preview_source(
     email: str | None = None,
     api_key: str | None = None,
     sample_size: int = SAMPLE_SIZE,
+    workspace: Workspace | None = None,
 ) -> dict[str, Any]:
     """Preview one source of a search config, as ``unified_fetch`` searches it.
 
@@ -437,19 +614,59 @@ def preview_source(
         requests.RequestException, NCBIError: If the search fails.
     """
     limit = config.result_limit(source)
+    if source in ("arxiv", "biorxiv", "medrxiv", "chemrxiv") and config.type_selection:
+        # These servers list preprints. Apply the same filter to every hit and
+        # use the uncapped source total for the count in a preview.
+        from dataclasses import replace
+
+        unfiltered = preview_source(
+            source,
+            replace(config, include_types=[], exclude_types=[], prefer_types=[]),
+            email=email,
+            api_key=api_key,
+            sample_size=sample_size,
+        )
+        kept, removed = config.type_selection.select(
+            ["Preprint"], lambda label: [label]
+        )
+        unfiltered["type_filters_removed"] = {
+            key: (unfiltered["matched"] if dropped else 0)
+            for key, dropped in removed.items()
+        }
+        if not kept:
+            unfiltered.update(matched=0, selected=0, samples=[], truncated=False)
+        else:
+            for paper in unfiltered["samples"]:
+                paper.update(type_metadata({source: ["Preprint"]}))
+        return unfiltered
+    matcher = config.author_matcher(source)
+    if matcher:
+        return preview_author_matches(
+            source,
+            config,
+            matcher,
+            email=email,
+            api_key=api_key,
+            sample_size=sample_size,
+            workspace=workspace,
+        )
     if source == "pmc":
         if not email:
             raise ValueError("NCBI email required for the pmc source")
         return preview_pmc(
-            config.to_pubmed_query(),
+            config.to_pubmed_query(filter_types=False),
             email=email,
             api_key=api_key,
+            types=config.type_selection,
             max_results=limit,
             sample_size=sample_size,
         )
     if source == "europepmc":
         return preview_europepmc(
-            config.to_europepmc_query(), max_results=limit, sample_size=sample_size
+            config.to_europepmc_query(filter_types=False),
+            max_results=limit,
+            sample_size=sample_size,
+            types=config.type_selection,
         )
     if source in ("biorxiv", "medrxiv"):
         return preview_preprints(
@@ -462,5 +679,9 @@ def preview_source(
     if source == "chemrxiv":
         return preview_chemrxiv(sample_size=sample_size, **config.to_chemrxiv_params())
     if source == "osti":
-        return preview_osti(sample_size=sample_size, **config.to_osti_params())
+        return preview_osti(
+            sample_size=sample_size,
+            types=config.type_selection,
+            **config.to_osti_params(),
+        )
     raise ValueError(f"Unknown source: {source}")

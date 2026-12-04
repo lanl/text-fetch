@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner, Result
-
 from text_fetch.arxiv import ArxivClient
 from text_fetch.chemrxiv import ChemrxivClient
 from text_fetch.cli import cli
@@ -92,6 +91,7 @@ def _mock_pubmed(requests_mock, count: int = 250) -> None:
                 "uids": ["11"],
                 "11": {
                     "title": "Paper 11",
+                    "pubtype": [],
                     "articleids": [{"idtype": "pmc", "value": "PMC11"}],
                 },
             }
@@ -168,7 +168,7 @@ class TestEnvelope:
         assert "{" not in result.output
 
     def test_exit_codes_are_stable(self) -> None:
-        assert EXIT_CODES == {
+        assert {
             "error": 1,
             "usage_error": 2,
             "cap_required": 2,
@@ -179,7 +179,7 @@ class TestEnvelope:
             "network_error": 7,
             "confirmation_required": 8,
             "interrupted": 130,
-        }
+        } == EXIT_CODES
 
 
 def _online_commands(tmp: Path) -> dict[str, list[str]]:
