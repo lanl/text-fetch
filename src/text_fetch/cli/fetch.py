@@ -49,6 +49,32 @@ if TYPE_CHECKING:
     help="JSON search configuration file",
 )
 @click.option(
+    "--candidates",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Write metadata-only JSONL on a dry run.",
+)
+@click.option(
+    "--candidate-limit",
+    type=click.IntRange(min=1),
+    default=5000,
+    show_default=True,
+    help="Maximum search records to inspect per source for candidate export.",
+)
+@click.option(
+    "--rank-by",
+    help="Rank exported candidates by title and abstract similarity to this topic.",
+)
+@click.option(
+    "--rank-by-seed-links",
+    is_flag=True,
+    help="Order exported candidates by distinct direct seed links.",
+)
+@click.option(
+    "--from-candidates",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="Fetch just the source and ID pairs in a selected JSONL file.",
+)
+@click.option(
     "--from-tarball",
     type=click.Path(exists=True),
     help="Re-run fetch using config from existing tarball",
@@ -148,6 +174,11 @@ if TYPE_CHECKING:
 def unified_fetch_cmd(
     ctx: click.Context,
     config_file: str | None,
+    candidates: Path | None,
+    candidate_limit: int,
+    rank_by: str | None,
+    rank_by_seed_links: bool,
+    from_candidates: Path | None,
     orcid: str | None,
     from_tarball: str | None,
     out: str,
@@ -232,7 +263,68 @@ def unified_fetch_cmd(
     from ..query import SearchConfig, SearchConfigError
     from ..workspace import Workspace
 
+    if candidates and not dry_run:
+        raise click.UsageError("--candidates requires --dry-run")
+    if (
+        rank_by is not None or rank_by_seed_links or given(ctx, "candidate_limit")
+    ) and not candidates:
+        raise click.UsageError(
+            "--rank-by, --rank-by-seed-links and --candidate-limit require --candidates"
+        )
+    if rank_by is not None and rank_by_seed_links:
+        raise click.UsageError("Choose either --rank-by or --rank-by-seed-links")
+    if from_candidates:
+        forbidden = (
+            "config_file",
+            "orcid",
+            "from_tarball",
+            "from_plan",
+            "sources",
+            "max_results",
+            "expand",
+            "no_expand",
+            "expand_references",
+            "expand_citations",
+            "expansion_depth",
+            "max_expansion",
+            "update",
+            "no_dedupe",
+        )
+        conflicts = [name for name in forbidden if given(ctx, name)]
+        if conflicts:
+            raise click.UsageError(
+                "--from-candidates already selects exact papers; remove "
+                + ", ".join("--" + name.replace("_", "-") for name in conflicts)
+            )
+        if given(ctx, "candidate_limit"):
+            raise click.UsageError("--candidate-limit only limits source discovery")
+        if not dry_run:
+            require_online(offline)
+        from .candidates import from_candidates_file
+
+        return from_candidates_file(
+            ctx,
+            from_candidates,
+            candidates,
+            dry_run,
+            rank_by,
+            rank_by_seed_links,
+            Path(out),
+            workspace,
+            email,
+            api_key,
+            grobid_url,
+            resume,
+            tarball,
+            tarball_only,
+            tarball_name,
+            verbose,
+        )
     require_online(offline)
+    if candidates and (from_plan or update):
+        raise click.UsageError(
+            "--candidates exports a search; remove --from-plan and --update"
+        )
 
     # Handle --from-plan mode (different validation)
     if from_plan:
@@ -355,6 +447,48 @@ def unified_fetch_cmd(
             search_config.author_matcher(source)
     except SearchConfigError as exc:
         raise click.UsageError(str(exc)) from exc
+
+    if candidates:
+        from ..candidates import discover
+        from .candidates import export_candidates
+
+        if (
+            config_source
+            and candidates.resolve() == Path(from_tarball or config_source).resolve()
+        ):
+            raise click.UsageError(
+                "--candidates must name a different file from the search input"
+            )
+        try:
+            existing_ws = None
+            if (
+                search_config.author_disambiguation
+                and workspace
+                and (Path(workspace) / Workspace.META_DIR).is_dir()
+            ):
+                existing_ws = Workspace.load(workspace)
+            rows, capped = discover(
+                search_config,
+                candidate_limit,
+                resolved_email,
+                resolved_api_key,
+                existing_ws,
+            )
+            candidate_result = export_candidates(
+                candidates, rows, rank_by, rank_by_seed_links, search_config
+            )
+        except (
+            requests.RequestException,
+            NCBIError,
+            ElementTree.ParseError,
+            OSError,
+            ValueError,
+        ) as exc:
+            raise click.ClickException(str(exc)) from exc
+        candidate_result.update(
+            {"candidate_limit_per_source": candidate_limit, "truncated_sources": capped}
+        )
+        return candidate_result
 
     # PMC and Europe PMC both download full text from NCBI
     if {"pmc", "europepmc"} & set(effective_sources) and not resolved_email:

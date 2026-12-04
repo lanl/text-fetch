@@ -81,6 +81,7 @@ class EuropePMCArticle:
     is_open_access: bool
     has_full_text: bool
     author_details: list[Author] = field(default_factory=list)
+    publication_types: list[str] = field(default_factory=list)
 
     @property
     def id_for_filename(self) -> str:
@@ -481,7 +482,10 @@ class EuropePMCClient:
                 epmc_author(a) for a in (item.get("authorList") or {}).get("author", [])
             ],
             abstract=item.get("abstractText", ""),
-            journal=item.get("journalTitle", ""),
+            journal=item.get("journalTitle")
+            or (item.get("journalInfo") or {}).get("journal", {}).get("title", ""),
+            publication_types=(item.get("pubTypeList") or {}).get("pubType", [])
+            or [t.strip() for t in (item.get("pubType") or "").split(";") if t.strip()],
             pub_year=pub_year,
             first_publication_date=pub_date,
             is_open_access=item.get("isOpenAccess") == "Y",
@@ -1019,6 +1023,8 @@ def expand_papers(
     depth: int = 1,
     max_expansion: int | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    *,
+    collect_seed_links: bool = False,
 ) -> ExpansionResult:
     """Expand seed papers by following citation relationships.
 
@@ -1033,6 +1039,8 @@ def expand_papers(
         depth: Number of expansion hops (1 = direct only).
         max_expansion: Optional cap on total expanded papers.
         progress_callback: Optional callback(stage, current, total).
+        collect_seed_links: Count distinct seeds directly linked to each expanded
+            paper, inspecting the remaining seeds even after filling the cap.
 
     Returns:
         ExpansionResult with expanded papers and metadata.
@@ -1097,6 +1105,8 @@ def expand_papers(
 
     # BFS expansion
     expanded_papers: dict[int, list[dict]] = {}
+    # Identifiers for one expanded paper point to the same set of direct seeds.
+    seed_links: dict[str, set[tuple[str, str]]] = {}
     total_refs_found = 0
     total_cites_found = 0
     duplicates_skipped = 0
@@ -1136,7 +1146,8 @@ def expand_papers(
 
         # Check max_expansion limit
         total_expanded = sum(len(p) for p in expanded_papers.values())
-        if max_expansion and total_expanded >= max_expansion:
+        count_links = collect_seed_links and current_depth == 0
+        if max_expansion and total_expanded >= max_expansion and not count_links:
             max_reached = True
             break
 
@@ -1163,7 +1174,9 @@ def expand_papers(
             # If the other direction filled the budget, fetch at most one row
             # to retain coverage for this seed. The list never gets fetched twice.
             total_so_far = sum(len(p) for p in expanded_papers.values())
-            coverage_only = bool(max_expansion and total_so_far >= max_expansion)
+            coverage_only = bool(
+                max_expansion and total_so_far >= max_expansion and not count_links
+            )
             if coverage_only and current_depth:
                 max_reached = True
                 break
@@ -1211,6 +1224,14 @@ def expand_papers(
                     # means the paper is a seed or was already found; its
                     # other identifiers now name the same paper too
                     if identity_keys & seen_keys:
+                        if count_links:
+                            for key in identity_keys:
+                                if key in seed_links:
+                                    links = seed_links[key]
+                                    links.add((source, identifier))
+                                    for alias in identity_keys:
+                                        seed_links[alias] = links
+                                    break
                         seen_keys |= identity_keys
                         duplicates_skipped += 1
                         continue
@@ -1219,10 +1240,18 @@ def expand_papers(
                     total_so_far = sum(len(p) for p in expanded_papers.values())
                     if max_expansion and total_so_far >= max_expansion:
                         max_reached = True
+                        if count_links:
+                            left_out += count_left_out([related_paper])
+                            continue
                         left_out += count_left_out(related[index:])
                         break
 
                     seen_keys |= identity_keys
+
+                    if count_links:
+                        links = {(source, identifier)}
+                        for key in identity_keys:
+                            seed_links[key] = links
 
                     # Add paper type annotation
                     related_paper["_expansion_type"] = direction
@@ -1251,6 +1280,14 @@ def expand_papers(
             seeds_with_references += "references" in covered
             seeds_with_both += len(covered) == 2
             seeds_with_neither += not covered
+
+    if collect_seed_links:
+        for papers in expanded_papers.values():
+            for item in papers:
+                item["seed_links"] = max(
+                    (len(seed_links.get(key, ())) for key in _get_identity_keys(item)),
+                    default=0,
+                )
 
     # Build layers summary
     layers: list[dict[str, Any]] = [{"depth": 0, "type": "seed", "count": len(seeds)}]
