@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- Search by author. `--orcid` on `fetch`, `pmc fetch` and `europepmc fetch` finds records indexed with that ORCID iD. For a name search, an `author_disambiguation` policy in the search config scores each candidate by ORCID, affiliations, coauthors and topic, and takes explicit `accept` and `reject` lists. The dry run explains each decision, and a workspace keeps the decisions for `--update`. OSTI records keep their authors' ORCIDs and affiliations. See "Search for a specific author" in the README. ([#97](https://github.com/lanl/text-fetch/pull/97))
+- Choose papers before downloading. `fetch --dry-run --candidates FILE` exports the identifiers, titles, abstracts and source metadata of up to `--candidate-limit` papers per source. `--rank-by "topic"` orders them offline by SPECTER2 similarity (install the `rank` extra and cache `allenai/specter2_base`), and `--rank-by-seed-links` orders an expansion by its links to the seeds. `--from-candidates FILE` fetches exactly the rows of an edited file and records its digest in the workspace. ([#98](https://github.com/lanl/text-fetch/pull/98))
+- Publication types. Repeat `--include-type`, `--exclude-type` and `--prefer-type` on `fetch`, `pmc fetch` and `europepmc fetch`, or set `include_types`, `exclude_types` and `prefer_types` in a search config, to select or put first reviews, meta-analyses and other types. Previews report how many papers each filter removed and warn about retractions, and the workspace records each saved article's types and whether it was retracted. ([#102](https://github.com/lanl/text-fetch/pull/102))
+- `--date-from` and `--date-to` on `fetch`, `pmc fetch` and `arxiv fetch`, and as new names for `--start-date` and `--end-date` on `biorxiv fetch` and `medrxiv fetch`. Dates are inclusive and either bound can be given alone. arXiv uses UTC submission dates through the end of the last day, and PMC filters on publication date. ([#100](https://github.com/lanl/text-fetch/pull/100))
+- Citation expansion has its own date range, `--expansion-date-from` and `--expansion-date-to` (`expansion_date_range` in a config), applied to linked papers at every hop. By default linked papers can come from any year. ([#100](https://github.com/lanl/text-fetch/pull/100))
+- `osti fetch --keep-pdfs` (`source_options.osti.keep_pdfs` in a config) keeps each original PDF under `pdfs/osti/`, also when conversion fails, and fills in the original for articles already in a workspace. `workspace clear` removes the kept PDFs. ([#91](https://github.com/lanl/text-fetch/pull/91))
+- `pdf batch` takes `--json` and `--offline`. ([#94](https://github.com/lanl/text-fetch/pull/94))
+
+### Changed
+- The package description and keywords cover paper search, citation expansion and local document import. ([#90](https://github.com/lanl/text-fetch/pull/90))
+
+### Fixed
+- A Europe PMC fetch of explicit PMCIDs removes repeated IDs before applying the paper limit, and spends the limit on papers that pass the type filters. Preview, download and citation expansion select the same papers. ([#95](https://github.com/lanl/text-fetch/pull/95))
+- In offline mode, `pdf batch --resolve-ncbi` stops before it reads any PDF, creates a workspace or sends a request. ([#94](https://github.com/lanl/text-fetch/pull/94))
+- The next PDF batch removes staging folders that an interrupted batch left behind. Staging folders left by earlier versions are not removed; delete them by hand once no older text-fetch process is running. ([#96](https://github.com/lanl/text-fetch/pull/96))
+- Granite-Docling no longer turns one line of a scanned page into several identical paragraphs. Repeated text is checked against the page image first. ([#99](https://github.com/lanl/text-fetch/pull/99))
+- When an interrupted write leaves a folder, link or special file where a workspace article should be, the workspace moves it to `.text-fetch/displaced-article-*/` and restores the article from its staged or earlier copy. ([#103](https://github.com/lanl/text-fetch/pull/103))
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
