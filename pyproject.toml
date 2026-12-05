@@ -1,6 +1,6 @@
 [project]
 name = "text-fetch"
-version = "0.4.0"
+version = "0.5.0"
 description = "Search and download scientific papers, follow citations, and convert local PDFs, Markdown and text to JATS XML."
 keywords = ["scientific literature", "citation expansion", "PubMed Central", "arXiv", "PDF", "JATS XML", "corpus"]
 readme = "README.md"
