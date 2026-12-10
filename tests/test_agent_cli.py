@@ -173,10 +173,10 @@ class TestEnvelope:
             "usage_error": 2,
             "cap_required": 2,
             "not_found": 3,
-            "offline_mode": 4,
-            "rate_limited": 5,
-            "auth_required": 6,
-            "network_error": 7,
+            "offline_mode": 6,
+            "rate_limited": 9,
+            "auth_required": 10,
+            "network_error": 11,
             "confirmation_required": 8,
             "interrupted": 130,
         } == EXIT_CODES
@@ -244,7 +244,7 @@ class TestOffline:
 
         result = runner.invoke(cli, [*args, "--json"])
 
-        assert result.exit_code == 4, result.output
+        assert result.exit_code == 6, result.output
         document = error(result)
         assert document["error"]["code"] == "offline_mode"
         assert document["error"]["reason"] == trigger
@@ -258,7 +258,7 @@ class TestOffline:
 
         result = runner.invoke(cli, ["biorxiv", "fetch", "--days", "3", "--out", "o"])
 
-        assert result.exit_code == 4
+        assert result.exit_code == 6
         assert "offline mode is on (HF_HUB_OFFLINE=1)" in result.output
 
     @pytest.mark.parametrize("value", ["0", "", "false"])
@@ -523,7 +523,7 @@ class TestDryRunJson:
         assert document["sources"]["europepmc"]["error"]["code"] == "network_error"
         assert document["totals"]["failed_sources"] == ["europepmc"]
         assert error(result)["error"]["code"] == "network_error"
-        assert result.exit_code == 7
+        assert result.exit_code == 11
 
     def test_unified_expansion_saves_its_plan(
         self, runner: CliRunner, expansion_apis
@@ -922,16 +922,16 @@ class TestFetchResults:
         human = runner.invoke(cli, args)
 
         assert error(coded)["error"]["code"] == "network_error"
-        assert coded.exit_code == 7
+        assert coded.exit_code == 11
         assert human.exit_code == 1
         assert "Error: bioRxiv is down" in human.output
 
     @pytest.mark.parametrize(
         ("status", "code", "exit_code"),
         [
-            (429, "rate_limited", 5),
-            (403, "auth_required", 6),
-            (500, "network_error", 7),
+            (429, "rate_limited", 9),
+            (403, "auth_required", 10),
+            (500, "network_error", 11),
         ],
     )
     @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
@@ -968,7 +968,7 @@ class TestFetchResults:
 
         result = runner.invoke(cli, [*args, "--dry-run"] if dry_run else args)
 
-        assert result.exit_code == 5, result.output
+        assert result.exit_code == 9, result.output
         assert error(result)["error"]["code"] == "rate_limited"
 
     @pytest.mark.parametrize("dry_run", [False, True], ids=["fetch", "dry-run"])
@@ -986,7 +986,7 @@ class TestFetchResults:
 
         result = runner.invoke(cli, [*args, "--dry-run"] if dry_run else args)
 
-        assert result.exit_code == 5, result.output
+        assert result.exit_code == 9, result.output
         assert error(result)["error"]["code"] == "rate_limited"
 
     @patch("text_fetch.fetch.unified_fetch")

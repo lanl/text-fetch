@@ -36,7 +36,7 @@ def test_pdf_batch_blocks_ncbi_before_work(runner, monkeypatch, requests_mock, s
     else:
         monkeypatch.setenv(setting, "1")
     result = runner.invoke(cli, args)
-    assert result.exit_code == 4
+    assert result.exit_code == 6
     assert (
         json.loads(result.stderr.strip().splitlines()[-1])["error"]["code"]
         == "offline_mode"
