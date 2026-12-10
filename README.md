@@ -138,7 +138,7 @@ uv run text-fetch workspace update --help
 The commands that search, fetch or build a corpus (`fetch`, `corpus import`, `workspace`, `pmc`, `europepmc`, `biorxiv`, `medrxiv`, `arxiv`, `chemrxiv` and `osti`) take these options, so that a script or an AI agent can run them without reading text meant for people:
 
 - `--json` prints the result as one JSON object on stdout when the command finishes. Progress bars and messages for people are left out, and warnings logged along the way are listed in `warnings`. Every result has `schema_version`, `command` and `ok`. With `--json`, a command never prompts.
-- An error is printed as one JSON object on the last line of stderr, with a stable `code` and exit status (see the table below). A fetch that saved some papers before a source failed prints its result on stdout as well, with `"ok": false`.
+- An error is printed as one JSON object on the last line of stderr, with a stable `code` and exit status. A fetch that saved some papers before a source failed prints its result on stdout as well, with `"ok": false`.
 - `--dry-run` searches each source and shows how many papers match (`matched`), how many the caps let through (`selected`), whether the caps cut the list (`truncated`), and a few sample titles with their DOIs, PMC IDs and PubMed IDs, before anything is downloaded. Without `--json`, it then asks whether to fetch, and `--yes` fetches without asking. With `--json`, it only previews, even with `--yes`. A Europe PMC citation expansion is previewed in full, and its plan saved, as described under [Unified Multi-Source Fetch](#unified-multi-source-fetch).
 - `--yes` (`-y`) answers yes to every confirmation. Without it, a command run with `--json` that would ask stops with `confirmation_required`.
 - `--max-results N` (or `--max-papers N`) caps how many search results are fetched from each source, and `--max-expansion N` caps a citation expansion; `all` (or `0`) means no cap. An expansion preview reports `truncated` when `--max-expansion` stopped the expansion, and in `truncated_by_max` how many papers it is known to have left out. `pmc sync --download` takes `--max-files`. With `--json`, a fetch whose search has no cap, from the options, their defaults or the search config, stops with `cap_required` unless the cap is given on the command line, so an agent asks for an unlimited fetch by name with `--max-results all`. A fetch of a list of IDs needs no cap. Results report the caps used in `caps`, and each source's `max_results` and `truncated`.
@@ -181,22 +181,9 @@ and an error looks like this, on stderr:
    "exit_code": 2, "uncapped": ["europepmc"]}}
 ```
 
-| Code | Exit status | Meaning |
-|---|---|---|
-| `error` | 1 | Any other failure, such as a source that failed during a fetch |
-| `usage_error` | 2 | A missing or invalid option |
-| `cap_required` | 2 | `--json` fetch without a cap (see above) |
-| `not_found` | 3 | A server answered 404, or a file the command needed was missing. A path given on the command line that doesn't exist is a `usage_error` |
-| `offline_mode` | 6 | The command needs the network, and offline mode is on |
-| `confirmation_required` | 8 | `--json` without `--yes` where the command would ask |
-| `rate_limited` | 9 | A server answered 429 |
-| `auth_required` | 10 | A server answered 401, 403 or 407 |
-| `network_error` | 11 | A search or download failed: no connection, a timeout or a server error |
-| `interrupted` | 130 | Stopped with Ctrl-C |
+Branch on `error.code`. The [suite exit statuses](https://github.com/lanl/chatty/blob/main/docs/agent-skill/SKILL.md#suite-exit-statuses) cover text-fetch, Chatty and LitKit. For example, a missing path passed as an option is a `usage_error`, while a server's 404 response is `not_found`. HTTP 429 gives `rate_limited`, and 401, 403 or 407 gives `auth_required`.
 
-With `--json`, an error code exits with the same status in text-fetch, chatty and LitKit, so a script can read the status the same way whichever tool it runs. Statuses 4, 5 and 7 are used by the other tools (`index_not_built`, conflicts such as `already_exists`, and `claim_not_supported`).
-
-Without `--json`, errors are printed as text. Usage errors and offline mode exit with the statuses above, and other failures with 1.
+Without `--json`, text-fetch prints errors as text. Usage errors exit 2, offline mode exits 6, and other failures exit 1.
 
 ## Commands
 

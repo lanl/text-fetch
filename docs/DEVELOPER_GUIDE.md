@@ -44,6 +44,13 @@ uv run pytest                     # Run tests
 uv run mypy src/                  # Type check
 ```
 
+CI checks the CLI's error codes against the pinned Chatty agent guide. To run
+the same check offline with a local Chatty checkout:
+
+```sh
+CHATTY_SUITE_GUIDE=../chatty/docs/agent-skill/SKILL.md uv run pytest tests/test_suite_exit_statuses.py
+```
+
 Alternatively, you can activate the venv traditionally:
 
 ```bash
