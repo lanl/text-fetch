@@ -31,17 +31,20 @@ from click.core import ParameterSource
 
 SCHEMA_VERSION = 1
 
-# Error codes and the exit status of each. Both are part of the interface:
-# add codes, but don't renumber them.
+# Error codes and the exit status of each. Both are part of the interface,
+# and the statuses are shared with chatty and LitKit: an error code exits with
+# the same status in every tool of the suite. Add codes, but don't renumber
+# them, and give a new code a status the other tools don't use for something
+# else.
 EXIT_CODES: dict[str, int] = {
     "error": 1,
     "usage_error": 2,
     "cap_required": 2,
     "not_found": 3,
-    "offline_mode": 4,
-    "rate_limited": 5,
-    "auth_required": 6,
-    "network_error": 7,
+    "offline_mode": 6,
+    "rate_limited": 9,
+    "auth_required": 10,
+    "network_error": 11,
     "confirmation_required": 8,
     "interrupted": 130,
 }

@@ -187,12 +187,14 @@ and an error looks like this, on stderr:
 | `usage_error` | 2 | A missing or invalid option |
 | `cap_required` | 2 | `--json` fetch without a cap (see above) |
 | `not_found` | 3 | A server answered 404, or a file the command needed was missing. A path given on the command line that doesn't exist is a `usage_error` |
-| `offline_mode` | 4 | The command needs the network, and offline mode is on |
-| `rate_limited` | 5 | A server answered 429 |
-| `auth_required` | 6 | A server answered 401, 403 or 407 |
-| `network_error` | 7 | A search or download failed: no connection, a timeout or a server error |
+| `offline_mode` | 6 | The command needs the network, and offline mode is on |
 | `confirmation_required` | 8 | `--json` without `--yes` where the command would ask |
+| `rate_limited` | 9 | A server answered 429 |
+| `auth_required` | 10 | A server answered 401, 403 or 407 |
+| `network_error` | 11 | A search or download failed: no connection, a timeout or a server error |
 | `interrupted` | 130 | Stopped with Ctrl-C |
+
+With `--json`, an error code exits with the same status in text-fetch, chatty and LitKit, so a script can read the status the same way whichever tool it runs. Statuses 4, 5 and 7 are used by the other tools (`index_not_built`, conflicts such as `already_exists`, and `claim_not_supported`).
 
 Without `--json`, errors are printed as text. Usage errors and offline mode exit with the statuses above, and other failures with 1.
 
