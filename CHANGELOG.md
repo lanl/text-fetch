@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Breaking:** four error codes exit with new statuses, so that each code means the same exit status in text-fetch, chatty and LitKit: `offline_mode` 4 → 6, `rate_limited` 5 → 9, `auth_required` 6 → 10 and `network_error` 7 → 11. The `exit_code` field of a JSON error reports the new statuses. The codes themselves and the other statuses are unchanged. A script that branches on the old numbers should read `error.code` from the JSON error, or use the new statuses in the README's "Scripts and AI agents" table.
+- **Breaking:** four error codes exit with new statuses, so that each code means the same exit status in text-fetch, chatty and LitKit: `offline_mode` 4 → 6, `rate_limited` 5 → 9, `auth_required` 6 → 10 and `network_error` 7 → 11. These statuses apply with `--json`; without it, `offline_mode` exits 6 and the other three still exit 1. The `exit_code` field of a JSON error reports the new statuses. The codes themselves and the other statuses are unchanged. A script that branches on the old numbers should read `error.code` from the JSON error, or use the new statuses in the README's "Scripts and AI agents" table.
 
 ## [0.5.0] - 2026-12-04
 

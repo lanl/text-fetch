@@ -194,7 +194,7 @@ and an error looks like this, on stderr:
 | `network_error` | 11 | A search or download failed: no connection, a timeout or a server error |
 | `interrupted` | 130 | Stopped with Ctrl-C |
 
-An error code exits with the same status in text-fetch, chatty and LitKit, so a script can read the status the same way whichever tool it runs. Statuses 4, 5 and 7 are used by the other tools (`index_not_built`, conflicts such as `already_exists`, and `claim_not_supported`).
+With `--json`, an error code exits with the same status in text-fetch, chatty and LitKit, so a script can read the status the same way whichever tool it runs. Statuses 4, 5 and 7 are used by the other tools (`index_not_built`, conflicts such as `already_exists`, and `claim_not_supported`).
 
 Without `--json`, errors are printed as text. Usage errors and offline mode exit with the statuses above, and other failures with 1.
 
