@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="204" viewBox="0 0 760 204" role="img" aria-labelledby="name description">
+  <title id="name">text-fetch</title>
+  <desc id="description">Greater roadrunner with a gold heartline. Find papers and convert documents to JATS XML.</desc>
+  <rect x="1" y="1" width="758" height="202" rx="22" fill="#fcf0df" stroke="#eed4b8" stroke-width="1.5"/>
+  <g transform="translate(14 11) scale(.71)">
+  <g fill="#853b2b">
+    <!-- Upright tail and racing legs -->
+    <path d="M105 136Q63 77 9 30Q7 40 16 53L70 121Q44 96 7 54Q8 69 20 84L68 133L21 93Q25 111 41 125L82 152Z"/>
+    <path d="M108 151L77 180L52 176L32 167L22 166L30 172L11 175L32 178L20 188L42 182L80 189L121 158ZM128 154L151 181L188 209L213 208L230 213L204 214L220 222L192 218L177 222L182 215L143 186L111 154Z"/>
+    <path d="M11 224L72 221L98 224ZM114 226L193 221L238 224Z"/>
+    <!-- Crest, long bill and curved neck -->
+    <path d="M68 137Q83 109 136 109Q154 104 167 76L157 79L170 68L154 66L172 60L159 50L183 54L175 43Q198 47 211 62L249 77L209 75L187 87L192 91L181 95L183 101L175 114L169 142L120 156Z"/>
+  </g>
+  <path fill="#b35430" d="M61 144Q83 119 119 111Q139 108 162 121L176 103Q177 146 143 161L144 167L124 165L113 171L109 165L79 167L87 160L52 158L70 150Z"/>
+  <path fill="#853b2b" d="M39 161L83 127Q117 102 145 125L128 148L78 159L90 150Z"/>
+  <path fill="#ffe0b5" d="M178 69L195 60L207 67L191 72ZM185 81L162 107L171 87ZM184 90L166 120L180 103ZM82 134Q105 112 127 119L111 122ZM81 159L115 151L101 158ZM95 166L129 154L118 163Z"/>
+  <path fill="#47b5b8" d="M171 73L188 66L190 73L176 78Z"/>
+  <circle cx="196" cy="66" r="4.5" fill="#42212a"/>
+  <circle cx="197" cy="64" r="1.2" fill="white"/>
+  <path fill="#ffcd61" d="M36 161L109 131L112 139L132 117L137 136L155 103L159 125L175 116L154 138L151 124L133 152L129 132L108 151L106 141Z"/>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <text x="208" y="113" fill="#753224" font-size="79" font-weight="400" letter-spacing="-2">text<tspan font-weight="700">-fetch</tspan></text>
+    <text x="212" y="154" fill="#984928" font-size="19">Find papers and convert documents to JATS XML.</text>
+  </g>
+</svg>

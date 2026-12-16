@@ -1,8 +1,30 @@
+![text-fetch — greater roadrunner with a gold heartline](docs/assets/text-fetch-card.svg)
+
 # text-fetch
 
-**Acquire scientific literature for RAG pipelines.**
+Find scientific papers, follow citations, and convert PDFs, Markdown and plain
+text to JATS XML. Use `text-fetch` on its own or let Chatty collect papers
+into a searchable collection. [LitKit](https://github.com/lanl/litkit) indexes
+the resulting documents.
 
-text-fetch provides a unified interface for acquiring full-text scientific literature from multiple sources and converting it to JATS XML format for downstream RAG (Retrieval-Augmented Generation) pipelines. The output is designed for use with [litkit](https://github.com/lanl/litkit) and [chatty](https://github.com/lanl/chatty).
+**[Install Chatty Suite](https://github.com/lanl/chatty#installation)** to get
+`text-fetch`, `litkit` and `chatty` together. Try the
+[offline example](https://github.com/lanl/chatty/blob/main/docs/laptop-quickstart.md)
+or follow the [source installation](#installation) below to develop text-fetch.
+
+## For AI agents
+
+Preview a bounded search before downloading papers. This example contacts
+bioRxiv and returns a count and sample titles. Leave off `--dry-run` to fetch
+the selected papers once the download is authorized.
+
+```sh
+text-fetch biorxiv fetch --start-date 2024-01-01 --end-date 2024-01-31 --max-papers 5 --out ./papers --dry-run --json
+```
+
+Read the [JSON and error conventions](#scripts-and-ai-agents) before automating
+downloads. For a named collection, run `chatty skill` in a suite installation
+to see how to collect, index and search papers with Chatty.
 
 ## Installation
 
@@ -1581,14 +1603,15 @@ uv run pre-commit run --all-files
 
 ## Documentation
 
+- [Chatty Suite documentation](https://lanl.github.io/chatty/)
 - [API_REFERENCE.md](docs/API_REFERENCE.md) - Python API documentation
 - [DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) - Contributing guidelines
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) - System architecture
 
 ## Related Projects
 
-- **[litkit](https://github.com/lanl/litkit)** - Two-stage RAG pipeline for scientific literature
-- **[chatty](https://github.com/lanl/chatty)** - Terminal UI chatbot with RAG integration
+- **[LitKit](https://github.com/lanl/litkit)** indexes documents and retrieves cited passages.
+- **[Chatty Suite](https://github.com/lanl/chatty)** includes Chatty, text-fetch and LitKit.
 
 ## License
 
