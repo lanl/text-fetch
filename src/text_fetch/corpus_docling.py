@@ -485,7 +485,7 @@ class TransformersDoclingBackend:
         except ImportError as exc:
             raise DoclingUnavailableError(
                 "Granite-Docling requires transformers, torch, safetensors, pillow, "
-                "and pypdfium2. Install with: pip install 'text-fetch[docling]'"
+                "and pypdfium2. Install with: pip install 'chatty-text-fetch[docling]'"
             ) from exc
 
         model_cls = getattr(
@@ -624,7 +624,7 @@ class MLXDoclingBackend:
         except ImportError as exc:
             raise DoclingUnavailableError(
                 "MLX Granite-Docling requires mlx-vlm, pillow, and pypdfium2. "
-                "Install with: pip install 'text-fetch[docling-macos]'"
+                "Install with: pip install 'chatty-text-fetch[docling-macos]'"
             ) from exc
 
         load_target, is_local_dir = _resolve_load_target(
@@ -703,9 +703,9 @@ def resolve_docling_backend(
     """Resolve and instantiate a Granite-Docling backend (MLX on Apple Silicon or transformers)."""
     if not is_rasterizer_available():
         hint = (
-            "pip install 'text-fetch[docling-macos]' or 'text-fetch[docling]'"
+            "pip install 'chatty-text-fetch[docling-macos]' or 'chatty-text-fetch[docling]'"
             if is_apple_silicon()
-            else "pip install 'text-fetch[docling]'"
+            else "pip install 'chatty-text-fetch[docling]'"
         )
         raise DoclingUnavailableError(
             f"Granite-Docling PDF rasterization requires pypdfium2 and pillow. Install with: {hint}"
@@ -759,10 +759,10 @@ def resolve_docling_backend(
         )
 
     hint = (
-        "pip install 'text-fetch[docling-macos]' (Apple Silicon MLX) or "
-        "pip install 'text-fetch[docling]' (PyTorch/Transformers)"
+        "pip install 'chatty-text-fetch[docling-macos]' (Apple Silicon MLX) or "
+        "pip install 'chatty-text-fetch[docling]' (PyTorch/Transformers)"
         if is_apple_silicon()
-        else "pip install 'text-fetch[docling]'"
+        else "pip install 'chatty-text-fetch[docling]'"
     )
     raise DoclingUnavailableError(
         f"Granite-Docling backend is not installed. Install with: {hint}"
@@ -915,7 +915,7 @@ def extract_pdf_with_docling(
         except ImportError as exc:
             raise DoclingUnavailableError(
                 "Granite-Docling requires pillow to decode rendered PDF pages. "
-                "Install with: pip install 'text-fetch[docling]'"
+                "Install with: pip install 'chatty-text-fetch[docling]'"
             ) from exc
 
         def _load_pil(png_bytes: bytes) -> Any:

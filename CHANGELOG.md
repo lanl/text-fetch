@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The Python distribution is now `chatty-text-fetch`. The command remains `text-fetch` and the Python import remains `text_fetch`.
+
 ## [0.6.0] - 2026-12-12
 
 ### Changed

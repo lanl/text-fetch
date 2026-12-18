@@ -913,7 +913,7 @@ def test_ocr_config_file_selects_tesseract_when_cli_flag_omitted(
 
 @pytest.mark.skipif(
     not (is_rasterizer_available() and is_vision_available()),
-    reason="requires optional text-fetch[ocr-macos] extra on macOS 14+",
+    reason="requires optional chatty-text-fetch[ocr-macos] extra on macOS 14+",
 )
 def test_live_apple_vision_ocrs_scan_fixture(tmp_path: Path) -> None:
     out_xml = tmp_path / "scan_live.xml"

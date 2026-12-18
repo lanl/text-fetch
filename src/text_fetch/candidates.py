@@ -442,7 +442,7 @@ def _specter_scores(
         import torch
         from transformers import AutoModel, AutoTokenizer
     except ImportError as exc:
-        raise ValueError("Topic ranking requires text-fetch[rank]") from exc
+        raise ValueError("Topic ranking requires chatty-text-fetch[rank]") from exc
     try:
         tok = AutoTokenizer.from_pretrained(SPECTER2, local_files_only=True)
         model = AutoModel.from_pretrained(SPECTER2, local_files_only=True).eval()

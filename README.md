@@ -269,9 +269,9 @@ To convert one PDF, run `text-fetch corpus import ./manual.pdf --out ./manual.xm
 PDF extraction uses the bundled `pdfminer.six` library for born-digital pages and automatically detects scanned or image-only pages individually (preserving exact physical page numbers in `<sec sec-type="page"><label>N</label>`). When local OCR support is installed, only the image-only pages of a scanned or mixed PDF are rasterized with `pypdfium2` and OCR'd offline—with zero Docker, Ghostscript, or Poppler dependencies:
 
 ```sh
-# Install optional OCR extras (macOS 14+ Apple Vision via Neural Engine, or cross-platform Tesseract)
-pip install 'text-fetch[ocr-macos]'   # macOS 14+ (pypdfium2 + pillow + Apple Vision)
-pip install 'text-fetch[ocr]'         # Linux, Windows, macOS (pypdfium2 + pillow; pair with tesseract)
+# From the text-fetch checkout, install optional OCR extras (macOS 14+ Apple Vision via Neural Engine, or cross-platform Tesseract)
+python -m pip install '.[ocr-macos]'   # macOS 14+ (pypdfium2 + pillow + Apple Vision)
+python -m pip install '.[ocr]'         # Linux, Windows, macOS (pypdfium2 + pillow; pair with tesseract)
 
 # Auto-detect scanned pages and OCR with the platform default (Vision on macOS 14+, Tesseract elsewhere)
 text-fetch corpus import ./papers --out ./tars/papers.tar
@@ -287,9 +287,9 @@ When `--ocr off` is set or no local OCR backend is installed, purely image-only 
 For physics papers with inline/display LaTeX equations, complex policy/scientific tables, multi-column layouts, and scanned PDFs, use the optional IBM **Granite-Docling** (Apache 2.0) backend via `--pdf-backend docling`:
 
 ```sh
-# Install optional Granite-Docling extra (PyTorch/Transformers on Linux/Windows/CUDA, or MLX on Apple Silicon)
-pip install 'text-fetch[docling]'        # Linux, Windows, macOS, CUDA HPC
-pip install 'text-fetch[docling-macos]'  # Apple Silicon MLX acceleration
+# From the text-fetch checkout, install optional Granite-Docling extra (PyTorch/Transformers on Linux/Windows/CUDA, or MLX on Apple Silicon)
+python -m pip install '.[docling]'        # Linux, Windows, macOS, CUDA HPC
+python -m pip install '.[docling-macos]'  # Apple Silicon MLX acceleration
 
 # Convert PDFs with Granite-Docling into ADR 0003 JATS (<inline-formula>, <disp-formula>, <table-wrap>)
 text-fetch corpus import ./papers --out ./tars/papers.tar --pdf-backend docling
@@ -814,7 +814,7 @@ choose.
 text-fetch fetch --config-file search.json --out ./output --dry-run \
   --candidates candidates.jsonl --candidate-limit 5000 --max-papers 50 --json
 
-# Optionally install text-fetch[rank] and cache the model once with
+# Optionally run python -m pip install '.[rank]' in the text-fetch checkout and cache the model once with
 # hf download allenai/specter2_base. HF_HOME may point to a LitKit cache.
 text-fetch fetch --from-candidates candidates.jsonl --out ./output --dry-run \
   --candidates ranked.jsonl --rank-by "How do electrodes degrade during cycling?" --offline

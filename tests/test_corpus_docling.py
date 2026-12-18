@@ -625,7 +625,7 @@ def test_docling_page_error_and_unavailable_error_handling(
         ],
     )
     assert res.exit_code != 0
-    assert "text-fetch[docling" in res.output
+    assert "chatty-text-fetch[docling" in res.output
 
     # Pure Markdown folder still succeeds even when [pdf] backend = "docling" is configured
     md_dir = tmp_path / "md_only"
