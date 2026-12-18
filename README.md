@@ -2,15 +2,35 @@
 
 # text-fetch
 
+[![PyPI chatty-text-fetch](https://img.shields.io/pypi/v/chatty-text-fetch?label=PyPI%20chatty-text-fetch)](https://pypi.org/project/chatty-text-fetch/)
+[![PyPI chatty-suite](https://img.shields.io/pypi/v/chatty-suite?label=PyPI%20chatty-suite)](https://pypi.org/project/chatty-suite/)
+
 Find scientific papers, follow citations, and convert PDFs, Markdown and plain
 text to JATS XML. Use `text-fetch` on its own or let Chatty collect papers
 into a searchable collection. [LitKit](https://github.com/lanl/litkit) indexes
 the resulting documents.
 
-**[Install Chatty Suite](https://github.com/lanl/chatty#installation)** to get
-`text-fetch`, `litkit` and `chatty` together. Try the
-[offline example](https://github.com/lanl/chatty/blob/main/docs/laptop-quickstart.md)
-or follow the [source installation](#installation) below to develop text-fetch.
+## Installation
+
+### Install from PyPI
+
+For text-fetch alone, run these commands in a fresh Python 3.12+ virtual environment.
+The [distribution](https://pypi.org/project/chatty-text-fetch/) is `chatty-text-fetch`.
+Run `text-fetch` at the terminal and use `import text_fetch` in Python.
+
+```sh
+python -m pip install chatty-text-fetch
+text-fetch --version
+```
+
+To get `text-fetch`, `litkit` and `chatty` together, run
+`python -m pip install chatty-suite` instead. The
+[managed suite installer](https://github.com/lanl/chatty#installation)
+includes a private Python and CPU builds. Try the
+[offline suite example](https://lanl.github.io/chatty/laptop-quickstart/).
+
+With either PyPI installation, use `text-fetch` wherever a source checkout
+example says `uv run text-fetch`.
 
 ## For AI agents
 
@@ -26,16 +46,22 @@ Read the [JSON and error conventions](#scripts-and-ai-agents) before automating
 downloads. For a named collection, run `chatty skill` in a suite installation
 to see how to collect, index and search papers with Chatty.
 
-## Installation
+## Source setup and optional tools
+
+For the [PyPI package](#install-from-pypi), install only the external tools
+your workflow needs. The local `corpus import` command can read text, Markdown
+and searchable PDFs without Docker.
 
 ### Prerequisites
 
 - Python 3.12+
-- [uv](https://github.com/astral-sh/uv) package manager (recommended)
-- Docker, to run GROBID for PDF conversion (see [Setting up GROBID](#setting-up-grobid))
-- [OCRmyPDF](https://ocrmypdf.readthedocs.io/), only for scanned PDFs (see [OCR for scanned PDFs](#ocr-for-scanned-pdfs))
+- [uv](https://github.com/astral-sh/uv) for the source checkout below
+- Docker to host [GROBID](#setting-up-grobid) locally for workflows that use it
+- [OCRmyPDF](https://ocrmypdf.readthedocs.io/) for [scanned PDFs in the GROBID workflow](#ocr-for-scanned-pdfs)
 
 ### Install with uv
+
+For development, clone the repository and install its extras.
 
 ```bash
 # Clone the repository
@@ -54,7 +80,7 @@ uv run text-fetch --version
 text-fetch converts PDFs to JATS with [GROBID](https://github.com/grobidOrg/grobid),
 a service that runs in Docker. `pdf batch`, arXiv and ChemRxiv use it, and
 bioRxiv and medRxiv fall back to it for papers without JATS. Once Docker is
-running, start GROBID with:
+running, start GROBID from the text-fetch checkout.
 
 ```bash
 ./scripts/start_grobid.sh
@@ -269,9 +295,9 @@ To convert one PDF, run `text-fetch corpus import ./manual.pdf --out ./manual.xm
 PDF extraction uses the bundled `pdfminer.six` library for born-digital pages and automatically detects scanned or image-only pages individually (preserving exact physical page numbers in `<sec sec-type="page"><label>N</label>`). When local OCR support is installed, only the image-only pages of a scanned or mixed PDF are rasterized with `pypdfium2` and OCR'd offline—with zero Docker, Ghostscript, or Poppler dependencies:
 
 ```sh
-# From the text-fetch checkout, install optional OCR extras (macOS 14+ Apple Vision via Neural Engine, or cross-platform Tesseract)
-python -m pip install '.[ocr-macos]'   # macOS 14+ (pypdfium2 + pillow + Apple Vision)
-python -m pip install '.[ocr]'         # Linux, Windows, macOS (pypdfium2 + pillow; pair with tesseract)
+# Choose one OCR extra for a standalone PyPI installation.
+python -m pip install "chatty-text-fetch[ocr-macos]"  # macOS 14+ with Apple Vision
+python -m pip install "chatty-text-fetch[ocr]"        # Pair with a local Tesseract installation
 
 # Auto-detect scanned pages and OCR with the platform default (Vision on macOS 14+, Tesseract elsewhere)
 text-fetch corpus import ./papers --out ./tars/papers.tar
@@ -287,9 +313,9 @@ When `--ocr off` is set or no local OCR backend is installed, purely image-only 
 For physics papers with inline/display LaTeX equations, complex policy/scientific tables, multi-column layouts, and scanned PDFs, use the optional IBM **Granite-Docling** (Apache 2.0) backend via `--pdf-backend docling`:
 
 ```sh
-# From the text-fetch checkout, install optional Granite-Docling extra (PyTorch/Transformers on Linux/Windows/CUDA, or MLX on Apple Silicon)
-python -m pip install '.[docling]'        # Linux, Windows, macOS, CUDA HPC
-python -m pip install '.[docling-macos]'  # Apple Silicon MLX acceleration
+# Choose one Granite-Docling extra for a standalone PyPI installation.
+python -m pip install "chatty-text-fetch[docling]"        # PyTorch on Linux, Windows or macOS
+python -m pip install "chatty-text-fetch[docling-macos]"  # Apple Silicon MLX acceleration
 
 # Convert PDFs with Granite-Docling into ADR 0003 JATS (<inline-formula>, <disp-formula>, <table-wrap>)
 text-fetch corpus import ./papers --out ./tars/papers.tar --pdf-backend docling
@@ -814,7 +840,7 @@ choose.
 text-fetch fetch --config-file search.json --out ./output --dry-run \
   --candidates candidates.jsonl --candidate-limit 5000 --max-papers 50 --json
 
-# Optionally run python -m pip install '.[rank]' in the text-fetch checkout and cache the model once with
+# Optionally run python -m pip install "chatty-text-fetch[rank]" and cache the model once with
 # hf download allenai/specter2_base. HF_HOME may point to a LitKit cache.
 text-fetch fetch --from-candidates candidates.jsonl --out ./output --dry-run \
   --candidates ranked.jsonl --rank-by "How do electrodes degrade during cycling?" --offline
