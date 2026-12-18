@@ -144,11 +144,11 @@ def rasterizer_install_hint() -> str:
     """Return a concise, platform-appropriate install hint for OCR extras."""
     if is_macos_14_or_newer():
         return (
-            "Install OCR support with `pip install 'text-fetch[ocr-macos]'` "
-            "(or `pip install 'text-fetch[ocr]'` for Tesseract)."
+            "Install OCR support with `pip install 'chatty-text-fetch[ocr-macos]'` "
+            "(or `pip install 'chatty-text-fetch[ocr]'` for Tesseract)."
         )
     return (
-        "Install OCR support with `pip install 'text-fetch[ocr]'` "
+        "Install OCR support with `pip install 'chatty-text-fetch[ocr]'` "
         "and ensure `tesseract` is available."
     )
 
@@ -430,7 +430,7 @@ class VisionOCREngine:
         except ImportError as exc:
             raise CorpusOCRUnavailableError(
                 "Apple Vision OCR requires pyobjc-framework-Vision. "
-                "Install with: pip install 'text-fetch[ocr-macos]'"
+                "Install with: pip install 'chatty-text-fetch[ocr-macos]'"
             ) from exc
         self._foundation = Foundation
         self._vision = Vision
@@ -719,11 +719,11 @@ def resolve_ocr_engine(
         if is_macos_14_or_newer():
             raise CorpusOCRUnavailableError(
                 "No local OCR engine is available. Install Apple Vision bindings "
-                "with `pip install 'text-fetch[ocr-macos]'`, or install Tesseract "
-                "(`brew install tesseract`) with `pip install 'text-fetch[ocr]'`."
+                "with `pip install 'chatty-text-fetch[ocr-macos]'`, or install Tesseract "
+                "(`brew install tesseract`) with `pip install 'chatty-text-fetch[ocr]'`."
             )
         raise CorpusOCRUnavailableError(
-            "No local OCR engine is available. Install `pip install 'text-fetch[ocr]'` "
+            "No local OCR engine is available. Install `pip install 'chatty-text-fetch[ocr]'` "
             "and Tesseract (`tesseract` + `eng.traineddata`), or set TEXT_FETCH_TESSERACT_CMD."
         )
     return None
