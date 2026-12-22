@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.authors import (
     Author,
     AuthorMatcher,

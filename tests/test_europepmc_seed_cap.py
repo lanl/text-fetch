@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.cli import cli
 from text_fetch.europepmc import EuropePMCClient
 

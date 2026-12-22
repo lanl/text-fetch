@@ -508,6 +508,7 @@ def fetch_chemrxiv(
     from .pmc import JATSValidator, ValidationStatus, save_preprint_article
 
     # Determine output path and search_id
+    search_id: str | None
     if workspace:
         search_id = workspace._get_next_search_id()
         output_path = workspace.path

@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+
 from text_fetch.fetch import (
     ExpansionPlan,
     _fetch_from_source,

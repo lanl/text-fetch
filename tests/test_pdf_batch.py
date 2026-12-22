@@ -12,6 +12,7 @@ from xml.etree import ElementTree
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch import workspace as workspace_module
 from text_fetch.cli import cli
 from text_fetch.common import sha1_of_file
@@ -26,6 +27,20 @@ from text_fetch.pdf import (
 from text_fetch.pmc import JATSValidator, ValidationStatus
 from text_fetch.preprint_files import owns_legacy_pdf_name
 from text_fetch.workspace import Workspace
+
+
+def _indexed_file(ws: Workspace, doi: str) -> str:
+    entry = ws.doi_index.get(doi)
+    assert entry is not None, doi
+    name = entry["file"]
+    assert isinstance(name, str)
+    return name
+
+
+def _owner_file(ws: Workspace, doi: str) -> Path:
+    path = ws.doi_owner_file(doi)
+    assert path is not None, doi
+    return path
 
 
 def test_reclaim_killed_batch_without_touching_live_extractions(tmp_path):
@@ -865,7 +880,7 @@ class TestPdfBatchOCR:
         assert records["scan"]["source"] == "cache"
         # The saved articles now come from OCR'd PDFs: one file per PDF.
         titles = sorted(
-            ElementTree.parse(path).findtext(".//{*}article-title")
+            ElementTree.parse(path).findtext(".//{*}article-title", default="")
             for path in out.glob("*/*.xml")
             if path.parent.name in {"valid", "incomplete"}
         )
@@ -1046,7 +1061,7 @@ class TestPdfBatchOCR:
         assert ws.earlier_pdf_articles("10.1/d", spelling) == []
         assert ws.remove_earlier_pdf_articles("10.1/d", spelling, owner) == []
         assert owner.read_text() == "<a/>"
-        assert ws.doi_index.get("10.1/d")["file"] == "valid/Scan.1234abcd.jats.xml"
+        assert _indexed_file(ws, "10.1/d") == "valid/Scan.1234abcd.jats.xml"
 
     def test_missing_ocrmypdf_stops_before_any_work(
         self, tmp_path, requests_mock, monkeypatch
@@ -1069,6 +1084,10 @@ class TestPdfBatchOCR:
             process_pdf_batch(pdf_dir, tmp_path / "out", ocr=True)
         assert fake_ocrmypdf.inputs == [b"%PDF-1.4 a"]
         assert requests_mock.call_count == 0
+
+
+type _FirstRun = dict[str, str | None | tuple[str, bool]]
+type _Rerun = dict[str, str]
 
 
 class TestEarlierExtractions:
@@ -1125,10 +1144,10 @@ class TestEarlierExtractions:
         return process_pdf_batch(pdf_dir, ws.path, ws, save_tei=False)
 
     @staticmethod
-    def _corpus(path: Path) -> tuple[dict[str, tuple[str, str | None]], dict]:
+    def _corpus(path: Path) -> tuple[dict[str, tuple[str | None, str | None]], dict]:
         """Each article's title and the DOI the index gives it; stored counts."""
         ws = Workspace.load(path)
-        owners = {ws.doi_index.get(d)["file"]: d for d in ws.doi_index}
+        owners = {_indexed_file(ws, d): d for d in ws.doi_index}
         files = {}
         for article in path.glob("*/*.xml"):
             if article.parent.name in {"valid", "incomplete"}:
@@ -1164,14 +1183,15 @@ class TestEarlierExtractions:
     # pmc_doi, DOIs of the first run, DOIs of the rerun. A PDF before its
     # DOI's owner would get the DOI on a fresh run, but an article that has a
     # DOI keeps it (as for PMC articles), so the fresh run leaves those out.
-    CASES = {
+    CASES: dict[str, tuple[str | None, _FirstRun, _Rerun, set[str]]] = {
         # The issue: a scan saved without a DOI, then read with PMC's DOI.
-        "pmc-owns-new-doi": ("10.1/pmc", {"scan": None}, {"scan": "10.1/pmc"}),
+        "pmc-owns-new-doi": ("10.1/pmc", {"scan": None}, {"scan": "10.1/pmc"}, set()),
         # d, earlier in the input, is saved again before s needs its DOI.
         "pdf-owner-earlier-in-input": (
             None,
             {"d": "10.1/d", "s": None},
             {"d": "10.1/d", "s": "10.1/d"},
+            set(),
         ),
         # d comes after a: a's earlier article goes at the end of the batch.
         "pdf-owner-later-in-input": (
@@ -1191,6 +1211,7 @@ class TestEarlierExtractions:
             "10.1/pmc",
             {"a": "10.1/b"},
             {"a": "10.1/pmc", "b": "10.1/b"},
+            set(),
         ),
         # The owner's article moves from incomplete/ to valid/.
         "owner-changes-class": (
@@ -1204,7 +1225,7 @@ class TestEarlierExtractions:
     @pytest.mark.usefixtures("no_rate_limit")
     @pytest.mark.parametrize("case", CASES)
     def test_rerun_matches_a_fresh_run(self, tmp_path, grobid, case) -> None:
-        pmc_doi, before, after, *incumbent = self.CASES[case]
+        pmc_doi, before, after, left_out = self.CASES[case]
         rerun_ws = self._workspace(tmp_path / "rerun", pmc_doi)
         with self._incomplete(before):
             first = self._run(grobid, tmp_path / "pdfs", rerun_ws, self._dois(before))
@@ -1215,7 +1236,6 @@ class TestEarlierExtractions:
         rerun = self._run(grobid, tmp_path / "pdfs", rerun_ws, after)
 
         fresh_ws = self._workspace(tmp_path / "fresh", pmc_doi)
-        left_out = incumbent[0] if incumbent else set()
         fresh_after = {k: v for k, v in after.items() if k not in left_out}
         fresh = self._run(grobid, tmp_path / "fresh-pdfs", fresh_ws, fresh_after)
 
@@ -1251,7 +1271,7 @@ class TestEarlierExtractions:
     # PDFs whose DOI another PDF's earlier article holds (#71): pdf DOIs of the
     # first run and of the rerun. On main the paper was missing until a later
     # run, or the DOIs stayed swapped for good.
-    HELD_BY_ANOTHER_PDF = {
+    HELD_BY_ANOTHER_PDF: dict[str, tuple[_FirstRun, _Rerun]] = {
         "new-pdf-freed-later": ({"x": "10.1/a"}, {"a": "10.1/a", "x": "10.1/x"}),
         "owner-freed-later": (
             {"a": None, "x": "10.1/a"},
@@ -1325,8 +1345,8 @@ class TestEarlierExtractions:
         after = {"a": "10.1/a", "c": "10.1/c", "d": "10.1/d", "x": "10.1/x"}
         ws = self._workspace(tmp_path / "ws", None)
         self._run(grobid, tmp_path / "pdfs", ws, before)
-        a_article = ws.doi_owner_file("10.1/x")
-        x_article = ws.doi_owner_file("10.1/a")
+        a_article = _owner_file(ws, "10.1/x")
+        x_article = _owner_file(ws, "10.1/a")
 
         result = self._run(grobid, tmp_path / "pdfs", ws, after | {"x": "fail"})
         records = {Path(r["pdf_path"]).stem: r for r in result["results"]}
@@ -1340,8 +1360,8 @@ class TestEarlierExtractions:
         ws = Workspace.load(ws.path)
         assert ws.doi_owner_file("10.1/a") == x_article
         assert ws.doi_owner_file("10.1/x") == a_article
-        assert "c 10.1/c" in ws.doi_owner_file("10.1/c").read_text()
-        assert "d 10.1/d" in ws.doi_owner_file("10.1/d").read_text()
+        assert "c 10.1/c" in _owner_file(ws, "10.1/c").read_text()
+        assert "d 10.1/d" in _owner_file(ws, "10.1/d").read_text()
         self._check_notes(ws, result)
         self._corpus(ws.path)
 
@@ -1388,8 +1408,12 @@ class TestEarlierExtractions:
             # holds that PDF's paper, so a fetch from another source can't
             # save the paper twice.
             stopped_ws = Workspace.load(ws.path)
-            papers = {title.split()[0] for title, _ in files.values()}
+            papers = set()
+            for title, _ in files.values():
+                assert title
+                papers.add(title.split()[0])
             for title, doi in expected[0].values():
+                assert title
                 if doi and title.split()[0] in papers:
                     assert stopped_ws.has_doi(doi), (stops, doi, files)
             self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), after)
@@ -1409,7 +1433,7 @@ class TestEarlierExtractions:
         dois = {"a": "10.1/a", "b": "10.1/b"}
         ws = self._workspace(tmp_path / "ws", None)
         self._run(grobid, tmp_path / "pdfs", ws, dois)
-        b_article = ws.doi_owner_file("10.1/b").relative_to(ws.path).as_posix()
+        b_article = _owner_file(ws, "10.1/b").relative_to(ws.path).as_posix()
         ws.doi_index.add("10.1/a", b_article, "pdf", "s")
 
         result = self._run(grobid, tmp_path / "pdfs", Workspace.load(ws.path), dois)
@@ -1444,7 +1468,7 @@ class TestEarlierExtractions:
         article's."""
         ws = self._workspace(tmp_path / "ws", None)
         self._run(grobid, tmp_path / "pdfs", ws, {"a": "10.1/q", "b": "10.1/s"})
-        b_article = ws.doi_owner_file("10.1/s")
+        b_article = _owner_file(ws, "10.1/s")
         upper = b_article.with_name(
             b_article.name.removesuffix(".jats.xml").upper() + ".jats.xml"
         )
@@ -1454,9 +1478,7 @@ class TestEarlierExtractions:
 
         def corpus(path: Path) -> dict[str, tuple[str | None, str | None]]:
             loaded = Workspace.load(path)
-            owners = {
-                loaded.doi_index.get(d)["file"].casefold(): d for d in loaded.doi_index
-            }
+            owners = {_indexed_file(loaded, d).casefold(): d for d in loaded.doi_index}
             return {
                 a.relative_to(path).as_posix().casefold(): (
                     ElementTree.parse(a).findtext(".//{*}article-title"),
@@ -1527,7 +1549,7 @@ class TestEarlierExtractions:
         after = {"i": "10.1/pmc", "k": "10.1/k"}
         ws = self._workspace(tmp_path / "ws", "10.1/pmc")
         self._run(grobid, tmp_path / "pdfs", ws, before)
-        i_article = ws.doi_owner_file("10.1/k")
+        i_article = _owner_file(ws, "10.1/k")
         (k_article,) = (p for p in ws.valid_dir.glob("*.jats.xml") if p != i_article)
         real = Workspace.add_file
 
@@ -1668,7 +1690,7 @@ class TestEarlierExtractions:
         assert "no article owns it now" in caplog.text
 
     # Where the removal happens: (pmc_doi, first run, rerun, PDF removing).
-    WHERE = {
+    WHERE: dict[str, tuple[str | None, _FirstRun, _Rerun, str]] = {
         "in-the-loop": ("10.1/pmc", {"scan": None}, {"scan": "10.1/pmc"}, "scan"),
         "at-the-end": (
             None,

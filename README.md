@@ -61,7 +61,8 @@ and searchable PDFs without Docker.
 
 ### Install with uv
 
-For development, clone the repository and install its extras.
+For development, clone the repository and install the locked development tools.
+To include all optional features, use `uv sync --locked --all-extras`.
 
 ```bash
 # Clone the repository
@@ -69,7 +70,7 @@ git clone https://github.com/lanl/text-fetch.git
 cd text-fetch
 
 # Install with uv (includes dev dependencies)
-uv sync --all-extras
+uv sync --locked --extra dev --python 3.12
 
 # Verify installation
 uv run text-fetch --version
@@ -1617,13 +1618,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and credit guidelines
 and [CONTRIBUTORS.md](CONTRIBUTORS.md) for the contributor list.
 
 ```bash
-# Install with dev dependencies
-uv sync --all-extras
+# Install the locked development tools and Git hooks
+uv sync --locked --extra dev --python 3.12
+uv run --no-sync pre-commit install
 
 # Run tests
 uv run pytest
 
-# Run linting
+# Lint, format and type check
 uv run pre-commit run --all-files
 ```
 

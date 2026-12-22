@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from text_fetch.checkpoint import (
     CheckpointError,
     FetchCheckpoint,

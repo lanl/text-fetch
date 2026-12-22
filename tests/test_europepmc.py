@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
 from text_fetch.europepmc import (
     EuropePMCArticle,
     EuropePMCClient,

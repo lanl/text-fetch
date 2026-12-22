@@ -21,15 +21,14 @@ cd text-fetch
 # Install uv if not already installed
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Create virtual environment and sync dependencies
-uv venv                   # Creates .venv/
-uv sync --all-extras      # Installs all dependencies into .venv
+# Create .venv with the locked development tools
+uv sync --locked --extra dev --python 3.12
 
 # Install pre-commit hooks
-uv run pre-commit install
+uv run --no-sync pre-commit install
 
 # Verify setup
-uv run text-fetch --version
+uv run --no-sync text-fetch --version
 ```
 
 ### Running Commands
@@ -39,7 +38,7 @@ This automatically uses `.venv/` without requiring manual activation:
 
 ```bash
 uv run text-fetch --help          # Run the CLI
-uv run pre-commit run --all-files # Run linting
+uv run pre-commit run --all-files # Lint, format and type check
 uv run pytest                     # Run tests
 uv run mypy src/                  # Type check
 ```
@@ -174,18 +173,21 @@ We use the following tools for code quality:
 
 ### Pre-commit Hooks
 
-Pre-commit runs automatically on `git commit`. To run manually:
+After installation, `git commit` checks staged Python files. Keep `uv` on
+your PATH. Each hook runs in an isolated environment with the project's
+locked `dev` dependencies, including the type stubs. CI runs the same hooks
+on all tracked Python files outside `scripts/legacy/`.
 
 ```bash
 # Run all hooks on staged files
-pre-commit run
+uv run pre-commit run
 
 # Run all hooks on all files
-pre-commit run --all-files
+uv run pre-commit run --all-files
 
 # Run a specific hook
-pre-commit run ruff --all-files
-pre-commit run mypy --all-files
+uv run pre-commit run ruff --all-files
+uv run pre-commit run mypy --files src/text_fetch/cli/pdf.py tests/test_agent_cli.py
 ```
 
 ### Style Guidelines
@@ -313,7 +315,7 @@ This disciplined approach ensures:
 2. **Implement** the task
 3. **Run pre-commit** to verify quality:
    ```bash
-   pre-commit run --all-files
+   uv run pre-commit run --all-files
    ```
 4. **Commit** with a descriptive message:
    ```bash
@@ -489,9 +491,14 @@ uv add requests@latest
 
 ### Common Issues
 
-**Pre-commit fails on first run:**
+**Pre-commit fails on first run**
+
+If Ruff changes files, review and stage its fixes before retrying. To
+restore the development tools after an environment change, run
+
 ```bash
-pre-commit install --install-hooks
+uv sync --locked --extra dev --python 3.12
+uv run --no-sync pre-commit install
 ```
 
 **GROBID connection refused:**
@@ -501,12 +508,6 @@ docker ps | grep grobid
 
 # Check if port is available
 lsof -i :8070
-```
-
-**mypy import errors:**
-```bash
-# Ensure stubs are installed
-uv add --dev types-requests types-lxml
 ```
 
 **Tests fail with missing fixtures:**

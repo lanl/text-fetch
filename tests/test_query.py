@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from text_fetch.query import DateRange, SearchConfig, SearchConfigError
 
 

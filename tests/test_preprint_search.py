@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 from requests_mock import Mocker
+
 from text_fetch.biorxiv import BiorxivClient
 from text_fetch.cli import cli
 from text_fetch.common import RateLimiter
@@ -309,7 +310,9 @@ def test_empty_author_search_uses_workspace_update_date(
     assert stats["total_errors"] == 0
     assert stats["per_source"]["biorxiv"]["articles_found"] == 0
     assert requests_mock.call_count == 2
-    query = parse_qs(urlsplit(page.last_request.url).query)["query"][0]
+    request = page.last_request
+    assert request is not None
+    query = parse_qs(urlsplit(request.url).query)["query"][0]
     assert f"FIRST_PDATE:[{last_fetch} TO *]" in query
 
 

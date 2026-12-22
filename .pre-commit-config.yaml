@@ -1,17 +1,22 @@
+exclude: ^scripts/legacy/
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.4.4
+  - repo: local
     hooks:
       - id: ruff
-        args: [--fix]
-        exclude: ^scripts/legacy/
+        name: ruff
+        language: system
+        entry: uv run --locked --isolated --extra dev ruff check --fix
+        types_or: [python, pyi]
+        require_serial: true
       - id: ruff-format
-        exclude: ^scripts/legacy/
-
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.10.0
-    hooks:
+        name: ruff-format
+        language: system
+        entry: uv run --locked --isolated --extra dev ruff format
+        types_or: [python, pyi]
+        require_serial: true
       - id: mypy
-        additional_dependencies: [types-requests, types-lxml, types-PyYAML]
-        args: [--ignore-missing-imports]
-        exclude: ^scripts/legacy/
+        name: mypy
+        language: system
+        entry: uv run --locked --isolated --extra dev mypy
+        types_or: [python, pyi]
+        require_serial: true

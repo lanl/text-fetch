@@ -17,6 +17,7 @@ from threading import Barrier
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.cli import cli
 from text_fetch.common import RateLimiter
 from text_fetch.ncbi import NCBIClient
@@ -645,7 +646,12 @@ def _assert_consistent(path: Path) -> Workspace:
         for folder in ("valid", "incomplete")
         for p in (path / folder).glob("*.xml")
     }
-    assert {ws.doi_index.get(doi)["file"] for doi in ws.doi_index} == files
+    indexed = set()
+    for doi in ws.doi_index:
+        entry = ws.doi_index.get(doi)
+        assert entry is not None
+        indexed.add(entry["file"])
+    assert indexed == files
     stats = ws.manifest.statistics
     assert stats["total_valid"] == len([f for f in files if f.startswith("valid/")])
     assert stats["total_incomplete"] == len(files) - stats["total_valid"]

@@ -419,6 +419,7 @@ def process_pdf_batch(
         require_ocrmypdf()
 
     # Set up directories based on workspace or output_dir
+    search_id: str | None
     if workspace:
         valid_dir = workspace.valid_dir
         incomplete_dir = workspace.incomplete_dir

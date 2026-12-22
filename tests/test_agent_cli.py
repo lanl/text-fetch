@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner, Result
+
 from text_fetch.arxiv import ArxivClient
 from text_fetch.chemrxiv import ChemrxivClient
 from text_fetch.cli import cli
@@ -44,12 +45,15 @@ def doc(result: Result) -> dict[str, Any]:
     """The JSON result on stdout, which must be a single line."""
     lines = result.stdout.strip().splitlines()
     assert len(lines) == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
-    return json.loads(lines[0])
+    document = json.loads(lines[0])
+    assert isinstance(document, dict)
+    return document
 
 
 def error(result: Result) -> dict[str, Any]:
     """The JSON error on the last line of stderr."""
     document = json.loads(result.stderr.strip().splitlines()[-1])
+    assert isinstance(document, dict)
     assert document["ok"] is False
     assert result.exit_code == document["error"]["exit_code"]
     return document
@@ -168,7 +172,7 @@ class TestEnvelope:
         assert "{" not in result.output
 
     def test_exit_codes_are_stable(self) -> None:
-        assert {
+        assert EXIT_CODES == {
             "error": 1,
             "usage_error": 2,
             "cap_required": 2,
@@ -179,7 +183,7 @@ class TestEnvelope:
             "network_error": 11,
             "confirmation_required": 8,
             "interrupted": 130,
-        } == EXIT_CODES
+        }
 
 
 def _online_commands(tmp: Path) -> dict[str, list[str]]:
