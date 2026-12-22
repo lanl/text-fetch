@@ -7,7 +7,6 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
-
 from text_fetch import corpus_pdf
 from text_fetch.cli import cli
 from text_fetch.corpus_ocr import is_rasterizer_available, is_vision_available
@@ -916,13 +915,14 @@ def test_ocr_config_file_selects_tesseract_when_cli_flag_omitted(
     reason="requires optional chatty-text-fetch[ocr-macos] extra on macOS 14+",
 )
 def test_live_apple_vision_ocrs_scan_fixture(tmp_path: Path) -> None:
+    # The 36 ppi scan.pdf tests scan detection but is too coarse for reliable OCR.
     out_xml = tmp_path / "scan_live.xml"
     result = CliRunner().invoke(
         cli,
         [
             "corpus",
             "import",
-            str(PDFS / "scan.pdf"),
+            str(PDFS / "vision-scan.pdf"),
             "--out",
             str(out_xml),
             "--ocr",
