@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
+
 from text_fetch.biorxiv import (
     BIORXIV_CATEGORIES,
     MEDRXIV_CATEGORIES,
@@ -20,6 +21,7 @@ from text_fetch.biorxiv import (
 
 if TYPE_CHECKING:
     from requests_mock import Mocker
+
     from text_fetch.biorxiv import Server
 
 

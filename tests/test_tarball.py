@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.cli import cli
 from text_fetch.common import (
     build_provenance,
@@ -93,6 +94,7 @@ def test_concurrent_tarball_only_writers_keep_the_losing_input(
     from contextlib import suppress
 
     from click import ClickException
+
     from text_fetch.cli import _common
 
     destination = tmp_path / "shared.tar.gz"

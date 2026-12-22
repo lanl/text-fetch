@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
+
 from text_fetch.arxiv import ArxivArticle, ArxivClient, build_query
 
 
@@ -424,7 +425,7 @@ class TestFetchArxivUpdate:
         requests_mock.get("http://grobid.test/api/isalive", text="true")
         requests_mock.get(
             ArxivClient.BASE_URL,
-            text='<feed xmlns="http://www.w3.org/2005/Atom">' "<entry/></feed>",
+            text='<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>',
         )
         stats = fetch_arxiv(
             query="q", workspace=ws, grobid_url="http://grobid.test", update=True

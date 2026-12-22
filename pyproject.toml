@@ -87,6 +87,8 @@ ignore = ["E501"]  # Line length handled by formatter
 
 [tool.mypy]
 python_version = "3.12"
+# Resolve text_fetch from this checkout even when only tests are staged.
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true

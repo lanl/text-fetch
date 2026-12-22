@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.biorxiv import BiorxivClient
 from text_fetch.cli import cli
 from text_fetch.europepmc import EuropePMCClient, expand_papers

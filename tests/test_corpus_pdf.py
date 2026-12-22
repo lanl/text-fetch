@@ -7,6 +7,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch import corpus_pdf
 from text_fetch.cli import cli
 from text_fetch.corpus_ocr import is_rasterizer_available, is_vision_available

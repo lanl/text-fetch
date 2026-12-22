@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+
 from text_fetch.chemrxiv import (
     CHEMRXIV_CATEGORIES,
     ChemrxivArticle,
@@ -335,6 +336,7 @@ def test_bounded_cli_search_saves_the_pdf_as_jats(
     requests_mock, no_rate_limit, monkeypatch, tmp_path
 ):
     from click.testing import CliRunner
+
     from text_fetch.cli import cli
     from text_fetch.grobid import GROBIDClient
 

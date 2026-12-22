@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
 from text_fetch.pmc import (
     BODY_MIN_CHARS,
     JATSValidator,
@@ -468,12 +469,12 @@ for the body validation check to pass successfully.</p></body>
 
         assert result.has_title is True, "Should detect j:article-title"
         assert result.has_abstract is True, "Should detect j:abstract"
-        assert (
-            result.has_body is True
-        ), f"Should detect j:body (got {result.body_chars} chars)"
-        assert (
-            result.body_chars >= 1000
-        ), f"Body should have enough content: {result.body_chars}"
+        assert result.has_body is True, (
+            f"Should detect j:body (got {result.body_chars} chars)"
+        )
+        assert result.body_chars >= 1000, (
+            f"Body should have enough content: {result.body_chars}"
+        )
         assert result.status == ValidationStatus.VALID, f"Errors: {result.errors}"
 
 

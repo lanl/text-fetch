@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch import corpus_docling
 from text_fetch.cli import cli
 from text_fetch.corpus_docling import (
@@ -818,6 +819,7 @@ def test_config_command_displays_pdf_section(
 def test_repeated_granite_rows_require_raster_evidence(tops, boxes, expected):
     Image = pytest.importorskip("PIL.Image")
     from lxml import etree
+
     from text_fetch.corpus_docling import extract_pdf_with_docling
 
     sentence = "Calibration factor: seventeen volts."
@@ -862,6 +864,7 @@ def test_issue_79_calibration_scan():
     pytest.importorskip("PIL")
     pytest.importorskip("pypdfium2")
     from lxml import etree
+
     from text_fetch.corpus_docling import extract_pdf_with_docling
 
     sentence = "Calibration factor: seventeen volts."

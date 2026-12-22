@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from lxml import etree
+
 from text_fetch.grobid import GROBIDClient, GROBIDOCRError
 from text_fetch.ocr import OCRFailedError
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+
 from text_fetch.cli import cli
 from text_fetch.compare import (
     ComparisonResult,

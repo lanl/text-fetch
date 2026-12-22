@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 from click.testing import CliRunner
+
 from text_fetch.cli import cli
 from text_fetch.grobid import GROBIDClient
 from text_fetch.osti import OstiClient, fetch_osti
@@ -426,7 +427,7 @@ class TestFetchOsti:
 
 
 class TestUpdate:
-    KEY = {
+    KEY: dict[str, str | list[str] | None] = {
         "query": "x",
         "author": None,
         "product_types": [],

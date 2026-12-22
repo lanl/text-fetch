@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
 from text_fetch.common import file_identity
 from text_fetch.query import SearchConfig
 from text_fetch.workspace import (
@@ -621,9 +622,14 @@ class TestRemoveEarlierPdfArticles:
     def _state(path: Path) -> tuple:
         ws = Workspace.load(path)
         stats = ws.manifest.statistics
+        indexed = {}
+        for doi in ws.doi_index:
+            entry = ws.doi_index.get(doi)
+            assert entry is not None
+            indexed[doi] = entry["file"]
         return (
             sorted(p.relative_to(path).as_posix() for p in path.glob("*/*.xml")),
-            {doi: ws.doi_index.get(doi)["file"] for doi in ws.doi_index},
+            indexed,
             {k: stats[k] for k in ("total_valid", "total_incomplete", "unique_dois")},
         )
 
@@ -647,7 +653,9 @@ class TestRemoveEarlierPdfArticles:
         """An identical copy of the PDF saved it in this run: it stays."""
         ws = self._workspace(tmp_path)
         article = ws.valid_dir / "abc.jats.xml"
-        current = {file_identity(article)}
+        identity = file_identity(article)
+        assert identity is not None
+        current = {identity}
         owner = ws.valid_dir / "PMC1.xml"
         assert ws.earlier_pdf_articles("10.1/pmc", "abc.jats.xml", current) == []
         assert (
@@ -829,6 +837,7 @@ class TestWorkspaceCLI:
     def test_workspace_init_cli(self, tmp_path: Path) -> None:
         """Test workspace init CLI command."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -843,6 +852,7 @@ class TestWorkspaceCLI:
     def test_workspace_init_with_name_cli(self, tmp_path: Path) -> None:
         """Test workspace init with custom name."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -859,6 +869,7 @@ class TestWorkspaceCLI:
     def test_workspace_init_already_exists_cli(self, tmp_path: Path) -> None:
         """Test workspace init error when already exists."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -876,6 +887,7 @@ class TestWorkspaceCLI:
     def test_workspace_status_cli(self, tmp_path: Path) -> None:
         """Test workspace status CLI command."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -894,6 +906,7 @@ class TestWorkspaceCLI:
     def test_workspace_status_not_workspace_cli(self, tmp_path: Path) -> None:
         """Test workspace status on non-workspace."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -906,6 +919,7 @@ class TestWorkspaceCLI:
     def test_workspace_list_searches_empty_cli(self, tmp_path: Path) -> None:
         """Test list-searches on empty workspace."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -921,6 +935,7 @@ class TestWorkspaceCLI:
     def test_workspace_list_searches_with_data_cli(self, tmp_path: Path) -> None:
         """Test list-searches with search history."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -942,6 +957,7 @@ class TestWorkspaceCLI:
     def test_workspace_build_cli(self, tmp_path: Path) -> None:
         """Test workspace build CLI command."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -961,6 +977,7 @@ class TestWorkspaceCLI:
     def test_workspace_build_custom_name_cli(self, tmp_path: Path) -> None:
         """Test workspace build with custom tarball name."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -980,6 +997,7 @@ class TestWorkspaceCLI:
     def test_workspace_clear_with_force_cli(self, tmp_path: Path) -> None:
         """Test workspace clear with --force flag."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -1002,6 +1020,7 @@ class TestWorkspaceCLI:
     def test_workspace_clear_keep_history_cli(self, tmp_path: Path) -> None:
         """Test workspace clear with --keep-history flag."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -1079,6 +1098,7 @@ class TestWorkspaceUpdateCLI:
     @staticmethod
     def _invoke(*args: str):
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         return CliRunner().invoke(cli, list(args))
@@ -1429,6 +1449,7 @@ class TestClearThenRefill:
         self, tmp_path: Path, requests_mock, monkeypatch, no_rate_limit
     ) -> None:
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -1536,6 +1557,7 @@ class TestFromTarball:
     def test_fetch_from_tarball_cli_requires_option(self, tmp_path: Path) -> None:
         """Test that fetch requires --config-file, --from-tarball or --from-plan."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -1550,6 +1572,7 @@ class TestFromTarball:
     def test_fetch_from_tarball_cli_mutually_exclusive(self, tmp_path: Path) -> None:
         """Test that config-file and from-tarball are mutually exclusive."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -1580,6 +1603,7 @@ class TestFromTarball:
     def test_fetch_from_tarball_cli_no_config_in_tarball(self, tmp_path: Path) -> None:
         """Test error when tarball has no embedded config."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
         from text_fetch.common import create_jats_tarball
 
@@ -1620,6 +1644,7 @@ class TestPDFBatchWorkspaceCLI:
     def test_pdf_batch_workspace_option_accepted(self, tmp_path: Path) -> None:
         """Test that --workspace option is accepted by pdf batch."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
@@ -1655,6 +1680,7 @@ class TestPDFBatchWorkspaceCLI:
     ) -> None:
         """Test that pdf batch shows workspace path when --workspace used."""
         from click.testing import CliRunner
+
         from text_fetch.cli import cli
 
         runner = CliRunner()
