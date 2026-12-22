@@ -591,6 +591,7 @@ def fetch_pmc(
         max_results = config.result_limit("pmc") if config else 0
 
     # Determine output path and search_id
+    search_id: str | None
     if workspace:
         search_id = workspace._get_next_search_id()
         output_path = workspace.path

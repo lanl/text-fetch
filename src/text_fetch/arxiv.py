@@ -444,6 +444,7 @@ def fetch_arxiv(
     arxiv_query = search_query(config, query)
 
     # Determine output path and search_id
+    search_id: str | None
     if workspace:
         search_id = workspace._get_next_search_id()
         output_path = workspace.path
